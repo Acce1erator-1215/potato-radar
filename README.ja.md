@@ -106,6 +106,8 @@ Kokomi Bot のカードを参考にローカルリプレイから **ランダム
 
 PotatoAlert の Rust 書き直しから始まり、戦績取得は ApeRadar（海猴レーダー）を参考にしました。艦強弱は ShipTool、PR 基準は wows-numbers、直近戦績は Yuyuko、戦績カードは Kokomi Bot に感謝します。
 
+コード貢献者：[VulpesStella](https://github.com/VulpesStella)、[Murasame1151](https://github.com/Murasame1151)、[wufe8](https://github.com/wufe8)、[Tsurumi2778](https://github.com/Tsurumi2778)、[Programme404](https://github.com/Programme404)、[zfxsquare](https://github.com/zfxsquare)。
+
 ## 支援
 
 無料・広告なし・課金要素なし。お役に立てていればコーヒー一杯分ご支援いただけると嬉しいです（完全に任意です）。

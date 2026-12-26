@@ -108,6 +108,8 @@
 
 起于用 Rust 重写 PotatoAlert，查战绩参考 ApeRadar（海猴雷达）；船强弱来自 ShipTool，PR 基准来自 wows-numbers，近期战绩来自 Yuyuko，战绩卡片参考 Kokomi 机器人。
 
+代码贡献者：[VulpesStella](https://github.com/VulpesStella)、[Murasame1151](https://github.com/Murasame1151)、[wufe8](https://github.com/wufe8)、[Tsurumi2778](https://github.com/Tsurumi2778)、[Programme404](https://github.com/Programme404)、[zfxsquare](https://github.com/zfxsquare)。
+
 ## 赞赏支持
 
 免费无广告、永无付费墙；如果它帮到过你，欢迎请作者喝杯咖啡，赞赏全凭自愿。
