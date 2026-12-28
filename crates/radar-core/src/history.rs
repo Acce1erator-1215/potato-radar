@@ -683,9 +683,18 @@ impl Settler {
         if !std::mem::take(&mut self.idle) {
             return None;
         }
+        // Most idle polls find only archives. Avoid a failed metadata lookup for the
+        // missing .jsonl of every packed battle; keep the original rank among all logs.
+        let pending = plain_logs(&self.logs);
+        if pending.is_empty() {
+            return None;
+        }
         let now = Instant::now();
         for (n, id) in log_ids(&self.logs).into_iter().enumerate() {
             if id == current || self.later.get(&id).is_some_and(|t| *t > now) {
+                continue;
+            }
+            if !pending.contains(&id) {
                 continue;
             }
             let file = log_file(&self.logs, &id);
@@ -990,7 +999,7 @@ pub(crate) fn pack_operations(logs: &Path, current: &str, dirs: &[PathBuf]) -> u
         }
         ok
     };
-    log_ids(logs).iter().filter(|id| pack(id)).count()
+    plain_logs(logs).iter().filter(|id| pack(id)).count()
 }
 
 /// Upper bound on a battle log read into memory (matches `log_pack`'s uncompressed limit).
@@ -1009,6 +1018,15 @@ fn read_own_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).ok()?;
     (buf.len() <= max_bytes).then_some(buf)
+}
+
+/// Candidate names only. Still check the actual file again before packing it.
+fn plain_logs(dir: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+        let name = e.file_name();
+        let id = name.to_str()?.strip_suffix(".jsonl")?;
+        e.file_type().ok()?.is_file().then(|| id.to_owned())
+    }).collect()
 }
 
 /// Battle ids in the log folder, newest first: the logs as `serve` writes them and the packed ones.
@@ -2245,6 +2263,23 @@ mod tests {
         std::fs::write(dir.join("20261210_140000.pack"), &whole[..whole.len() / 2]).unwrap();
         assert_eq!((curve(&dir, "20261210_140000"), read_log(&dir, "20261210_140000")), (None, None));
         assert!(dir.join("20261210_140000.pack").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archives_count_toward_the_newest_replay_window() {
+        let (dir, write) = aged_logs("packed-window");
+        let mut settler = Settler::new(dir.clone(), dir.join("no-replays"), None);
+        for n in 0..NEWEST {
+            std::fs::write(dir.join(format!("20261211_{n:06}.pack")), []).unwrap();
+        }
+        assert!(settler.poll().is_none());
+        assert!(settler.pack("").is_none());
+        let old = "20261210_010000";
+        write(old, "{\"battle\":{}}\n{\"clock\":1,\"live\":{\"players\":[{\"account\":1}]}}\n", QUIET.as_secs() + 60);
+        settler.looked = None;
+        assert!(settler.poll().is_none());
+        assert_eq!(settler.pack("").as_deref(), Some(old));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

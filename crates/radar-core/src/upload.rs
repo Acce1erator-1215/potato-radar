@@ -238,19 +238,19 @@ impl Uploader {
     /// The newest packed battle not sent yet, and its file.
     fn next(&self) -> Option<(String, PathBuf)> {
         let packs = self.logs.iter().filter(|dir| crate::own::dir(dir)).flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten());
-        let pick = |e: std::fs::DirEntry| {
-            if !e.file_type().ok()?.is_file() {
+        let now = Instant::now();
+        packs.filter_map(|e| {
+            let name = e.file_name();
+            let id = name.to_str()?.strip_suffix(".pack")?;
+            // An idle scan normally finds only packs we have already processed.
+            if !crate::history::is_id(id) || self.done.contains(id) || self.passed.contains(id)
+                || self.retry_at.get(id).is_some_and(|(_, at)| now < *at) || !e.file_type().ok()?.is_file()
+            {
                 return None;
             }
-            let id = e.file_name().to_str()?.strip_suffix(".pack")?.to_owned();
             let path = e.path();
-            (crate::history::is_id(&id) && crate::own::file(&path)).then_some((id, path))
-        };
-        let now = Instant::now();
-        packs
-            .filter_map(pick)
-            .filter(|(id, _)| !self.done.contains(id) && !self.passed.contains(id) && !self.retry_at.get(id).is_some_and(|(_, at)| now < *at))
-            .max()
+            crate::own::file(&path).then(|| (id.to_owned(), path))
+        }).max()
     }
 
     fn mark(&mut self, id: &str) {
