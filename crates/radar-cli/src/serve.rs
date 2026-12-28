@@ -1319,6 +1319,9 @@ pub(crate) fn replay_stamp(date_time: &str) -> String {
     parse_replay_stamp(date_time).unwrap_or_else(|| local_now().replace(['-', ':'], "").replace('T', "_"))
 }
 
+#[cfg(all(test, windows))]
+mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;

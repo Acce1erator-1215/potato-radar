@@ -61,6 +61,10 @@ fn maybe_activate_self_prior(
     let _ = slot.set((seat, prior));
 }
 
+pub(super) fn swing_frame(line: &serde_json::Value) -> Option<live::swings::Frame> {
+    serde_json::from_value(line["live"].clone()).ok()
+}
+
 /// Adds the feed's `line` to /live as `shown`; where the two differ, `raw` keeps the line itself for the log.
 fn show_line(state: &mut Served, raw: &mut Vec<(usize, String)>, shown: String, line: String) {
     if shown != line {
@@ -1271,7 +1275,7 @@ where
         }
         match poll {
             Some(Ok(Poll::Line(line))) => {
-                let frame = serde_json::from_value(line["live"].clone()).ok();
+                let frame = swing_frame(&line);
                 let line_str = line.to_string();
                 if let Some(file) = log.as_mut() {
                     if let Err(e) = writeln!(file, "{line_str}") {
