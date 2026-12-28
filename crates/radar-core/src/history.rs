@@ -168,8 +168,9 @@ fn compatible_result(entry: &Value, account: Option<i64>) -> bool {
     entry["account"].as_i64().zip(account).is_none_or(|(saved, owner)| saved == owner)
 }
 
-fn verified_result(entry: &Value, account: Option<i64>) -> bool {
-    account.is_none_or(|owner| entry["account"] == owner)
+// A recorder inferred from a same-second replay cannot disprove an existing result.
+fn keep_result(entry: &Value, log_owner: Option<i64>) -> bool {
+    log_owner.is_none_or(|owner| entry["account"] == owner)
 }
 
 /// Updates `history-results.json` for a single battle `id` (O(1) per commit instead of scanning every log with `list`).
@@ -188,10 +189,11 @@ pub fn record_result_for(cache: &Path, replay_dirs: &[PathBuf], defs: &Path, id:
         Err(_) => None,
     };
     let Some(mut known) = saved else { return };
-    let account = battle_account(&cache.with_file_name("live-log"), id).or(recorder);
-    if known.get(id).is_some_and(|entry| verified_result(entry, account)) {
+    let log_owner = battle_account(&cache.with_file_name("live-log"), id);
+    if known.get(id).is_some_and(|entry| keep_result(entry, log_owner)) {
         return;
     }
+    let account = log_owner.or(recorder);
     let found = known_outcome.filter(|_| account == recorder).or_else(|| {
         let (arena, stream) = replay::read(&find_replay(replay_dirs, id)?).ok()?;
         replay_end(defs, &arena, &stream, account)
@@ -290,7 +292,8 @@ fn list_with(
                 }
             },
         };
-        let Some((battle, mut account, mut region)) = recorded else { continue };
+        let Some((battle, log_owner, mut region)) = recorded else { continue };
+        let mut account = log_owner.or_else(|| known.get(id)?["account"].as_i64().filter(|&a| a > 0));
         if account.is_none() {
             if let Some(file) = find(id) {
                 let r_stamp = file_stamp(&file);
@@ -321,7 +324,7 @@ fn list_with(
                 };
             }
         }
-        if !known.get(id).is_some_and(|entry| verified_result(entry, account)) {
+        if !known.get(id).is_some_and(|entry| keep_result(entry, log_owner)) {
             if let Some(file) = find(id) {
                 let r_stamp = file_stamp(&file);
                 let skip = r_stamp.is_some_and(|st| {
@@ -359,7 +362,7 @@ fn list_with(
         if region.is_none() {
             region = account.and_then(crate::game::Region::from_account);
         }
-        let found = known.get(id).filter(|entry| compatible_result(entry, account));
+        let found = known.get(id).filter(|entry| compatible_result(entry, log_owner));
         out.push(json!({ "id": id, "battle": battle, "result": found.map(|f| &f["result"]), "duration": found.map(|f| &f["duration"]), "account": account, "region": region }));
     }
     {
@@ -510,8 +513,9 @@ fn review_with_log(
     let kept = std::fs::read_to_string(results).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|mut all| all[id].take());
     let end = |v: &Value| Some((["win", "loss", "draw"].into_iter().find(|r| v["result"] == *r)?, v["duration"].as_f64()?));
     let account = battle_owner(battle).0;
-    let end = replay.as_ref().and_then(|r| replay::outcome_for(&r.1, account)).map(|(result, seconds)| (result, seconds as f64))
-        .or_else(|| kept.as_ref().filter(|entry| compatible_result(entry, account)).and_then(end));
+    let cached = kept.as_ref().filter(|entry| compatible_result(entry, account)).and_then(end);
+    let decoded = || replay.as_ref().and_then(|r| replay::outcome_for(&r.1, account)).map(|(result, seconds)| (result, seconds as f64));
+    let end = if account.is_none() { cached.or_else(decoded) } else { decoded().or(cached) };
     let labels = replay.is_none().then(|| kept_results(log)).flatten();
     let results = match &replay {
         Some((arena, results)) => crate::recent::digest::columns_of(arena, results).map(|c| crate::review::Results::Packet(results, c)),
@@ -3482,6 +3486,28 @@ mod tests {
             "playersPublicInfo": { "7": [0, 0, 0, 0, 0, 0, 0] }
         });
         replay::with_results(&arena, &results)
+    }
+
+    #[test]
+    fn an_unknown_log_owner_keeps_the_cached_result_across_other_recordings() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-unknown-owner-{}", std::process::id()));
+        let (logs, cache, id) = (dir.join("live-log"), dir.join("history-results.json"), "20261218_050000");
+        std::fs::create_dir_all(&logs).unwrap();
+        let head = json!({"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"name":"me"}]},"enemies":{"players":[{"name":"a","account_id":"7"}]}}});
+        std::fs::write(log_file(&logs, id), format!("{head}\n")).unwrap();
+        std::fs::write(dir.join(format!("{id}_other.korablireplay")), finished_lesta_replay()).unwrap();
+        let dirs = std::slice::from_ref(&dir);
+        for cached in [json!({"result":"loss","duration":900}), json!({"result":"loss","duration":900,"account":8})] {
+            let saved = json!({id:cached}).to_string();
+            std::fs::write(&cache, &saved).unwrap();
+            let reviewed = review(&logs, id, dirs, &cache, &[], None).unwrap();
+            let row = list(&logs, dirs, &cache, &dir).remove(0);
+            let after = std::fs::read_to_string(&cache).unwrap();
+            assert_eq!((reviewed.result.as_deref(), row["result"].as_str(), row["duration"].as_u64(), after), (Some("loss"), Some("loss"), Some(900), saved.clone()));
+            record_result_for(&cache, dirs, &dir, id, Some(("win", 600)), Some(7));
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), saved);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
