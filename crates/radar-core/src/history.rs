@@ -1404,12 +1404,14 @@ pub struct RecheckReport {
     pub removed: Vec<String>,
     pub undecidable: Vec<String>,
     pub move_failed: bool,
+    /// A file was temporarily unavailable, or competing recordings could not be resolved.
+    pub deferred: bool,
 }
 
 /// Writes `modes-checked-2` beside `logs` once the full startup recheck (including personal correction) succeeds
 /// without any failed log backup move.
 pub fn mark_modes_checked(logs: &Path, report: &RecheckReport) {
-    if report.move_failed {
+    if report.move_failed || report.deferred {
         return;
     }
     let marker = logs.with_file_name(MODES_CHECKED);
@@ -1468,6 +1470,57 @@ fn unrecorded_label(arena: &Value) -> &str {
     }
 }
 
+/// The timestamp alone cannot authorize moving a log. Keep the usual one-random-replay
+/// path cheap, but check the recorder before a replay can remove a battle or change seen.
+fn mode_replay(files: &[PathBuf], mut log: Option<(&Path, &str)>) -> anyhow::Result<Option<(Value, Value)>> {
+    let mut selected: Option<(Value, Value)> = None;
+    let (mut owner, mut name) = (None, None);
+    let mut foreign = false;
+    for file in files {
+        let (arena, stream) = match replay::read(file) {
+            Ok(pair) => pair,
+            Err(e) if transient_anyhow_io(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let Some(results) = replay::results(&stream) else { continue };
+        if files.len() == 1 && crate::arena::random_json(&arena) && crate::arena::recorded_json(&arena) {
+            return Ok(Some((arena, results)));
+        }
+        if let Some((logs, id)) = log.take() {
+            if let Some(head) = try_read_head(logs, id)? {
+                (owner, _, name) = battle_owner(&head["battle"]);
+            }
+        }
+        let id = &results["accountDBID"];
+        let mut acc = id.as_i64().or_else(|| id.as_str()?.parse().ok()).filter(|&a| a > 0);
+        if owner.is_some() && acc.is_none() {
+            acc = replay::try_header_info(file)?.and_then(|header| header.0);
+        }
+        let player = arena["playerName"].as_str().filter(|n| !n.is_empty());
+        let same = match owner.zip(acc) {
+            Some((a, b)) => a == b,
+            None => name.as_deref().zip(player).is_none_or(|(a, b)| a == b),
+        };
+        if !same {
+            foreign = true;
+            continue;
+        }
+        if let Some((prior, packet)) = &selected {
+            anyhow::ensure!(
+                packet["arenaUniqueID"] == results["arenaUniqueID"]
+                    && packet["accountDBID"] == results["accountDBID"]
+                    && crate::arena::recorded_json(prior) == crate::arena::recorded_json(&arena)
+                    && crate::arena::random_json(prior) == crate::arena::random_json(&arena),
+                "同一秒有不同对局，保留原记录"
+            );
+        } else {
+            selected = Some((arena, results));
+        }
+    }
+    anyhow::ensure!(selected.is_some() || !foreign, "录像和日志的玩家不同，保留原记录");
+    Ok(selected)
+}
+
 /// Once, after the version that tells a finished battle's mode from its results (`arena::settle_group`, 2026-12-18):
 /// checks battles with replays by their results packet, and logs without a replay by their stored mode, bots, and
 /// empty-side check, moving removed logs to `live-log-removed\` and marking them non-random in `seen`. Passing `pvp`
@@ -1486,30 +1539,47 @@ pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::T
     for dir in replay_dirs {
         crate::recent::store::replays(dir, &mut files);
     }
-    let mut replay_by_id: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    let mut replay_by_id: std::collections::BTreeMap<String, Vec<PathBuf>> = std::collections::BTreeMap::new();
     for file in files {
         if let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(crate::recent::store::replay_id) {
-            replay_by_id.entry(id.to_owned()).or_insert(file);
+            let copies = replay_by_id.entry(id.to_owned()).or_insert_with(|| Vec::with_capacity(1));
+            if !copies.contains(&file) {
+                copies.push(file);
+            }
         }
     }
     let removed_dir = logs.with_file_name(REMOVED_LOGS);
     let mut report = RecheckReport::default();
     let mut handled = std::collections::HashSet::new();
 
-    for (id, file) in &replay_by_id {
+    for (id, copies) in &replay_by_id {
         let kept = [log_file(logs, id), logs.join(format!("{id}.pack"))];
         let has_log = logs_ok && kept.iter().any(|f| crate::own::file(f));
         let needs_seen = seen.has(id) && !seen.not_random(id);
         if !(needs_seen || has_log) {
             continue;
         }
-        let finished = replay::read(file).ok().and_then(|(arena, stream)| Some((arena, replay::results(&stream)?)));
+        let finished = match mode_replay(copies, has_log.then_some((logs, id.as_str()))) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("{id}: 模式复查暂缓，下次再试: {e}");
+                report.deferred = true;
+                handled.insert(id.clone());
+                continue;
+            }
+        };
         if let Some((arena, results)) = finished {
             handled.insert(id.clone());
-            if !crate::arena::recorded_json(&arena) {
-                if !seen.redo(&arena, &results, id) || !seen.not_random(id) {
-                    seen.mark_not_random(id);
+            let recorded = crate::arena::recorded_json(&arena);
+            if !recorded || (needs_seen && !crate::arena::random_json(&arena)) {
+                // Keep the log available for a retry until seen has the correction on disk.
+                let updated = seen.redo(&arena, &results, id) && seen.not_random(id);
+                if !updated && !seen.mark_not_random(id) {
+                    report.deferred = true;
+                    continue;
                 }
+            }
+            if !recorded {
                 for f in kept.iter().filter(|f| logs_ok && crate::own::file(f)) {
                     if let Err(e) = move_to_backup(f, &removed_dir) {
                         eprintln!("{id}: 不该记的局没移走: {e}");
@@ -1520,8 +1590,6 @@ pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::T
                 }
                 eprintln!("{id}: 结算说这局是{}，移到备份目录", unrecorded_label(&arena));
                 report.removed.push(id.clone());
-            } else if needs_seen && !crate::arena::random_json(&arena) && (!seen.redo(&arena, &results, id) || !seen.not_random(id)) {
-                seen.mark_not_random(id);
             }
         }
     }
@@ -1531,15 +1599,26 @@ pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::T
             if handled.contains(&id) {
                 continue;
             }
-            let Some(battle) = first_battle(logs, &id) else { continue };
-            if !battle_recorded(&battle) {
+            let head = match try_read_head(logs, &id) {
+                Ok(Some(head)) => head,
+                Err(e) if transient_anyhow_io(&e) => {
+                    report.deferred = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            let battle = &head["battle"];
+            if !battle_recorded(battle) {
+                if !seen.mark_not_random(&id) {
+                    report.deferred = true;
+                    continue;
+                }
                 for f in [log_file(logs, &id), logs.join(format!("{id}.pack"))].iter().filter(|f| crate::own::file(f)) {
                     if let Err(e) = move_to_backup(f, &removed_dir) {
                         eprintln!("{id}: 不该记的局没移走: {e}");
                         report.move_failed = true;
                     }
                 }
-                seen.mark_not_random(&id);
                 eprintln!("{id}: 日志显示这局不该记（模式 {}），移到备份目录", battle["mode"].as_str().unwrap_or("未知"));
                 report.removed.push(id);
             } else if battle["mode"].as_str() == Some("pvp") {
@@ -2646,6 +2725,128 @@ mod tests {
     }
 
     #[test]
+    fn recheck_matches_the_log_owner_before_moving_a_same_second_battle() {
+        let (root, _) = aged_logs("history-mode-copies");
+        let id = "20261218_050200";
+        let (own, foreign) = (root.join("own"), root.join("foreign"));
+        for d in [&own, &foreign] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(own.join(format!("{id}_own.korablireplay")), finished_lesta_replay()).unwrap();
+        let arena = json!({"clientVersionFromXml":"26,12,0,8873943","playerName":"b","matchGroup":"pvp","playersPerTeam":12});
+        let packet = json!({"arenaUniqueID":2,"accountDBID":8,"commonList":[1,4622,1797344620,0,9,1]});
+        let mut other = replay::with_results(&arena, &packet);
+        let pos = other.windows(5).position(|b| b == b"7.123").unwrap();
+        other[pos] = b'8';
+        std::fs::write(foreign.join(format!("{id}_room.korablireplay")), &other).unwrap();
+
+        let run = |case: &str, player: Value, dirs: &[PathBuf], removed: bool, checked: bool| {
+            let dir = root.join(case);
+            let logs = dir.join("live-log");
+            std::fs::create_dir_all(&logs).unwrap();
+            let head = json!({"battle":{"mode":"pvp","allies":{"players":[player]},"enemies":{"players":[{"name":"c"}]}}});
+            let original = log_file(&logs, id);
+            std::fs::write(&original, format!("{head}\n")).unwrap();
+            let seen = crate::seen::Table::open(dir.join(crate::seen::FILE));
+            let report = recheck_modes(&logs, dirs, &seen);
+            mark_modes_checked(&logs, &report);
+            assert_eq!(report.removed.len(), usize::from(removed), "{case}");
+            assert_eq!(original.exists(), !removed, "{case}");
+            assert_eq!(dir.join(REMOVED_LOGS).join(format!("{id}.jsonl")).exists(), removed, "{case}");
+            assert_eq!(seen.not_random(id), removed, "{case}");
+            assert_eq!(dir.join(MODES_CHECKED).exists(), checked, "{case}");
+        };
+        let me = json!({"is_self":true,"account_id":"7","name":"a"});
+        let dirs = [foreign.clone(), own.clone()];
+        run("foreign-first", me.clone(), &dirs, false, true);
+        run("own-first", me.clone(), &[own, foreign.clone()], false, true);
+        run("only-foreign", me, &dirs[..1], false, false);
+        run("anonymous", json!({"is_self":true}), &dirs, false, false);
+        run("legacy-name", json!({"is_self":true,"name":"b"}), &dirs, true, true);
+        std::fs::write(foreign.join(format!("{id}_another.korablireplay")), other).unwrap();
+        run("same-room-twice", json!({"is_self":true,"account_id":"8"}), &dirs, true, true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recheck_retries_after_a_locked_log_or_replay() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, _) = aged_logs("history-mode-locked");
+        let (logs, files) = (dir.join("live-log"), dir.join("replays"));
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::create_dir(&files).unwrap();
+        let id = "20261218_050200";
+        let log = log_file(&logs, id);
+        let room = files.join(format!("{id}_room.korablireplay"));
+        std::fs::write(&log, b"{\"battle\":{\"mode\":\"pvp\"}}\n").unwrap();
+        std::fs::write(&room, replay::training_room(true)).unwrap();
+        let seen = crate::seen::Table::open(dir.join(crate::seen::FILE));
+        let run = || {
+            let report = recheck_modes(&logs, std::slice::from_ref(&files), &seen);
+            mark_modes_checked(&logs, &report);
+        };
+        for file in [&log, &room] {
+            let _lock = std::fs::File::options().read(true).share_mode(0).open(file).unwrap();
+            run();
+            assert!(log.exists() && !seen.not_random(id) && !dir.join(MODES_CHECKED).exists());
+        }
+        run();
+        assert!(!log.exists() && seen.not_random(id) && dir.join(MODES_CHECKED).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn concurrent_mode_rechecks_preserve_the_last_log_when_seen_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, _) = aged_logs("history-mode-locked-seen");
+        let id = "20261218_050200";
+        for (case, mode) in [("log-only", None), ("training", Some(1)), ("ranked", Some(4))] {
+            let dir = root.join(case);
+            let (logs, files) = (dir.join("live-log"), dir.join("replays"));
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::create_dir(&files).unwrap();
+            let log = log_file(&logs, id);
+            let backup = dir.join(REMOVED_LOGS).join(format!("{id}.jsonl"));
+            let marker = dir.join(MODES_CHECKED);
+            let original = if mode.is_none() { r#"{"battle":{"mode":"cooperative"}}"# } else { r#"{"battle":{"mode":"pvp"}}"# };
+            std::fs::write(&log, original).unwrap();
+            if let Some(group) = mode {
+                let arena = json!({"clientVersionFromXml":"26,12,0,8873943","playerName":"a","matchGroup":"pvp","playersPerTeam":12});
+                let packet = json!({"arenaUniqueID":1,"accountDBID":7,"commonList":[1,4622,1797344620,0,9,group]});
+                std::fs::write(files.join(format!("{id}_mode.korablireplay")), replay::with_results(&arena, &packet)).unwrap();
+            }
+            let path = dir.join(crate::seen::FILE);
+            let row = json!({"id":id,"win":true,"p":[[7,3529455312_u64,1,900,50000,1,600]]});
+            std::fs::write(&path, format!("{row}\n")).unwrap();
+            let seen = crate::seen::Table::open(path.clone());
+            assert!(seen.has(id) && !seen.not_random(id));
+            let run = || {
+                let report = recheck_modes(&logs, std::slice::from_ref(&files), &seen);
+                mark_modes_checked(&logs, &report);
+                report
+            };
+            let lock = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+            std::thread::scope(|scope| {
+                let other = scope.spawn(run);
+                for report in [run(), other.join().unwrap()] {
+                    assert!(report.deferred && report.removed.is_empty(), "{case}: {report:?}");
+                }
+            });
+            assert!(!seen.not_random(id) && !marker.exists() && !backup.exists());
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), original);
+            drop(lock);
+            let retried = run();
+            let keep = mode == Some(4);
+            assert_eq!(retried.removed.len(), usize::from(!keep));
+            assert_eq!((log.exists(), backup.exists()), (keep, !keep));
+            assert!(marker.exists() && crate::seen::Table::open(path).not_random(id));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn recheck_modes_cleans_unrecorded_logs_stats_and_seen_and_keeps_undecidable() {
         let dir = std::env::temp_dir().join(format!("potato-radar-recheck-2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2688,7 +2889,9 @@ mod tests {
         std::fs::write(logs.join("20261214_103000.jsonl"), mk_log("pvp", 1, 0)).unwrap();
         // 3. cooperative, no replay -> removable by log
         std::fs::write(logs.join("20261214_110000.jsonl"), mk_log("cooperative", 9, 9)).unwrap();
-        std::fs::write(logs.join("20261215_211927.jsonl"), mk_log("pvp", 12, 12)).unwrap();
+        // The training-room fixture was recorded by account 7.
+        let room_log = mk_log("pvp", 12, 12).replace("2000000001", "7").replace("Player_A_0", "a");
+        std::fs::write(logs.join("20261215_211927.jsonl"), room_log).unwrap();
         std::fs::write(replays.join("20261215_211927_PASB740-New-Jersey_00_CO_ocean.korablireplay"), replay::training_room(true)).unwrap();
         // 5. 12-a-side pvp, no replay -> undecidable, stays
         std::fs::write(logs.join("20261214_120000.jsonl"), mk_log("pvp", 12, 12)).unwrap();
