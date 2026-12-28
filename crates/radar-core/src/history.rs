@@ -1194,34 +1194,29 @@ pub fn read_refresh_log(log_dir: &Path, id: &str) -> Option<Vec<u8>> {
 
 /// A log's first line as JSON (`{"battle": …, "seats": …}`), validated and bounded without reading the frames after it.
 pub fn read_head(log_dir: &Path, id: &str) -> Option<Value> {
-    if !is_id(id) || !crate::own::dir(log_dir) {
-        return None;
-    }
-    let file = log_file(log_dir, id);
-    if !crate::own::absent(&file) {
-        if !crate::own::file(&file) {
-            return None;
+    try_read_head(log_dir, id).ok().flatten()
+}
+
+/// A readable log with a damaged header has no known owner. An unavailable log
+/// (e.g. a sharing violation) may still have one, so an import must defer it.
+pub fn try_read_head(log_dir: &Path, id: &str) -> anyhow::Result<Option<Value>> {
+    anyhow::ensure!(is_id(id) && crate::own::dir(log_dir), "invalid log location");
+    let (path, packed, _) = active_log_file(log_dir, id).ok_or_else(|| anyhow::anyhow!("log unavailable"))?;
+    let f = std::fs::File::open(path)?;
+    let line = if packed {
+        anyhow::ensure!(f.metadata()?.len() <= MAX_LOG_BYTES as u64, "log too large");
+        match log_pack::head(f.take(MAX_LOG_BYTES as u64)) {
+            Ok(head) => head,
+            Err(e) if transient_anyhow_io(&e) => return Err(e),
+            Err(_) => return Ok(None),
         }
-        let f = std::fs::File::open(&file).ok()?;
+    } else {
         let mut line = Vec::new();
-        std::io::BufReader::new(f.take((MAX_HEAD_BYTES as u64).saturating_add(1)))
-            .read_until(b'\n', &mut line)
-            .ok()?;
-        if line.is_empty() || line.len() > MAX_HEAD_BYTES {
-            return None;
-        }
-        return serde_json::from_slice(&line).ok();
-    }
-    let packed = file.with_extension("pack");
-    if !crate::own::file(&packed) {
-        return None;
-    }
-    let f = std::fs::File::open(&packed).ok()?;
-    if f.metadata().ok()?.len() > MAX_LOG_BYTES as u64 {
-        return None;
-    }
-    let head = log_pack::head(f.take(MAX_LOG_BYTES as u64)).ok()?;
-    serde_json::from_slice(&head).ok()
+        std::io::BufReader::new(f.take((MAX_HEAD_BYTES as u64).saturating_add(1))).read_until(b'\n', &mut line)?;
+        anyhow::ensure!(line.len() <= MAX_HEAD_BYTES, "log header too large");
+        line
+    };
+    Ok(serde_json::from_slice(&line).ok())
 }
 
 fn try_first_line(log_dir: &Path, id: &str, listing: bool) -> anyhow::Result<Option<Value>> {

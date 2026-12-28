@@ -168,6 +168,9 @@ impl Backup {
         let mut files = Vec::new();
         walk(&log_dir, LOGS, &mut files);
         let mut have: HashSet<String> = files.iter().filter(|n| is_log(n)).filter_map(|n| battle(n)).collect();
+        let local_log_owner = |id: &str| {
+            radar_core::history::try_read_head(&log_dir, id).map(|head| head.and_then(|h| radar_core::history::battle_owner(&h["battle"]).0))
+        };
         let mut owners: HashMap<String, i64> = self.recent.with_rows(|rows| rows.iter().filter_map(|r| Some((r.id.clone(), confirmed(r)?))).collect());
         let mut conflicts = HashSet::new();
         let mut checked = HashSet::new();
@@ -178,12 +181,11 @@ impl Backup {
             if have.contains(id) {
                 checked.insert(id.as_str());
                 if local.is_none() {
-                    // An inaccessible header is not evidence that this is an old log with no account.
-                    let Some(head) = radar_core::history::read_head(&log_dir, id) else {
+                    let Ok(account) = local_log_owner(id) else {
                         conflicts.insert(id.clone());
                         continue;
                     };
-                    local = radar_core::history::battle_owner(&head["battle"]).0;
+                    local = account;
                 }
             }
             if local.is_some_and(|a| a != owner) {
@@ -202,15 +204,11 @@ impl Backup {
             let exists = !have.insert(id.clone());
             let mut local = owners.get(&id).copied();
             if exists && local.is_none() {
-                let Some(head) = radar_core::history::read_head(&log_dir, &id) else {
-                    // With no owner in either row or result, preserve legacy imports
-                    // unless the incoming log itself has an identity to verify.
-                    if log_owner(name, &read(name)?).is_some() {
-                        conflicts.insert(id);
-                    }
+                let Ok(account) = local_log_owner(&id) else {
+                    conflicts.insert(id);
                     continue;
                 };
-                local = radar_core::history::battle_owner(&head["battle"]).0;
+                local = account;
                 if local.is_none() {
                     continue;
                 }
@@ -807,6 +805,30 @@ mod tests {
         assert!(backup.recent.rows().is_empty(), "{first}");
         assert_eq!(run(&backup, true, &wrong)["rows"], 0);
         assert_eq!(run(&backup, true, &archive("own.zip", 2_000_000_001))["rows"], 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn readable_damaged_logs_allow_missing_rows_and_results_to_be_restored() {
+        let ids = ["20261201_100000", "20261201_110000"];
+        let (data, backup) = folder("damaged-head", &[("live-log/20261201_100000.jsonl", ""), ("live-log/20261201_110000.jsonl", "{\"battle\":")]);
+        let mut out = Writer::new(Vec::new(), AT);
+        let mut restored = String::new();
+        for id in ids {
+            let mut r: Row = serde_json::from_str(&rows(&[id], 12345.0)).unwrap();
+            r.account = Some(2_000_000_001);
+            restored += &format!("{}\n", serde_json::to_string(&r).unwrap());
+        }
+        out.add(RECENT, restored.as_bytes()).unwrap();
+        let results: Map<String, Value> = ids.map(|id| (id.into(), json!({"result":"loss","duration":600}))).into_iter().collect();
+        out.add(RESULTS, &serde_json::to_vec(&results).unwrap()).unwrap();
+        let zip = data.join("restore.zip");
+        std::fs::write(&zip, out.finish().unwrap()).unwrap();
+        let said = run(&backup, true, &zip);
+        assert_eq!(said["rows"], 2, "{said}");
+        assert_eq!(said["results"], 2);
+        assert_eq!(backup.recent.rows().len(), 2);
+        assert_eq!(serde_json::from_slice::<Map<String, Value>>(&std::fs::read(data.join(RESULTS)).unwrap()).unwrap(), results);
         std::fs::remove_dir_all(data).unwrap();
     }
 
