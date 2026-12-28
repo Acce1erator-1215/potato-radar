@@ -58,6 +58,17 @@ struct Entry {
 }
 
 impl Entry {
+    fn covers(&self, opts: Options) -> bool {
+        (self.karma || !opts.karma) && (self.yuyuko || !opts.yuyuko) && (self.full || opts.mode != Mode::Full)
+    }
+
+    fn row(&self, at: u64) -> RawPlayer {
+        let mut p = self.player.clone();
+        p.evidence = crate::fetch::Evidence::cached("local", at, at.checked_sub(self.at));
+        p.evidence.hint = self.hint.unwrap_or_default();
+        p
+    }
+
     /// Same-timestamp merge: preserves optional fields and flags upgraded on disk without changing `at`
     /// (e.g. `one_battle::keep` upgrading `karma`/`yuyuko`/`full`/`deep`/`clan`/`recent`/deep `hint`).
     fn merge_same_at(&mut self, other: Self) {
@@ -127,22 +138,20 @@ impl PlayerCache {
         Self { entries: read(path.as_ref()), path, dirty: false }
     }
 
-    /// A full hit: younger than `max_age` seconds, and stored with every optional source `opts` asks for.
-    fn get(&self, region: Region, name: &str, opts: Options, max_age: u64, at: u64) -> Option<RawPlayer> {
+    fn fresh_entry(&self, region: Region, name: &str, max_age: u64, at: u64) -> Option<&Entry> {
         if is_streamer_alias(name) {
             return None;
         }
         let e = self.entries.get(&key(region, name))?;
-        let fresh = at.saturating_sub(e.at) < max_age;
-        (fresh && (e.karma || !opts.karma) && (e.yuyuko || !opts.yuyuko) && (e.full || opts.mode != Mode::Full)).then(|| {
-            let mut p = e.player.clone();
-            p.evidence = crate::fetch::Evidence::cached("local", at, at.checked_sub(e.at));
-            p.evidence.hint = e.hint.unwrap_or_default();
-            p
-        })
+        (at.saturating_sub(e.at) < max_age).then_some(e)
     }
 
-    /// The stats are usable whatever optional sources came with them.
+    #[cfg(test)]
+    fn get(&self, region: Region, name: &str, opts: Options, max_age: u64, at: u64) -> Option<RawPlayer> {
+        self.fresh_entry(region, name, max_age, at).filter(|e| e.covers(opts)).map(|e| e.row(at))
+    }
+
+    #[cfg(test)]
     fn stats(&self, region: Region, name: &str, max_age: u64, at: u64) -> Option<RawPlayer> {
         self.get(region, name, Options::default(), max_age, at)
     }
@@ -157,19 +166,20 @@ impl PlayerCache {
     // Resolve a verified identity before reading the cache. Plan::know must never relabel somebody else's stats.
     fn plan_for(&self, names: &[String], opts: Options, max_age: u64, identity: impl Fn(&str) -> Option<(Region, Option<i64>)>) -> Plan {
         let at = now();
-        let (mut players, mut need_stats, mut need_extras) = (Vec::new(), Vec::new(), Vec::new());
+        let mut players = Vec::with_capacity(names.len());
+        let mut need_stats = Vec::with_capacity(names.len());
+        let mut need_extras = Vec::with_capacity(names.len());
         for name in names {
             let hit = identity(name).and_then(|(region, id)| {
-                let p = self.stats(region, name, max_age, at)?;
-                if id.is_some() && p.account_id.as_deref().and_then(|s| s.parse().ok()) != id {
-                    return None;
-                }
-                let extras = p.account_id.is_some() && self.get(region, name, opts, max_age, at).is_none();
-                Some((p, extras))
+                let entry = self.fresh_entry(region, name, max_age, at)?;
+                (id.is_none() || entry.player.account_id.as_deref().and_then(|s| s.parse().ok()) == id).then_some(entry)
             });
-            let missing = hit.is_none();
-            let (p, extras) = hit.unwrap_or_else(|| (RawPlayer::new(name), opts.yuyuko));
-            need_stats.push(missing && p.status != Status::Bot);
+            // A hit needs just one copy of the player, including the entire ship history.
+            let (p, extras) = match hit {
+                Some(e) => (e.row(at), e.player.account_id.is_some() && !e.covers(opts)),
+                None => (RawPlayer::new(name), opts.yuyuko),
+            };
+            need_stats.push(hit.is_none() && p.status != Status::Bot);
             // a fresh player's karma comes with the stats; the account id is not known yet, and the fetch settles those without one
             need_extras.push(p.status != Status::Bot && extras);
             players.push(p);
@@ -613,6 +623,26 @@ mod tests {
         assert_eq!(plan.players[0].account_id.as_deref(), Some("7000000001"));
         assert_eq!(plan.players[1].name, "B");
         assert_eq!(plan.players[1].status, Status::Ready);
+    }
+
+    #[test]
+    fn plan_keeps_the_verified_ship_history_when_only_extras_are_missing() {
+        let mut cache = PlayerCache::load(None);
+        let mut p = player("Abc");
+        p.ships.insert("99".into(), Combat { battles: 12, ..Default::default() });
+        let at = now() - 60;
+        cache.entries.insert(key(Region::Asia, "Abc"), Entry { at, karma: true, yuyuko: true, full: false, hint: None, player: p });
+        let opts = Options { karma: true, yuyuko: true, mode: Mode::Full };
+        let plan = |id, opts| cache.plan_for(&["abc".into()], opts, KEEP_SECS, |_| Some((Region::Asia, Some(id))));
+        let mut partial = plan(1, opts);
+        assert_eq!(partial.players[0].pending, ["extras"]);
+        assert_eq!(partial.players[0].research("99", &crate::ships::Catalog::load(None))["fetched_at"], at);
+        partial.players[0].ships.clear();
+        let hit = plan(1, Options { mode: Mode::NoApi, ..opts });
+        assert!(hit.players[0].pending.is_empty());
+        assert_eq!(hit.players[0].ships["99"].battles, 12);
+        let other = plan(2, opts);
+        assert!(other.need_stats[0] && other.players[0].ships.is_empty());
     }
 
     #[test]
