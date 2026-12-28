@@ -156,11 +156,11 @@ impl PlayerCache {
     }
 
     // Resolve a verified identity before reading the cache. Plan::know must never relabel somebody else's stats.
-    fn plan_for(&self, names: &[String], opts: Options, max_age: u64, identity: impl Fn(&str) -> Option<(Region, Option<i64>)>) -> Plan {
+    fn plan_for(&self, names: &[String], opts: Options, max_age: u64, identity: impl Fn(usize) -> Option<(Region, Option<i64>)>) -> Plan {
         let at = now();
         let (mut players, mut need_stats, mut need_extras) = (Vec::new(), Vec::new(), Vec::new());
-        for name in names {
-            let hit = identity(name).and_then(|(region, id)| {
+        for (i, name) in names.iter().enumerate() {
+            let hit = identity(i).and_then(|(region, id)| {
                 let p = self.stats(region, name, max_age, at)?;
                 if id.is_some() && p.account_id.as_deref().and_then(|s| s.parse().ok()) != id {
                     return None;
@@ -186,8 +186,12 @@ impl PlayerCache {
     fn roster_plan_at(&self, region: Region, arena: &crate::arena::Arena, opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>, max_age: u64) -> Plan {
         let names: Vec<_> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
         let cw = arena.clan() && !arena.lesta() && region != Region::Cn;
-        let mut plan = self.plan_for(&names, opts, max_age, |name| {
-            let id = ids.get(name).and_then(|entry| entry.human);
+        let mut plan = self.plan_for(&names, opts, max_age, |i| {
+            let key = crate::live::replay::roster_key(&arena.vehicles, &arena.vehicles[i], ids);
+            let id = ids.get(key.as_ref()).and_then(|entry| entry.human);
+            if matches!(key, std::borrow::Cow::Owned(_)) && id.is_none() {
+                return None;
+            }
             if cw {
                 Some((Region::from_account(id?).filter(|r| r.is_wg())?, id))
             } else if region.is_wg() {

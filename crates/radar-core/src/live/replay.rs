@@ -400,7 +400,21 @@ pub fn accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8]) -> Hash
     accounts_of(roster_decoder(defs, stream).players())
 }
 
-/// Like `accounts`, keyed by each seat's name in `vehicles` when its unique entity `id` matches `Player::id` in the
+/// A duplicate nickname cannot identify a human seat across WG realms. Only the roster map
+/// uses the qualified key; player names and the persistent cache remain unchanged.
+pub fn roster_key<'a>(
+    vehicles: &[crate::arena::Vehicle], v: &'a crate::arena::Vehicle, ids: &HashMap<String, RosterAccount>,
+) -> std::borrow::Cow<'a, str> {
+    // Preserve the existing shared account/has_bot entry for event localisation keys.
+    let shared_bot = crate::arena::is_key_bot_name(&v.name) && ids.get(&v.name).is_some_and(|e| e.has_bot);
+    if !v.is_bot() && !shared_bot && vehicles.iter().filter(|seat| seat.name == v.name).nth(1).is_some() {
+        format!("\0{}\0{}", v.id, v.name).into()
+    } else {
+        v.name.as_str().into()
+    }
+}
+
+/// Like `accounts`, keyed by each seat's `roster_key` when its unique entity `id` matches `Player::id` in the
 /// replay roster (falling back to the roster's own `name`). Survives client-side renaming mods such as StreamerMode
 /// that overwrite `tempArenaInfo.json` nicknames with `Player_000` while leaving `vehicles[].id` and `accountDBID`
 /// intact.
@@ -409,7 +423,7 @@ pub fn accounts_for(defs: super::Defs, stream: &[u8], vehicles: &[crate::arena::
 }
 
 pub fn accounts_for_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
-    accounts_of_for(roster_decoder_for(defs, stream, vehicles.len(), false).players(), vehicles)
+    seat_accounts(roster_decoder_for(defs, stream, vehicles.len(), false).players(), vehicles)
 }
 
 fn roster_decoder(defs: std::sync::Arc<super::Defs>, stream: &[u8]) -> Decoder {
@@ -438,6 +452,33 @@ use crate::arena::is_streamer_alias;
 
 fn accounts_of(players: &[super::decoder::Player]) -> HashMap<String, RosterAccount> {
     accounts_of_for(players, &[])
+}
+
+// An ordinary battle may include namesakes from other realms. Never reuse the aggregate
+// by name for these seats, even if only one of their account ids has arrived so far.
+fn seat_accounts(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
+    let mut out = accounts_of_for(players, vehicles);
+    for v in vehicles {
+        let std::borrow::Cow::Owned(key) = roster_key(vehicles, v, &out) else { continue };
+        out.remove(&v.name);
+        if vehicles.iter().filter(|other| other.id == v.id).count() != 1 {
+            continue;
+        }
+        let mut matches = players.iter().filter(|p| p.list != 2 && p.id == v.id);
+        let Some(p) = matches.next() else { continue };
+        if matches.next().is_some() || p.ship.is_none() || p.ship != v.ship_id.parse().ok()
+            || (!is_streamer_alias(&v.name) && p.name.as_ref() != Some(&v.name))
+        {
+            continue;
+        }
+        let Some(id) = p.account else { continue };
+        let human = p.list == 0 && id > 0;
+        if human && players.iter().filter(|other| other.list == 0 && other.account == Some(id)).count() != 1 {
+            continue;
+        }
+        out.insert(key, RosterAccount { human: human.then_some(id), has_bot: !human });
+    }
+    out
 }
 
 fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
@@ -499,7 +540,7 @@ pub fn voted_accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8], a
     } else if arena.clan() && !arena.lesta() {
         matched_wg_clan_accounts(&decoder, arena).unwrap_or_default()
     } else {
-        accounts_of_for(decoder.players(), &arena.vehicles)
+        seat_accounts(decoder.players(), &arena.vehicles)
     }
 }
 
@@ -998,6 +1039,22 @@ pub(crate) mod tests {
         let dup_got = accounts_of_for(&dup_players, &dup_vehicles);
         assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), has_bot: false }));
         assert!(!dup_got.contains_key("Player_000"));
+    }
+
+    #[test]
+    fn namesake_seats_require_unique_roster_entities_and_matching_ships() {
+        use super::super::decoder::Player;
+        let seat = |id, ship: &str| crate::arena::Vehicle { id, name: "Same".into(), relation: 2, ship_id: ship.into() };
+        let human = |id, ship, account| Player { id, name: Some("Same".into()), account: Some(account), ship: Some(ship), list: 0, ..Default::default() };
+        let seats = [seat(2, "102"), seat(3, "103")];
+        let ally = human(2, 102, 2_000_000_901);
+        let foe = human(3, 103, 500_000_902);
+        assert!(seat_accounts(&[ally.clone(), foe], &[seat(2, "102"), seat(2, "103")]).is_empty());
+        assert!(seat_accounts(&[ally.clone(), human(3, 103, 2_000_000_901)], &seats).is_empty());
+        let roles = seat_accounts(&[ally, human(3, 104, 500_000_902)], &seats);
+        assert!(!roles.contains_key("Same"));
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[roster_key(&seats, &seats[0], &roles).as_ref()].human, Some(2_000_000_901));
     }
 
     #[test]
