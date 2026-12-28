@@ -65,7 +65,7 @@ fn parse_owner_block(block: &[u8]) -> Option<i64> {
     acc.parse::<i64>().ok().filter(|&id| id > 0)
 }
 
-fn try_header_info(path: &Path) -> std::io::Result<Option<(Option<i64>, Option<String>)>> {
+pub(crate) fn try_header_info(path: &Path) -> std::io::Result<Option<(Option<i64>, Option<String>)>> {
     let mut f = std::fs::File::open(path)?;
     let mut head = [0u8; 8];
     f.read_exact(&mut head)?;
@@ -123,10 +123,6 @@ pub fn header_arena(path: &Path) -> Option<serde_json::Value> {
 /// Recording player's account id from the replay header's last block (`"<account id>.<number>"`), without decrypting.
 pub fn owner_account(path: &Path) -> Option<i64> {
     header_info(path)?.0
-}
-
-pub(crate) fn try_owner_account(path: &Path) -> std::io::Result<Option<i64>> {
-    Ok(try_header_info(path)?.and_then(|(acc, _)| acc))
 }
 
 /// (arena JSON, packet stream) of a finished replay. Once over, the arena's `matchGroup` is the mode its results say
