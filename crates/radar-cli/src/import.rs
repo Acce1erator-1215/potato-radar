@@ -482,8 +482,10 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
                     };
                 }
             }
+            let mut recorder = None;
             let committed = match done {
                 Ok(Staged::File { path, account }) => {
+                    recorder = Some(account);
                     let dest = self.logs.join(format!("{id}.jsonl"));
                     let res = commit_log(self.logs, &path, &dest, account);
                     let _ = radar_core::own::remove_dir_all(&self.stage.join(&id));
@@ -504,7 +506,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
                     self.recent.relog(&id, log);
                     // Only persist this battle's result into history-results.json (O(1) instead of rescanning all logs).
                     let _held = self.cfg.listing.lock().unwrap_or_else(|e| e.into_inner());
-                    history::record_result(&self.cfg.data.join("history-results.json"), &self.cfg.replays, &self.cfg.models.join("defs"), &id, outcome);
+                    history::record_result_for(&self.cfg.data.join("history-results.json"), &self.cfg.replays, &self.cfg.models.join("defs"), &id, outcome, recorder);
                 }
                 Err(e) => {
                     self.failed_ids.insert(id.clone());

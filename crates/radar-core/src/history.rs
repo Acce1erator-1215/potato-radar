@@ -53,7 +53,7 @@ struct ListCacheDir {
     dir: PathBuf,
     heads: HashMap<String, HeadCacheEntry>,
     /// Replays already decoded without finding an ending outcome, keyed by id.
-    unfinished: HashMap<String, (PathBuf, FileStamp, PathBuf)>,
+    unfinished: HashMap<String, (PathBuf, FileStamp, PathBuf, Option<i64>)>,
     /// Replay owner account lookups for logs whose battle header lacks `account_id`.
     owners: HashMap<String, (PathBuf, FileStamp, Option<i64>)>,
 }
@@ -157,8 +157,28 @@ thread_local! {
     static REPLAY_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn replay_end(defs: &Path, arena: &Value, stream: &[u8], account: Option<i64>) -> Option<(&'static str, u64)> {
+    replay::results(stream).and_then(|r| replay::outcome_for(&r, account))
+        .or_else(|| replay::decoded_outcome_for(defs, arena, stream, account))
+}
+
+// Old caches lack a perspective. Keep them when the replay has expired, but check
+// them once while the replay is available. Never use a different player's result.
+fn compatible_result(entry: &Value, account: Option<i64>) -> bool {
+    entry["account"].as_i64().zip(account).is_none_or(|(saved, owner)| saved == owner)
+}
+
+fn verified_result(entry: &Value, account: Option<i64>) -> bool {
+    account.is_none_or(|owner| entry["account"] == owner)
+}
+
 /// Updates `history-results.json` for a single battle `id` (O(1) per commit instead of scanning every log with `list`).
 pub fn record_result(cache: &Path, replay_dirs: &[PathBuf], defs: &Path, id: &str, known_outcome: Option<(&str, u64)>) {
+    record_result_for(cache, replay_dirs, defs, id, known_outcome, None);
+}
+
+/// The import has already decoded the recorder's result. Reuse it only for that player.
+pub fn record_result_for(cache: &Path, replay_dirs: &[PathBuf], defs: &Path, id: &str, known_outcome: Option<(&str, u64)>, recorder: Option<i64>) {
     if !is_id(id) {
         return;
     }
@@ -168,15 +188,16 @@ pub fn record_result(cache: &Path, replay_dirs: &[PathBuf], defs: &Path, id: &st
         Err(_) => None,
     };
     let Some(mut known) = saved else { return };
-    if known.contains_key(id) {
+    let account = battle_account(&cache.with_file_name("live-log"), id).or(recorder);
+    if known.get(id).is_some_and(|entry| verified_result(entry, account)) {
         return;
     }
-    let found = known_outcome.or_else(|| {
-        let ended = |(arena, stream): (Value, Vec<u8>)| replay::results(&stream).and_then(|r| replay::outcome(&r)).or_else(|| replay::decoded_outcome(defs, &arena, &stream));
-        find_replay(replay_dirs, id).and_then(|f| replay::read(&f).ok()).and_then(ended)
+    let found = known_outcome.filter(|_| account == recorder).or_else(|| {
+        let (arena, stream) = replay::read(&find_replay(replay_dirs, id)?).ok()?;
+        replay_end(defs, &arena, &stream, account)
     });
     let Some((result, duration)) = found else { return };
-    known.insert(id.to_owned(), json!({ "result": result, "duration": duration }));
+    known.insert(id.to_owned(), json!({ "result": result, "duration": duration, "account": account }));
     if let Err(e) = crate::cache::replace(cache, Value::Object(known).to_string()) {
         eprintln!("对局结果缓存保存失败: {e}");
     }
@@ -209,7 +230,7 @@ fn list_with(
     };
     let writable = saved.is_some();
     let mut known = saved.unwrap_or_default();
-    let before = known.len();
+    let mut changed = false;
     let ids = log_ids(log_dir);
     let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut replays: Option<HashMap<String, PathBuf>> = None;
@@ -270,41 +291,6 @@ fn list_with(
             },
         };
         let Some((battle, mut account, mut region)) = recorded else { continue };
-        if !cached {
-            if let Some(file) = find(id) {
-                let r_stamp = file_stamp(&file);
-                let skip = r_stamp.is_some_and(|st| {
-                    cached_dir.unfinished.get(id).is_some_and(|(p, prev, d)| *p == file && *prev == st && d.as_path() == defs)
-                });
-                if !skip {
-                    #[cfg(test)]
-                    REPLAY_DECODE_COUNT.with(|c| c.set(c.get() + 1));
-                    let ended = |(arena, stream): (Value, Vec<u8>)| replay::results(&stream).and_then(|r| replay::outcome(&r)).or_else(|| replay::decoded_outcome(defs, &arena, &stream));
-                    match read_replay(&file) {
-                        Ok(pair) => {
-                            if let Some((result, duration)) = ended(pair) {
-                                known.insert(id.clone(), json!({ "result": result, "duration": duration }));
-                                cached_dir.unfinished.remove(id);
-                            } else if let Some(st) = r_stamp {
-                                cached_dir.unfinished.insert(id.clone(), (file, st, defs.to_path_buf()));
-                            }
-                        }
-                        Err(e) if transient_anyhow_io(&e) => {
-                            cached_dir.unfinished.remove(id);
-                        }
-                        Err(_) => {
-                            if let Some(st) = r_stamp {
-                                cached_dir.unfinished.insert(id.clone(), (file, st, defs.to_path_buf()));
-                            }
-                        }
-                    }
-                }
-            } else {
-                cached_dir.unfinished.remove(id);
-            }
-        } else {
-            cached_dir.unfinished.remove(id);
-        }
         if account.is_none() {
             if let Some(file) = find(id) {
                 let r_stamp = file_stamp(&file);
@@ -335,10 +321,45 @@ fn list_with(
                 };
             }
         }
+        if !known.get(id).is_some_and(|entry| verified_result(entry, account)) {
+            if let Some(file) = find(id) {
+                let r_stamp = file_stamp(&file);
+                let skip = r_stamp.is_some_and(|st| {
+                    cached_dir.unfinished.get(id).is_some_and(|(p, prev, d, owner)| *p == file && *prev == st && d.as_path() == defs && *owner == account)
+                });
+                if !skip {
+                    #[cfg(test)]
+                    REPLAY_DECODE_COUNT.with(|c| c.set(c.get() + 1));
+                    match read_replay(&file) {
+                        Ok((arena, stream)) => {
+                            if let Some((result, duration)) = replay_end(defs, &arena, &stream, account) {
+                                known.insert(id.clone(), json!({ "result": result, "duration": duration, "account": account }));
+                                changed = true;
+                                cached_dir.unfinished.remove(id);
+                            } else if let Some(st) = r_stamp {
+                                cached_dir.unfinished.insert(id.clone(), (file, st, defs.to_path_buf(), account));
+                            }
+                        }
+                        Err(e) if transient_anyhow_io(&e) => {
+                            cached_dir.unfinished.remove(id);
+                        }
+                        Err(_) => {
+                            if let Some(st) = r_stamp {
+                                cached_dir.unfinished.insert(id.clone(), (file, st, defs.to_path_buf(), account));
+                            }
+                        }
+                    }
+                }
+            } else {
+                cached_dir.unfinished.remove(id);
+            }
+        } else {
+            cached_dir.unfinished.remove(id);
+        }
         if region.is_none() {
             region = account.and_then(crate::game::Region::from_account);
         }
-        let found = known.get(id);
+        let found = known.get(id).filter(|entry| compatible_result(entry, account));
         out.push(json!({ "id": id, "battle": battle, "result": found.map(|f| &f["result"]), "duration": found.map(|f| &f["duration"]), "account": account, "region": region }));
     }
     {
@@ -349,7 +370,7 @@ fn list_with(
             lists.pop_front();
         }
     }
-    if writable && known.len() != before {
+    if writable && changed {
         if let Err(e) = crate::cache::replace(cache, Value::Object(known).to_string()) {
             eprintln!("对局结果缓存保存失败: {e}");
         }
@@ -488,7 +509,9 @@ fn review_with_log(
     let replay = find_replay(replay_dirs, id).and_then(|f| replay::read(&f).ok()).and_then(|(arena, stream)| Some((arena, replay::results(&stream)?)));
     let kept = std::fs::read_to_string(results).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|mut all| all[id].take());
     let end = |v: &Value| Some((["win", "loss", "draw"].into_iter().find(|r| v["result"] == *r)?, v["duration"].as_f64()?));
-    let end = kept.as_ref().and_then(end).or_else(|| replay.as_ref().and_then(|r| replay::outcome(&r.1)).map(|(result, seconds)| (result, seconds as f64)));
+    let account = battle_owner(battle).0;
+    let end = replay.as_ref().and_then(|r| replay::outcome_for(&r.1, account)).map(|(result, seconds)| (result, seconds as f64))
+        .or_else(|| kept.as_ref().filter(|entry| compatible_result(entry, account)).and_then(end));
     let labels = replay.is_none().then(|| kept_results(log)).flatten();
     let results = match &replay {
         Some((arena, results)) => crate::recent::digest::columns_of(arena, results).map(|c| crate::review::Results::Packet(results, c)),
@@ -914,7 +937,7 @@ pub fn settle(mut last: Value, battle: &Value, arena: &Value, results: &Value, b
         live[key] = value;
     }
     // how it ended for the player, from the replay: the uploaded packs had no result (user, 2026-12-19: "可以，就这么做")
-    if let Some((result, _)) = replay::outcome(results) {
+    if let Some((result, _)) = replay::outcome_for(results, battle_owner(battle).0) {
         live["result"] = json!(result);
     }
     last["clock"] = json!(last["clock"].as_f64()? + 1.0); // the windows tell a new frame by its clock
@@ -1519,7 +1542,7 @@ pub fn recent_battles(log_dir: &Path, results_cache: &Path, before_secs: i64, wi
             continue;
         }
         let Some(battle) = first_battle(log_dir, &id) else { continue };
-        if !battle_recorded(&battle) || battle["mode"].as_str().is_some_and(|m| m != "pvp") || battle_has_bots(&battle) {
+        if !compatible_result(res, battle_owner(&battle).0) || !battle_recorded(&battle) || battle["mode"].as_str().is_some_and(|m| m != "pvp") || battle_has_bots(&battle) {
             continue;
         }
         let dmg: HashMap<i64, i64> = read_log(log_dir, &id)
@@ -3459,6 +3482,68 @@ mod tests {
             "playersPublicInfo": { "7": [0, 0, 0, 0, 0, 0, 0] }
         });
         replay::with_results(&arena, &results)
+    }
+
+    #[test]
+    fn history_uses_the_logged_player_across_recordings_and_cached_results() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-perspective-{}", std::process::id()));
+        let (logs, replays, cache) = (dir.join("live-log"), dir.join("replays"), dir.join("history-results.json"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        let id = "20261218_050000";
+        let player = |a: i64| json!({"account_id": a.to_string(), "is_self": a == 8, "ship":{"id":"1"}});
+        let battle = json!({"mode":"pvp", "allies":{"players":[player(8)]}, "enemies":{"players":[player(7)]}});
+        let frame = json!({"clock":601.0,"live":{"players":[{"account":8,"damage":1000},{"account":7,"damage":500}]}});
+        std::fs::write(log_file(&logs, id), format!("{}\n{frame}\n", json!({"battle":battle}))).unwrap();
+        let file = replays.join(format!("{id}_test.korablireplay"));
+        let arena = json!({"clientVersionFromXml":"26,12,0,1", "matchGroup":"pvp", "playersPerTeam":12});
+        let mut results = json!({"arenaUniqueID":1, "accountDBID":7, "commonList":[1,0,0,0,0,0,0,0,600],
+            "playersPublicInfo":{"7":[7,0,0,0,0,0,0],"8":[8,0,0,0,0,0,1]}});
+        let dirs = std::slice::from_ref(&replays);
+        let load = || list(&logs, dirs, &cache, &dir).remove(0);
+        let previous = || recent_battles(&logs, &cache, parse_battle_time(id).unwrap() + 1200, 5400);
+        std::fs::write(&file, replay::with_results(&arena, &results)).unwrap();
+        assert_eq!(replay::outcome(&results), Some(("win", 600)));
+        let row = load();
+        assert_eq!((&row["account"], &row["result"]), (&json!(8), &json!("loss")));
+        let past = previous();
+        assert!(!past[0].players[0].won && past[0].players[1].won);
+        let line = settle(frame, &battle, &arena, &results, None).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["live"]["result"], "loss");
+        // A pre-fix cache can have the recorder's win. Repair it once, including on disk.
+        std::fs::write(&cache, json!({id: {"result":"win", "duration":600}}).to_string()).unwrap();
+        assert_eq!(review(&logs, id, dirs, &cache, &[], None).unwrap().result.as_deref(), Some("loss"));
+        assert_eq!(load()["result"], "loss");
+        results["accountDBID"] = json!(8);
+        std::fs::write(&file, replay::with_results(&arena, &results)).unwrap();
+        let before = REPLAY_DECODE_COUNT.with(|c| c.get());
+        assert_eq!(load()["result"], "loss");
+        assert_eq!(REPLAY_DECODE_COUNT.with(|c| c.get()), before);
+        assert!(!previous()[0].players[0].won);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_does_not_cache_a_recorders_win_for_an_absent_log_owner() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-owner-import-{}", std::process::id()));
+        let (logs, cache, id) = (dir.join("live-log"), dir.join("history-results.json"), "20261218_050100");
+        std::fs::create_dir_all(&logs).unwrap();
+        let dirs = std::slice::from_ref(&dir);
+        let player = |id: u64| json!({"battle":{"allies":{"players":[{"account_id":id.to_string(),"is_self":true}]}}});
+        std::fs::write(log_file(&logs, id), player(8).to_string()).unwrap();
+        std::fs::write(dir.join(format!("{id}_other.korablireplay")), finished_lesta_replay()).unwrap();
+        // The recording is 7's. No row for 8, so neither the precomputed outcome nor the packet can tell.
+        record_result_for(&cache, dirs, &dir, id, Some(("win", 600)), Some(7));
+        assert!(!cache.exists());
+        assert!(list(&logs, dirs, &cache, &dir)[0]["result"].is_null());
+        record_result_for(&cache, dirs, &dir, id, Some(("loss", 600)), Some(8));
+        assert_eq!(list(&logs, &[], &cache, &dir)[0]["result"], "loss");
+        // A replacement log must not inherit the other player's entry. The replay still knows 7's win.
+        std::fs::write(log_file(&logs, id), player(7).to_string()).unwrap();
+        invalidate_log_cache(&logs, id);
+        assert!(list(&logs, &[], &cache, &dir)[0]["result"].is_null());
+        assert_eq!(list(&logs, dirs, &cache, &dir)[0]["result"], "win");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn cache_flags(log_dir: &Path, id: &str) -> (bool, bool, bool) {

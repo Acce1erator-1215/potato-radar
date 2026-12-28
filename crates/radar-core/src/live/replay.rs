@@ -272,8 +272,15 @@ pub fn results(stream: &[u8]) -> Option<serde_json::Value> {
 
 /// How the battle ended for the recording player: ("win" | "loss" | "draw", battle length in seconds).
 pub fn outcome(results: &serde_json::Value) -> Option<(&'static str, u64)> {
+    outcome_for(results, None)
+}
+
+/// A saved log can be paired with another participant's recording of the same battle.
+/// When the log identifies its player, never fall back to the recorder's team.
+pub(crate) fn outcome_for(results: &serde_json::Value, account: Option<i64>) -> Option<(&'static str, u64)> {
     let winner = results["commonList"][3].as_i64()?; // -1 = draw
-    let my_team = results["playersPublicInfo"][results["accountDBID"].to_string().trim_matches('"')][6].as_i64()?;
+    let id = account.map(|a| a.to_string()).unwrap_or_else(|| results["accountDBID"].to_string());
+    let my_team = results["playersPublicInfo"][id.trim_matches('"')][6].as_i64()?;
     let result = if winner == -1 { "draw" } else if winner == my_team { "win" } else { "loss" };
     Some((result, results["commonList"][8].as_f64()? as u64))
 }
@@ -281,10 +288,17 @@ pub fn outcome(results: &serde_json::Value) -> Option<(&'static str, u64)> {
 /// How a replay without results ended for the recording player, as the game itself kept it (`Decoder::ended`; it was the
 /// is on, or for a client with no definitions in `defs` (`Defs::load`).
 pub fn decoded_outcome(defs: &Path, arena: &serde_json::Value, stream: &[u8]) -> Option<(&'static str, u64)> {
+    decoded_outcome_for(defs, arena, stream, None)
+}
+
+pub(crate) fn decoded_outcome_for(defs: &Path, arena: &serde_json::Value, stream: &[u8], account: Option<i64>) -> Option<(&'static str, u64)> {
     let mut f = Follower::new(Decoder::new_shared(super::Defs::load_cached(defs, arena["clientVersionFromXml"].as_str()?).ok()?));
     f.feed(stream);
     let (winner, seconds) = f.decoder.ended()?;
-    let mine = f.decoder.me()?.team?;
+    let mine = match account {
+        Some(id) => f.decoder.players().iter().find(|p| p.account == Some(id))?,
+        None => f.decoder.me()?,
+    }.team?;
     // -1 as the results have a draw: not seen in a replay yet
     let result = match winner {
         -1 => "draw",
