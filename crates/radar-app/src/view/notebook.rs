@@ -21,6 +21,19 @@ pub(super) fn tag_text(tag: &str) -> String {
     if QUICK.contains(&tag) { crate::lang::t(tag).into_owned() } else { tag.to_string() }
 }
 
+/// Only shorten a tag on screen. Keep its ending so groups with a common prefix can still be told apart.
+pub(super) fn fit_tag(pen: &Pen, text: String, room: f32, ink: Ink) -> (String, f32) {
+    let width = pen.wide(&text, ink);
+    if width <= room {
+        return (text, width);
+    }
+    let tail = text.char_indices().rev().take(6).map(|(i, _)| &text[i..]).take_while(|s| pen.wide(s, ink) <= room * 0.5).last().unwrap_or("");
+    let head = ellipsis(pen.measure, &text, room - pen.wide(tail, ink), Style::face(Font::Ui), ink.0, ink.1);
+    let label = format!("{head}{tail}");
+    let width = pen.wide(&label, ink);
+    (label, width)
+}
+
 /// `12-17 · 蜜蜂 · 衣阿华`: when a line was written, and in which battle, as far as known.
 pub(super) fn meta(pen: &Pen, l: &Line) -> String {
     let day = crate::recent::local_date(l.at);
@@ -30,14 +43,15 @@ pub(super) fn meta(pen: &Pen, l: &Line) -> String {
 }
 
 /// Where the tags to tick go, flowing over `width` from (0, 0), the chip that makes one last; and how high they are.
-fn chips(pen: &Pen, choices: &[&str], width: f32) -> (Vec<Rect>, f32) {
+fn chips(pen: &Pen, choices: &[&str], width: f32) -> (Vec<(Rect, String)>, f32) {
     let (mut x, mut y, mut at) = (0.0, 0.0, Vec::new());
     for text in choices.iter().map(|t| tag_text(t)).chain([crate::lang::t("＋自定义").into_owned()]) {
-        let w = pen.wide(&text, (CHIP_INK.0, CHIP_INK.1, INK)) + 16.0;
+        let (text, tw) = fit_tag(pen, text, width - 16.0, (CHIP_INK.0, CHIP_INK.1, INK));
+        let w = tw + 16.0;
         if x > 0.0 && x + w > width {
             (x, y) = (0.0, y + 30.0);
         }
-        at.push(Rect::new(x, y, w, 24.0));
+        at.push((Rect::new(x, y, w, 24.0), text));
         x += w + 6.0;
     }
     (at, y + 24.0)
@@ -64,11 +78,11 @@ pub(super) fn panel(pen: &mut Pen, v: &View, notes: &Notes, account: &str, x: f3
     let choices = notes.choices(account);
     let (at, high) = chips(pen, &choices, width);
     let on = |t: &str| note.is_some_and(|n| n.tags.iter().any(|g| g == t));
-    for (i, r) in at.iter().enumerate() {
+    for (i, (r, text)) in at.into_iter().enumerate() {
         let r = Rect::new(x + r.x, y + r.y, r.w, r.h);
-        let (hit, text, ticked) = match choices.get(i) {
-            Some(t) => (Hit::NoteTag(i), tag_text(t), on(t)),
-            None => (Hit::NoteMake, crate::lang::t("＋自定义").into_owned(), false),
+        let (hit, ticked) = match choices.get(i) {
+            Some(t) => (Hit::NoteTag(i), on(t)),
+            None => (Hit::NoteMake, false),
         };
         let hover = v.hover == Some(hit);
         let (ground, ink) = match (ticked, hit) {
@@ -149,14 +163,16 @@ fn picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32, y: f32, 
     }
     let (x0, room) = (left + 16.0, width - 32.0);
     let ink = (CHIP_INK.0, CHIP_INK.1, INK);
-    let labels: Vec<String> = d.found.iter().take(32).map(|g| format!("{} {}", g.tag, g.people.len())).collect();
     let (mut rects, mut x, mut row) = (Vec::new(), 0.0, 0.0);
-    for l in &labels {
-        let w = pen.wide(l, ink) + 16.0;
+    for g in d.found.iter().take(32) {
+        let count = format!(" {}", g.people.len());
+        let (label, _) = fit_tag(pen, g.tag.clone(), room - 16.0 - pen.wide(&count, ink), ink);
+        let label = label + &count;
+        let w = pen.wide(&label, ink) + 16.0;
         if x > 0.0 && x + w > room {
             (x, row) = (0.0, row + 30.0);
         }
-        rects.push(Rect::new(x0 + x, row, w, 24.0));
+        rects.push((Rect::new(x0 + x, row, w, 24.0), label));
         x += w + 6.0;
     }
     let chips_at = y + 12.0 + 20.0 + 8.0;
@@ -164,7 +180,7 @@ fn picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32, y: f32, 
     let high = button + 32.0 + 12.0 - y;
     pen.fill(left, y, width, high, 8.0, WHITE);
     pen.text("选要导入的分组，再点「导入选中的」", x0, y + 12.0 + base(20.0, 14.0), Align::Left, (14.0, 400, MUTE));
-    for (i, (r, l)) in rects.iter().zip(&labels).enumerate() {
+    for (i, (r, l)) in rects.iter().enumerate() {
         let r = Rect::new(r.x, chips_at + r.y, r.w, r.h);
         let (hit, ticked) = (Hit::Group(i), v.pick & (1 << i) != 0);
         let a = if v.hover == Some(hit) { 0.18 } else { 0.08 };
@@ -228,10 +244,10 @@ fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32
         let target = d.found_targets.get(i).map(String::as_str).unwrap_or(g.tag.as_str());
         let open = v.map_open == Some(i);
         let remapped = target != g.tag;
-        let tlabel = format!("{} {}", tag_text(target), if open { "▴" } else { "▾" });
-        let tw = pen.wide(&tlabel, chip_ink) + 16.0;
         let tx = arrow_x + arrow_w + 10.0;
-        let tr = Rect::new(tx, cur_y, tw.min((left + width - 16.0 - tx).max(40.0)), 24.0);
+        let tlabel = format!("{} {}", tag_text(target), if open { "▴" } else { "▾" });
+        let (tlabel, tw) = fit_tag(pen, tlabel, (x0 + room - tx).max(40.0) - 16.0, chip_ink);
+        let tr = Rect::new(tx, cur_y, tw + 16.0, 24.0);
         let mhit = Hit::MapTag(i);
         let mhover = v.hover == Some(mhit);
         let (tground, tcolor) = if open || remapped {
@@ -251,11 +267,11 @@ fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32
             pen.fill(box_x, cur_y, box_w, dh - 6.0, 6.0, HOVER);
             let list = target_choices(notes, &g.tag, target);
             let (at, _) = chips(pen, &list, (room - 24.0).max(80.0));
-            for (j, r) in at.iter().enumerate() {
+            for (j, (r, text)) in at.into_iter().enumerate() {
                 let r = Rect::new(box_x + 8.0 + r.x, cur_y + 6.0 + r.y, r.w, r.h);
-                let (hit, text, selected) = match list.get(j) {
-                    Some(t) => (Hit::PickTarget(i, j), tag_text(t), *t == target),
-                    None => (Hit::PickTargetCustom(i), crate::lang::t("＋自定义").into_owned(), false),
+                let (hit, selected) = match list.get(j) {
+                    Some(t) => (Hit::PickTarget(i, j), *t == target),
+                    None => (Hit::PickTargetCustom(i), false),
                 };
                 let hover = v.hover == Some(hit);
                 let (ground, ink) = match (selected, hit) {
@@ -758,13 +774,14 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             Some(tag) => tag_text(tag),
             None => crate::lang::t("未贴标签").into_owned(),
         };
-        let tw = pen.wide(&title, (16.0, 600, INK));
-        pen.put(&title, left + 34.0, y + base(HEADER, 16.0), Align::Left, (16.0, 600, INK));
         let count = format!("· {}", crate::lang::t(&format!("{} 人", sec.count)));
+        let dw = pen.width("删掉这组", (13.0, 500, MUTE));
+        let room = right - left - 34.0 - 8.0 - pen.wide(&count, (14.0, 400, MUTE)) - 32.0 - dw;
+        let (title, tw) = fit_tag(pen, title, room, (16.0, 600, INK));
+        pen.put(&title, left + 34.0, y + base(HEADER, 16.0), Align::Left, (16.0, 600, INK));
         pen.put(&count, left + 34.0 + tw + 8.0, y + base(HEADER, 14.0), Align::Left, (14.0, 400, MUTE));
         if key.is_some() && (open || hovered) {
             let ink = (13.0, 500, if v.hover == Some(Hit::BookDropTag(i)) { THEM } else { MUTE });
-            let dw = pen.width("删掉这组", ink);
             // Registered before BookFold so clicking 删掉这组 wins over toggling the header.
             pen.hit(Rect::new(right - 16.0 - dw - 8.0, y, dw + 16.0, HEADER), Hit::BookDropTag(i));
             pen.text("删掉这组", right - 16.0, y + base(HEADER, 13.0), Align::Right, ink);

@@ -1,5 +1,5 @@
 //! page that has them all in the order they are offered, to drag, add and delete.
-use super::notebook::{tag_text, NOTE};
+use super::notebook::{fit_tag, tag_text, NOTE};
 use super::*;
 use radar_core::notes::Notes;
 
@@ -23,7 +23,7 @@ pub(super) fn menu(pen: &mut Pen, m: &Model, v: &View, notes: &Notes, q: &Quick)
     let ink = (14.0, 500, INK);
     let tags: Vec<&str> = notes.offered().take(IN_MENU).collect();
     let on = |t: &str| notes.get(&q.account).is_some_and(|n| n.tags.iter().any(|g| g == t));
-    let w = tags.iter().map(|t| pen.wide(&tag_text(t), ink)).fold(84.0f32, f32::max) + 56.0;
+    let w = (tags.iter().map(|t| pen.wide(&tag_text(t), ink)).fold(84.0f32, f32::max) + 56.0).min(v.size.0 - 16.0);
     let h = 28.0 + ITEM * tags.len() as f32 + 4.0;
     let (x, y) = q.at;
     let x = x.min(v.size.0 - w - 8.0).max(8.0);
@@ -42,7 +42,9 @@ pub(super) fn menu(pen: &mut Pen, m: &Model, v: &View, notes: &Notes, q: &Quick)
         if v.hover == Some(hit) {
             pen.fill(r.x, r.y, r.w, r.h, 5.0, HOVER);
         }
-        pen.put(&tag_text(tag), x + 14.0, r.y + base(ITEM, 14.0), Align::Left, if on { (14.0, 600, NOTE) } else { ink });
+        let ink = if on { (14.0, 600, NOTE) } else { ink };
+        let (text, _) = fit_tag(pen, tag_text(tag), w - 56.0, ink);
+        pen.put(&text, x + 14.0, r.y + base(ITEM, 14.0), Align::Left, ink);
         if on {
             pen.item(Kind::Icon { icon: Icon::Tick, rect: Rect::new(r.right() - 24.0, r.y + 10.0, 14.0, 14.0), color: NOTE, rotation: 0.0 });
         }
@@ -111,16 +113,18 @@ pub(super) fn page(pen: &mut Pen, v: &View, notes: &Notes, index: &notebook::Boo
         for k in 0..3 {
             pen.fill(r.x + 18.0, r.y + 14.0 + 5.0 * k as f32, 12.0, 1.5, 0.0, if lifted { NOTE } else { MUTE });
         }
-        let text = tag_text(tags[i]);
-        let ink = (13.0, 600, WHITE);
-        let w = pen.wide(&text, ink) + 16.0;
-        pen.fill(r.x + 42.0, r.y + 8.0, w, 24.0, 4.0, NOTE);
-        pen.put(&text, r.x + 42.0 + w / 2.0, r.y + 8.0 + base(24.0, 13.0), Align::Center, ink);
         let quiet = (13.0, 500, if v.hover == Some(del) && drag.is_none() { THEM } else { MUTE });
         let dw = pen.width("删除", quiet);
-        pen.text("删除", r.right() - 16.0, r.y + base(ROW, 13.0), Align::Right, quiet);
         let count = index.sections.iter().find(|s| s.key.as_deref() == Some(tags[i])).map_or(0, |s| s.count);
-        pen.text(&format!("{count} 人"), r.right() - 16.0 - dw - 20.0, r.y + base(ROW, 13.0), Align::Right, (13.0, 400, MUTE));
+        let count = format!("{count} 人");
+        let room = r.w - 42.0 - 16.0 - 10.0 - pen.width(&count, (13.0, 400, MUTE)) - 20.0 - dw - 16.0;
+        let ink = (13.0, 600, WHITE);
+        let (text, tw) = fit_tag(pen, tag_text(tags[i]), room, ink);
+        let w = tw + 16.0;
+        pen.fill(r.x + 42.0, r.y + 8.0, w, 24.0, 4.0, NOTE);
+        pen.put(&text, r.x + 42.0 + w / 2.0, r.y + 8.0 + base(24.0, 13.0), Align::Center, ink);
+        pen.text("删除", r.right() - 16.0, r.y + base(ROW, 13.0), Align::Right, quiet);
+        pen.text(&count, r.right() - 16.0 - dw - 20.0, r.y + base(ROW, 13.0), Align::Right, (13.0, 400, MUTE));
         // before the row: 删除 is not where it is dragged by
         pen.hit(Rect::new(r.right() - 16.0 - dw - 8.0, r.y, dw + 16.0, ROW), del);
         pen.hit(r, hit);
