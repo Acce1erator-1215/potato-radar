@@ -62,7 +62,7 @@ fn maybe_activate_self_prior(
 }
 
 pub(super) fn swing_frame(line: &serde_json::Value) -> Option<live::swings::Frame> {
-    serde_json::from_value(line["live"].clone()).ok()
+    <live::swings::Frame as serde::Deserialize>::deserialize(&line["live"]).ok()
 }
 
 /// Adds the feed's `line` to /live as `shown`; where the two differ, `raw` keeps the line itself for the log.

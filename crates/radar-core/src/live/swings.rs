@@ -151,8 +151,11 @@ fn links(away: &[Away], t0: i64, t1: i64, p1: f64) -> Vec<(Part, f64)> {
     parts.into_iter().flatten().map(|p| (p, each)).collect()
 }
 
-fn steps(fr: &[&Frame], away: &[Away]) -> (Vec<Step>, Vec<Vec<(Track, f64, bool)>>) {
-    let Some(first) = fr.first() else { return (Vec::new(), Vec::new()) };
+// Pair each frame with the probability being drawn. The joint curve changes only the number, not the ship and zone data.
+type Point<'a> = (&'a Frame, f64);
+
+fn steps(fr: &[Point<'_>], away: &[Away]) -> (Vec<Step>, Vec<Vec<(Track, f64, bool)>>) {
+    let Some(&(first, _)) = fr.first() else { return (Vec::new(), Vec::new()) };
     let mut next_slot: HashMap<Ship, usize> = HashMap::new();
     let mut fresh = |k: Ship| {
         let slot = next_slot.entry(k).or_insert(0);
@@ -166,7 +169,7 @@ fn steps(fr: &[&Frame], away: &[Away]) -> (Vec<Step>, Vec<Vec<(Track, f64, bool)
     }).collect();
     let mut tracks: Vec<Vec<(Track, f64, bool)>> = vec![prev_nonempty.iter().map(|(t, s)| (*t, s.hp, s.seen)).collect()];
     let out = fr.windows(2).map(|w| {
-        let (a, b) = (w[0], w[1]);
+        let ((a, p0), (b, p1)) = (w[0], w[1]);
         let (mut sinks, mut hp) = (Vec::new(), Vec::new());
         if !b.ship_weights.is_empty() {
             let emit = !a.ship_weights.is_empty();
@@ -246,9 +249,9 @@ fn steps(fr: &[&Frame], away: &[Away]) -> (Vec<Step>, Vec<Vec<(Track, f64, bool)
             }
             _ => (0, 0),
         };
-        let (t0, t1, p1) = (a.sec.unwrap_or(0), b.sec.unwrap_or(0), b.p.unwrap_or(0.0));
+        let (t0, t1) = (a.sec.unwrap_or(0), b.sec.unwrap_or(0));
         let links = links(away, t0, t1, p1);
-        let dp = links.iter().fold(p1 - a.p.unwrap_or(0.0), |dp, l| dp - l.1);
+        let dp = links.iter().fold(p1 - p0, |dp, l| dp - l.1);
         Step { t0, t1, dp, links, p1, sinks, zones, hp, score, picked, held, captures }
     }).collect();
     (out, tracks)
@@ -432,44 +435,46 @@ fn causes(st: &[Step], a: i64, b: i64, switches: bool) -> (Vec<Booked>, f64, Cap
 
 /// The swings of the frames so far, oldest first. Frames outside the running battle are passed over.
 pub fn swings(frames: &[Frame]) -> Vec<Swing> {
-    swings_of(frames, true, &[])
+    let mut shown = Vec::with_capacity(frames.len());
+    shown.extend(frames.iter().filter(|f| f.stage == Some(0) && f.sec.is_some()).filter_map(|f| Some((f, f.p?))));
+    swings_of(&shown, true, &[])
 }
 
 /// The same of a number another model draws: `curve` is its (second, chance), a second with none keeps the last. Told by
 /// second counts once, by its last frame: the curve has one value for it. `away`: who the curve has without a connection.
 pub fn swings_along(frames: &[Frame], curve: &[(i64, f64)], away: &[Away]) -> Vec<Swing> {
     let running: Vec<&Frame> = frames.iter().filter(|f| f.stage == Some(0) && f.sec.is_some()).collect();
-    let shown: Vec<Frame> = running
+    let shown: Vec<_> = running
         .iter()
+        .copied()
         .enumerate()
         .filter(|(i, f)| running.get(i + 1).is_none_or(|n| n.sec != f.sec))
         .filter_map(|(_, f)| {
             let known = curve.partition_point(|c| Some(c.0) <= f.sec);
-            Some(Frame { p: Some(curve.get(known.checked_sub(1)?)?.1), ..(*f).clone() })
+            Some((f, curve.get(known.checked_sub(1)?)?.1))
         })
         .collect();
     swings_of(&shown, false, away)
 }
 
-fn swings_of(frames: &[Frame], switches: bool, away: &[Away]) -> Vec<Swing> {
-    let fr: Vec<&Frame> = frames.iter().filter(|f| f.p.is_some() && f.sec.is_some() && f.stage == Some(0)).collect();
-    let Some(first) = fr.first() else { return Vec::new() };
-    let (st, tracks) = steps(&fr, away);
+fn swings_of(fr: &[Point<'_>], switches: bool, away: &[Away]) -> Vec<Swing> {
+    let Some(&(first, first_p)) = fr.first() else { return Vec::new() };
+    let (st, tracks) = steps(fr, away);
     // a ship's health and whether it had been seen, at the last frame up to `sec` (0.0 once it is gone): a second can
     // hold several frames, and the swing's value at `sec` is that of its last one (20261215_042251 at 7:49 read
     // "96%→96%" from the first)
     let at = |tr: Track, sec: i64| {
-        fr.iter().rposition(|f| f.sec <= Some(sec))
+        fr.iter().rposition(|(f, _)| f.sec <= Some(sec))
             .and_then(|i| tracks[i].iter().find(|(t, _, _)| *t == tr))
             .map_or((0.0, true), |&(_, hp, seen)| (hp, seen))
     };
-    spans(first.p.unwrap_or(0.0), &st).into_iter().map(|(a, b, p0, p1)| {
+    spans(first_p, &st).into_iter().map(|(a, b, p0, p1)| {
         let (parts, rest, capturers) = causes(&st, a, b, switches);
         let total: f64 = parts.iter().map(|p| p.1).sum::<f64>() + rest;
         let mut named: Vec<&Booked> = parts.iter().filter(|p| p.1 * total > 0.0 && p.1.abs() >= SHARE * total.abs()).collect();
         named.sort_by(|x, y| y.1.abs().total_cmp(&x.1.abs()));
         // the last frame of the swing's last second, as `at`: the first one had a zone taken in it still neutral
-        let end = fr.iter().rev().find(|f| f.sec <= Some(b)).unwrap_or(first);
+        let end = fr.iter().rev().find(|(f, _)| f.sec <= Some(b)).map_or(first, |&(f, _)| f);
         let mine = end.my_team.unwrap_or(0).clamp(0, 1) as usize;
         let causes = named.into_iter().take(CAUSES).map(|(part, points, step)| {
             let blank = Cause { kind: Kind::Start, account: None, ally: None, ship: None, zone: None, owner: None, hp: None, seen: None, points: *points };
@@ -543,6 +548,20 @@ mod tests {
             }
         }
         eprintln!("{all} turns, {blank} put down to nothing: {kinds:?}");
+    }
+
+    #[test]
+    fn joint_curve_uses_the_last_frame_even_without_a_base_estimate() {
+        let mut frames = [
+            frame(200, 0.5, [300, 300], -1, vec![]),
+            frame(201, 0.5, [310, 300], -1, vec![]),
+            frame(201, 0.5, [320, 300], -1, vec![]),
+        ];
+        frames[2].p = None;
+        let found = swings_along(&frames, &[(200, 0.4), (201, 0.6)], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].p0, found[0].p1, found[0].score), (0.4, 0.6, [Some(320), Some(300)]));
+        assert!(swings(&frames).is_empty());
     }
 
     /// An Arms Race pick-up is named, whose it was; a log without picks books none.
