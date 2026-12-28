@@ -819,7 +819,7 @@ mod tests {
                 listener,
                 &std::sync::Mutex::new(crate::serve::Served::default()),
                 |_| None,
-                || (),
+                |_| (),
                 |path, _| {
                     (path == crate::http::LAYOUT)
                         .then(|| Box::new(|| r#"{"error":"不是布局"}"#.to_string()) as crate::http::Job)

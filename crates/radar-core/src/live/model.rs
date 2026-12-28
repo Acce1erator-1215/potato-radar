@@ -195,6 +195,99 @@ impl LiveModel {
     pub fn m5_done(&self) -> bool {
         self.m5_done
     }
+}
+
+/// Recomputes `Own::credit` from settled spotting and potential damage using the exact same
+/// `radar_model_sys::Feed` model path as live frames, without mutating any live session.
+/// `enemies`: `(account, ship_class, max_hp)` for every enemy ship; `group`: account IDs of
+/// the user's division (including `me`). Returns `None` if the model library is unavailable or
+/// inputs are incomplete.
+pub fn own_credit(me: i64, me_cls: &str, my_team: i64, group: &[i64], enemies: &[(i64, &str, i64)], own_spot: i64, own_agro: i64) -> Option<f64> {
+    if radar_model_sys::is_stub()
+        || me <= 0
+        || me_cls.is_empty()
+        || enemies.is_empty()
+        || own_spot < 0
+        || own_agro < 0
+        || enemies.iter().any(|(_, cls, hp)| cls.is_empty() || *hp <= 0)
+    {
+        return None;
+    }
+    let mut feed = Feed::new()?;
+    if !feed.call::<_, bool>(feed_op::PLAN, &(crate::plan_a::Mode::NoApi.index(), false)).unwrap_or(false) {
+        return None;
+    }
+    let mut view = PlanView::default();
+    let mut players = Vec::new();
+    let mut frame_players = Vec::new();
+    let mut next_id = 1i64;
+    let mut group_accounts = Vec::new();
+    let mut push_ally = |acc: i64, is_self: bool, cls: &str| {
+        if group_accounts.contains(&acc) {
+            return;
+        }
+        group_accounts.push(acc);
+        let id = next_id;
+        next_id += 1;
+        let flag = if is_self { 1.0 } else { 0.0 };
+        view.players.push(radar_model_sys::SeatPlayer {
+            ally: true,
+            is_self,
+            account_id: Some(acc.to_string()),
+            tier: 10,
+            kind: cls.into(),
+            ..Default::default()
+        });
+        players.push((Some(acc), Token { ally: 1.0, me: flag, tier: 10.0, cls: cls.into(), ..Default::default() }));
+        frame_players.push(FramePlayer {
+            id,
+            account: Some(acc),
+            team: Some(my_team),
+            ..Default::default()
+        });
+    };
+    push_ally(me, true, me_cls);
+    for &acc in group.iter().filter(|&&a| a > 0 && a != me) {
+        push_ally(acc, false, me_cls);
+    }
+    let enemy_team = if my_team == 0 { 1 } else { 0 };
+    for &(acc, cls, max_hp) in enemies {
+        let id = next_id;
+        next_id += 1;
+        view.players.push(radar_model_sys::SeatPlayer {
+            ally: false,
+            is_self: false,
+            account_id: Some(acc.to_string()),
+            tier: 10,
+            kind: cls.into(),
+            ..Default::default()
+        });
+        players.push((Some(acc), Token { ally: 0.0, me: 0.0, tier: 10.0, cls: cls.into(), ..Default::default() }));
+        frame_players.push(FramePlayer {
+            id,
+            account: Some(acc),
+            team: Some(enemy_team),
+            max_hp: Some(max_hp),
+            ..Default::default()
+        });
+    }
+    feed.call::<_, ()>(feed_op::PLAYERS, &(players, Vec::<(i64, due::Seat)>::new(), Vec::<(i64, Who)>::new()))?;
+    feed.call::<_, ()>(feed_op::PLAN_VIEW, &view);
+    let fi = FrameIn {
+        stage: Some(1),
+        my_team: Some(my_team),
+        me: Some(1),
+        group: group_accounts,
+        players: frame_players,
+        own_spot: Some(own_spot),
+        own_agro: Some(own_agro),
+        ..Default::default()
+    };
+    let out = feed.call::<_, FrameOut>(feed_op::FRAME, &fi)?;
+    out.own.map(|o| o.credit).filter(|c| c.is_finite() && *c >= 0.0)
+}
+
+impl LiveModel {
 
     /// Everything to show for the battle `dec` is following, from its current state (`snaps` its snapshots so far),
     /// and what to write in the log about it.
@@ -548,5 +641,18 @@ mod tests {
         assert_eq!(est.players[0].band, Some(due::band(1.3, false)));
         assert_eq!(est.players[1].blame, Some([400.0, 20_000.0]));
         assert_eq!(est.players[1].band, Some(due::band(1.3, true)));
+    }
+
+    #[test]
+    fn own_credit_matches_live_model_across_all_classes_and_divisions() {
+        if radar_model_sys::is_stub() { return; }
+        for (cls, expected) in [("Destroyer", 14_100.0), ("AirCarrier", 14_100.0), ("Submarine", 14_100.0), ("Battleship", 3_100.0), ("Cruiser", 3_100.0)] {
+            let solo = own_credit(1, cls, 0, &[1], &[(2, "Destroyer", 20_100)], 100_000, 1_000_000).unwrap();
+            let div = own_credit(1, cls, 0, &[1, 3], &[(2, "Destroyer", 20_100)], 100_000, 1_000_000).unwrap();
+            assert!((solo - expected).abs() < 1e-6, "{cls} solo={solo} expected={expected}");
+            assert!((div - expected).abs() < 1e-6, "{cls} div={div} expected={expected}");
+        }
+        assert_eq!(own_credit(1, "Destroyer", 0, &[1], &[], 100_000, 1_000_000), None);
+        assert_eq!(own_credit(1, "Destroyer", 0, &[1], &[(2, "", 20_100)], 100_000, 1_000_000), None);
     }
 }

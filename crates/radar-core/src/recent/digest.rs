@@ -11,9 +11,9 @@ pub(crate) const TEAM: usize = 6;
 pub(crate) const SHIP: usize = 7;
 const DIVISION: usize = 8;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy)]
 pub struct Columns {
-    len: usize,
+    pub(crate) len: usize,
     hits_main_ap: usize,
     pub raw_exp: usize,
     pub killer_db_id: usize,
@@ -35,6 +35,29 @@ pub struct Columns {
     /// With `own_full`, how long that full row is.
     #[serde(default)]
     pub full_len: usize,
+    /// True only when this layout is an exact match for a WG 15.2..=15.11 build whose potential-damage
+    /// columns at `damage - 10 ..= damage - 7` are verified.
+    #[serde(default = "default_true")]
+    pub(crate) potential_known: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_wg_potential_version(version: &str, own_full: bool, damage: usize, raw_exp: usize) -> bool {
+    if own_full || damage != raw_exp + crate::review::KNOWN {
+        return false;
+    }
+    let mut parts = version.split('.');
+    let (Some(maj), Some(min), None) = (
+        parts.next().and_then(|s| s.parse::<u16>().ok()),
+        parts.next().and_then(|s| s.parse::<u16>().ok()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    maj == 15 && (2..=11).contains(&min)
 }
 
 /// With `own_full`, the user's full row of `results`; None when it is missing or not `full_len` long (columns moved in a
@@ -59,7 +82,14 @@ fn wg_shots_main() -> usize {
 /// The columns of the rows of a replay's results packet (`columns`), by its arena block.
 pub fn columns_of(arena: &Value, results: &Value) -> Option<&'static Columns> {
     let len = results["playersPublicInfo"].as_object()?.values().next()?.as_array()?.len();
-    columns(&version(arena)?, len, crate::live::lesta::is(arena))
+    let v = version(arena)?;
+    let lesta = crate::live::lesta::is(arena);
+    if let Some(xml_v) = arena["clientVersionFromXml"].as_str().map(|s| s.split(',').take(2).collect::<Vec<_>>().join(".")) {
+        if xml_v != v {
+            return columns_fallback(len, lesta);
+        }
+    }
+    columns(&v, len, lesta)
 }
 
 /// Client version of a replay, major and minor: "15.11".
@@ -67,33 +97,50 @@ fn version(arena: &Value) -> Option<String> {
     Some(arena["clientVersionFromExe"].as_str()?.split(',').take(2).collect::<Vec<_>>().join("."))
 }
 
-fn tables() -> &'static HashMap<String, Columns> {
-    static TABLES: OnceLock<HashMap<String, Columns>> = OnceLock::new();
-    TABLES.get_or_init(|| serde_json::from_str(include_str!("../../resources/results-columns.json")).expect("results-columns.json"))
+struct Tables {
+    exact: HashMap<String, Columns>,
+    fallback: HashMap<String, Columns>,
+}
+
+fn tables() -> &'static Tables {
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut exact: HashMap<String, Columns> = serde_json::from_str(include_str!("../../resources/results-columns.json")).expect("results-columns.json");
+        let mut fallback = HashMap::with_capacity(exact.len());
+        for (ver, cols) in &mut exact {
+            cols.potential_known = is_wg_potential_version(ver, cols.own_full, cols.damage, cols.raw_exp);
+            fallback.insert(ver.clone(), Columns { potential_known: false, ..*cols });
+        }
+        Tables { exact, fallback }
+    })
 }
 
 /// `(alive, life)` columns when every known layout of rows `len` long agrees on them; None when no layout has that
 /// length or layouts of that length put them in different places.
 pub(crate) fn alive_life_by_len(len: usize) -> Option<(usize, usize)> {
-    let mut pairs = tables().values().filter(|c| c.len == len).map(|c| (c.alive, c.life));
+    let mut pairs = tables().exact.values().filter(|c| c.len == len).map(|c| (c.alive, c.life));
     let first = pairs.next()?;
     pairs.all(|p| p == first).then_some(first)
 }
 
-/// The columns of `version` in the same server family (`own_full == lesta`); for a version the table does not know,
-/// or one whose rows are not as long as they should be (or belong to the other server), those of the newest version
-/// with rows of that length in the same server family. Version first: 485 columns come in two layouts.
-pub(crate) fn columns(version: &str, len: usize, lesta: bool) -> Option<&'static Columns> {
+fn columns_fallback(len: usize, lesta: bool) -> Option<&'static Columns> {
     let number = |v: &str| v.split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-    let tables = tables();
-    tables
-        .get(version)
-        .filter(|c| c.len == len && c.own_full == lesta)
-        .or_else(|| tables.iter().filter(|(_, c)| c.len == len && c.own_full == lesta).max_by_key(|(v, _)| number(v)).map(|(_, c)| c))
+    tables().fallback.iter().filter(|(_, c)| c.len == len && c.own_full == lesta).max_by_key(|(v, _)| number(v)).map(|(_, c)| c)
 }
 
-fn weapon(id: &Value) -> String {
-    let kind = match id.as_i64().unwrap_or(-1) {
+/// The columns of `version` in the same server family (`own_full == lesta`); for a version the table does not know,
+/// or one whose rows are not as long as they should be (or belong to the other server), those of the newest version
+/// with rows of that length in the same server family (with `potential_known = false`). Version first: 485 columns come in two layouts.
+pub(crate) fn columns(version: &str, len: usize, lesta: bool) -> Option<&'static Columns> {
+    tables()
+        .exact
+        .get(version)
+        .filter(|c| c.len == len && c.own_full == lesta)
+        .or_else(|| columns_fallback(len, lesta))
+}
+
+pub fn weapon_kind(id: i64) -> Option<&'static str> {
+    Some(match id {
         1 | 2 | 32 => "main",
         4 | 33 => "atba",
         7 | 59 | 60 => "torpedo",
@@ -102,9 +149,12 @@ fn weapon(id: &Value) -> String {
         27 | 58 => "dbomb",
         17 => "fire",
         20 => "flood",
-        _ => return format!("other:{id}"),
-    };
-    kind.into()
+        _ => return None,
+    })
+}
+
+fn weapon(id: &Value) -> String {
+    id.as_i64().and_then(weapon_kind).map(str::to_owned).unwrap_or_else(|| format!("other:{id}"))
 }
 
 /// Matchmaking tier spread from a replay's `results` packet using `tier_of` (ship_id -> 1..=11).

@@ -42,7 +42,9 @@ pub(super) fn after(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y
     // the black band clear of the line under the tab; a narrow window has the coloured strip between them
     let top = if pen.pane.0 < SIDE { y } else { y + 8.0 };
     if let Some(a) = awards {
-        y = stage(pen, a, flags::remark(r, a, &id).filter(|_| flags::shown()), b, top);
+        let remark = a.summary.as_ref().map(headline);
+        let line = remark.as_deref().or_else(|| flags::remark(r, a, &id).filter(|_| flags::shown()));
+        y = stage(pen, a, line, b, top);
     } else if m.past.is_none() && !r.settled && d.playback.is_none() {
         y = waiting(pen, m, b, top).unwrap_or(y);
     }
@@ -103,6 +105,34 @@ fn star(pen: &mut Pen, at: Rect, (label, color): (&str, Color), p: Option<&Playe
     }
 }
 
+fn headline(summary: &radar_core::awards::Summary) -> String {
+    use crate::lang::{fmt, t, Lang};
+    use radar_core::awards::Fact;
+    let team = t(match (summary.won, summary.reversal) {
+        (Some(true), 2) => "大逆转获胜",
+        (Some(false), 2) => "大幅领先后落败",
+        (Some(true), 1) => "逆风翻盘获胜",
+        (Some(false), 1) => "领先后落败",
+        (Some(true), _) => "本局获胜",
+        (Some(false), _) => "本局落败",
+        (None, _) => return t("本局平局").into_owned(),
+    });
+    if summary.facts.is_empty() {
+        return team.into_owned();
+    }
+    let facts: Vec<_> = summary.facts.iter().take(3).map(|fact| match *fact {
+        Fact::Sunk(s) => fmt("于 {} 沉没", &[&format!("{:02}:{:02}", s / 60, s % 60)]),
+        Fact::Rank(n) => fmt("裸经验队内第 {}", &[&n.to_string()]),
+        Fact::Spot(v) => fmt("侦察伤害 {}", &[&int(Some(v))]),
+        Fact::Kills(v) => fmt("击沉 {} 艘", &[&int(Some(v))]),
+        Fact::Cap(v) => fmt("占点 {} 分", &[&int(Some(v))]),
+        Fact::Defend(v) => fmt("断占 {} 分", &[&int(Some(v))]),
+        Fact::Damage(v) => fmt("打出 {} 伤害", &[&int(Some(v))]),
+    }).collect();
+    let sep = match crate::lang::now() { Lang::En => ", ", Lang::Ja => "、", _ => "，" };
+    fmt("{}，你{}。", &[&team, &facts.join(sep)])
+}
+
 /// The MVP of each side, and a remark about the battle under them.
 fn stage(pen: &mut Pen, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) -> f32 {
     let sides = halves(pen, top + 16.0);
@@ -121,7 +151,9 @@ fn stage(pen: &mut Pen, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) 
     // side by side where both of them have the room, else under one another
     let apart = paper.iter().zip(&sides).any(|(p, at)| pen.wide(&p.join(" · "), (15.0, 400, PALE)) > at.w);
     let tall = if apart { 206.5 } else { 184.0 };
-    let h = 16.0 + tall + if remark.is_some() { 12.0 + 1.0 + 10.0 + 25.5 } else { 0.0 } + 14.0;
+    let ink = (17.0, 600, WHITE);
+    let lines = remark.map(|s| super::pen::wrap(s, pen.pane.1 - pen.pane.0, &|s| pen.wide(s, ink))).unwrap_or_default();
+    let h = 16.0 + tall + if !lines.is_empty() { 23.0 + 25.5 * lines.len() as f32 } else { 0.0 } + 14.0;
     band(pen, top, h, STAGE);
     split(pen, &sides, tall);
     for ((m, paper), at) in a.mvp.iter().zip(paper).zip(sides) {
@@ -144,12 +176,28 @@ fn stage(pen: &mut Pen, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) 
         star(pen, at, (label, color), p, p.map_or(String::new(), who), (&int(Some(m.xp)), "裸经验"), &small);
         pen.say(at, "mvp", Words::Table(mvp_tip(m, b, pen.zh), false), false, 0.0);
     }
-    if let Some(s) = remark {
+    if !lines.is_empty() {
         let y = top + 16.0 + tall + 12.0;
         pen.fill(pen.pane.0, y, pen.pane.1 - pen.pane.0, 1.0, 0.0, EDGE);
-        pen.cut(s, pen.pane.0, y + 11.0 + base(25.5, 17.0), pen.pane.1 - pen.pane.0, Align::Left, (17.0, 600, WHITE));
+        for (i, line) in lines.iter().enumerate() {
+            pen.put(line, pen.pane.0, y + 11.0 + base(25.5, 17.0) + i as f32 * 25.5, Align::Left, ink);
+        }
     }
     top + h
+}
+
+#[test]
+fn ab02_headline_keeps_evidence_and_translates_all_four_languages() {
+    use crate::lang::{set, Lang};
+    use radar_core::awards::{Fact, Summary};
+    let s = Summary { won: Some(false), reversal: 2, facts: vec![Fact::Sunk(288), Fact::Rank(3), Fact::Spot(80000.0)] };
+    for (lang, title) in [(Lang::Zh, "大幅领先后落败"), (Lang::Tw, "大幅領先後落敗"), (Lang::Ja, "大差を覆されて敗北"), (Lang::En, "Defeat after a commanding lead")] {
+        set(lang);
+        let line = headline(&s);
+        assert!(line.contains(title) && line.contains("04:48") && line.replace(',', "").contains("80000"), "{line}");
+    }
+    set(Lang::Zh);
+    assert_eq!(headline(&Summary { won: None, ..s }), "本局平局");
 }
 
 fn mvp_tip(m: &Mvp, b: &Battle, zh: bool) -> Tip {
@@ -511,6 +559,12 @@ fn mine(pen: &mut Pen, m: &Model, r: &Review, d: &Lists, mut y: f32) -> f32 {
     } else {
         y += 14.0;
     }
+    if let Some(line) = brief.and_then(recent::support_line) {
+        let title = if brief.is_some_and(|b| b.v == "support") { String::new() } else { format!("{}  ", crate::lang::t("战术贡献突出")) };
+        let runs = [(title, true), (line, false)];
+        let lines = flow(pen, &runs, left, y + base(22.0, 15.0), right - left, 22.0, (15.0, 400, SAY), (15.0, 700, US));
+        y += lines as f32 * 22.0 + 10.0;
+    }
     let bars = bars(brief, r);
     if bars.is_empty() {
         return y - 14.0;
@@ -575,7 +629,7 @@ fn bars(b: Option<&Brief>, r: &Review) -> Vec<(&'static str, String, Option<(Str
 fn verdict(pen: &mut Pen, b: &Brief, top: f32) -> f32 {
     let (left, right) = pen.pane;
     let (label, reason) = (recent::battle_label(&b.v), recent::reason(b));
-    let color = if b.is_draw() { EVEN } else if b.win == 1 { US } else { THEM };
+    let color = if b.is_draw() { EVEN } else if b.win == 1 || b.v == "support" { US } else { THEM };
     // a longer word ("All Dmg No Win") gets smaller rather than leave the reason no room
     let size = (38.0 * (right - left) * 0.4 / pen.width(label, (38.0, 700, color))).clamp(20.0, 38.0);
     let w = pen.width(label, (size, 700, color));

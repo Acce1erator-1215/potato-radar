@@ -11,6 +11,8 @@ pub(super) const SAY: Color = Color::hex(0x3d4650, 1.0);
 pub(super) const SOFT: Color = Color::hex(0xf6f7f8, 1.0);
 /// A line on `SOFT`, where `LINE` is too faint.
 pub(super) const RULE: Color = Color::hex(0xd5dae0, 1.0);
+/// Partial result from a port notice.
+pub(super) const RECOVERY: Color = Color::hex(0xffefad, 1.0);
 /// The day picked.
 pub(super) const MARK: Color = Color::hex(0xf0f2f4, 1.0);
 pub(super) const FLASH: Color = Color::hex(0xe3e7eb, 1.0);
@@ -414,21 +416,24 @@ pub(super) fn chance(pen: &Pen, col: Col, w: f32, span: (f32, f32), gap: f32, si
 }
 
 /// One battle in `row` (whose left and right edges include the padding `pad`): a click opens it unless the app did
-/// not log it. `bare`: a battle the app logged that /recent does not know, so there is no verdict and no damage.
+/// not log it. A port notice can supply damage even if the full result and rank are missing.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row: Rect, pad: f32, kind: Rows, v: &View, logged: bool, waiting: bool, imported: bool) {
+pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row: Rect, pad: f32, kind: Rows, v: &View, log_id: Option<&str>, waiting: bool, imported: bool) {
     let w = cq(v);
     let narrow = narrowest(w);
     let (widths, gap) = row_grid(kind, cols, w);
     let spans = grid(row.x + pad, row.right() - pad, widths, gap);
-    let id = Id::of(&b.id);
+    let logged = log_id.is_some();
+    let id = Id::of(log_id.unwrap_or(&b.id));
     let clan = !cols.contains(&Col::Tag) || b.mode == "clan";
-    let bare = recent::is_bare(b, clan);
+    let bare = recent::is_bare(b, clan) || b.recovered;
     let openable = recent::openable_in(b, clan);
     let grey = !openable && !logged;
     let hit = Hit::Open(id);
     if logged || openable {
-        if v.hover == Some(hit) {
+        if b.recovered {
+            pen.fill(row.x, row.y, row.w, row.h, 0.0, RECOVERY);
+        } else if v.hover == Some(hit) {
             pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
         }
         pen.hit(row, hit);
@@ -453,7 +458,7 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
         let set = (kind == Rows::Hist && has_pre && matches!(col, Col::Wo | Col::Margin | Col::P5)).then(|| chance(pen, *col, w, (x0, x1), gap, size));
         let x = if left_col(*col) { x0 } else { x1 - set.map_or(0.0, |s| s.0) };
         let align = if left_col(*col) { Align::Left } else { Align::Right };
-        let text = if bare && matches!(col, Col::Damage | Col::Rank) { "–".to_string() } else { recent::cell(b, *col, &ship, narrow) };
+        let text = if bare && (*col == Col::Rank || (*col == Col::Damage && !b.recovered)) { "–".to_string() } else { recent::cell(b, *col, &ship, narrow) };
         // 分房优劣 is a ±100 scale beside two chances: tinted as in the day's two rows, so it reads as one of its own
         // (user, 2026-12-15: "分房优劣」列上底色")
         if let (Col::Wo, Rows::Hist, Some((tail, far))) = (col, kind, recent::wind(b.wo)) {
@@ -464,6 +469,17 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
             Col::Time if kind == Rows::Hist && !cols.contains(&Col::Result) => mid(pen, &text, x, c, align, (15.0, 600, paint(result))),
             Col::Time => mid(pen, &text, x, c, align, quiet),
             Col::Result => mid(pen, &text, x, c, align, (size, 600, paint(result))),
+            Col::Ship if b.recovered => {
+                // Recovered battles have no verdict. Use that space for long ship names on narrow rows.
+                let end = cols.iter().position(|c| *c == Col::Tag).map_or(x1, |i| spans[i].1);
+                let label = "对局破损";
+                let ink = (13.0, 600, hex(0xffffff));
+                let bw = pen.width(label, ink) + 12.0;
+                let name = mid_ell(pen, &text, x, c, (end - x - bw - 8.0).max(0.0), big);
+                let left = x + name + 8.0;
+                pen.fill(left, c - 10.0, bw, 20.0, 3.0, hex(0x925500));
+                mid(pen, label, left + bw / 2.0, c, Align::Center, ink);
+            }
             Col::Ship => {
                 if let Some((badge, bg, fg)) = (!clan).then_some(b.room).flatten().and_then(recent::room_badge) {
                     let (bg, fg) = if grey { (0xeceef0, recent::NOLOG) } else { (bg, fg) };
@@ -507,13 +523,15 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
         }
     }
     let mut tip = recent::battle_tip_for(b, &ship, clan);
-    if logged {
+    if b.recovered {
+        tip.note = Some(recent::RECOVERY_NOTE);
+    } else if logged {
         tip.note = imported.then_some(recent::IMPORTED_NOTE);
     }
     pen.say(row, "row", Words::Table(tip, false), true, floor);
     // after "row" so hovering the verdict tag picks its own reason tip
     if let Some(t) = tag_rect {
-        pen.say(t, "reason", Words::Text(recent::reason(b)), true, floor);
+        pen.say(t, "reason", Words::Text(recent::reason_tip(b)), true, floor);
     }
     // the same; a battle whose results are not in yet has only the row's
     if let Some(r) = mistakes_rect.filter(|_| !bare) {
@@ -661,7 +679,7 @@ mod tests {
                             v: key.into(),
                             ..Default::default()
                         };
-                        battle_row(&mut pen, &answer, &brief, cols, row, *pad, *kind, &v, true, false, false);
+                        battle_row(&mut pen, &answer, &brief, cols, row, *pad, *kind, &v, Some(&brief.id), false, false);
 
                         let drawn: Vec<&str> = pen
                             .items

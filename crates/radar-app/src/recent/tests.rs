@@ -55,6 +55,36 @@ fn brief(v: &str) -> Brief {
 }
 
 #[test]
+fn support_recognizes_destroyer_spotting_and_caps_alongside_the_verdict() {
+    use crate::lang::{self, Lang};
+    let b: Brief = serde_json::from_value(serde_json::json!({
+        "v":"tried", "rank":2, "mode":"pvp",
+        "support":{"ddspot":0.97,"dd_spotting":18234.0,"cap":60.0,"dd":0.34,"dd_damage":6885.0}
+    })).unwrap();
+    assert_eq!(battle_label(&b.v), "带不动");
+    assert_eq!(support_line(&b).as_deref(), Some("对驱逐侦察伤害 18 234 · 占点 60 分"));
+    assert!(support_line(&brief("win")).is_none());
+    for (lang, part) in [(Lang::Tw, "驅逐"), (Lang::En, "destroyers"), (Lang::Ja, "駆逐艦")] {
+        lang::set(lang);
+        let text = support_line(&b).unwrap();
+        assert!(text.contains(part) && text.contains("18 234") && text.contains("60"), "{text}");
+    }
+    lang::set(Lang::Zh);
+}
+
+#[test]
+fn support_shows_the_qualifying_scouting_total_even_with_some_destroyer_spotting() {
+    // Pvp mode is omitted on /recent summary rows.
+    let mut b: Brief = serde_json::from_value(serde_json::json!({
+        "v":"support", "rank":6, "support":{"ddspot":0.3,"dd_spotting":6000.0,"spot_hp":2.25}
+    })).unwrap();
+    assert!(support_line(&b).unwrap().contains("225%"));
+    assert!(reason_tip(&b).contains("225%"));
+    b.support.as_mut().unwrap().spot_hp = 2.24;
+    assert!(support_line(&b).is_none(), "two spotting measures are just one activity");
+}
+
+#[test]
 fn recent_answer_parses() {
     let a = parse(ANSWER).unwrap();
     assert_eq!(a.summary.days.len(), 2);

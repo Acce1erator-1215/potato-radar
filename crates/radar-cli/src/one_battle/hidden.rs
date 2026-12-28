@@ -311,10 +311,23 @@ impl Overlay {
         self.gap.set(gap);
         self.mine.set(mine);
         self.measure(view, &known, expected);
-        if known.is_empty() && self.server.get().is_none() {
+        // Wait until after correction(): its win tokens still need the original adjusted ship values.
+        let unknown = |p: &battle::PlayerView| p.ship_stats.as_ref().is_some_and(|s| s.unconfirmed_zero);
+        let missing_ship = matches!(view.mode.as_str(), "" | "pvp")
+            && view.allies.players.iter().chain(&view.enemies.players).any(unknown);
+        let adjust = !known.is_empty() || self.server.get().is_some();
+        if !adjust && !missing_ship {
             return Ok(raw.into());
         }
         let mut ui = view.clone();
+        if missing_ship {
+            for p in ui.allies.players.iter_mut().chain(&mut ui.enemies.players).filter(|p| unknown(p)) {
+                p.ship_stats = None;
+            }
+            if !adjust {
+                return Ok(serde_json::to_string(&ui)?);
+            }
+        }
         let mut rows: Vec<_> = ui.allies.players.iter_mut().chain(&mut ui.enemies.players).collect();
         for (i, guess) in known {
             rows[i].estimate = Some(guess);

@@ -84,6 +84,8 @@ pub struct Player {
     pub name: Option<String>,
     /// clanID, 0 or None without one.
     pub clan: Option<i64>,
+    /// clanTag, empty or None without one.
+    pub clan_tag: Option<String>,
     /// Which list of `onArenaStateReceived` the entry came in: 0 the players, 1 the bots, 2 the observers.
     pub list: usize,
 }
@@ -223,7 +225,7 @@ pub struct Decoder {
     dealt: HashMap<(i64, i64), f64>,
     fires: Fires,
     /// What the server tells this client of its own damage: (weapon, kind) -> total so far; kind 0 = to the enemy,
-    /// 2 = spotting, 3 = potential (`OWN_SPOT`, `OWN_AGRO`).
+    /// the wire kinds for spotting and potential damage depend on the client (see `own_stat`).
     own_dealt: HashMap<(i64, i64), f64>,
     /// (sunk vehicle, the vehicle that sank it) -> the health the victim was last seen with. The blow that sinks a
     credit: HashMap<(i64, i64), f64>,
@@ -375,14 +377,18 @@ impl Decoder {
     }
 }
 
-/// Kinds of `receiveDamageStat` beside the damage (0): spotting and potential damage. Both match the results screen
-/// (20 replays of 2026-12-16: 18 to the point, two off by 2 and by 0.3%; `replay::tests::own_spotting_and_potential_damage_match_the_results`).
+/// Logical kinds for `own_stat`, numbered as on WG. The packet and research trace keep the original kinds.
 pub const OWN_SPOT: i64 = 2;
 pub const OWN_AGRO: i64 = 3;
 
 impl Decoder {
     /// The user's own total of one kind of `receiveDamageStat` (`OWN_SPOT`, `OWN_AGRO`); None before its first report.
     pub fn own_stat(&self, kind: i64) -> Option<i64> {
+        let kind = match (self.defs.version.as_str(), kind) {
+            ("26_12_0", OWN_SPOT) => 3,
+            ("26_12_0", OWN_AGRO) => 2,
+            _ => kind,
+        };
         let of = self.own_dealt.iter().filter(|((_, k), _)| *k == kind).map(|(_, v)| v).collect::<Vec<_>>();
         (!of.is_empty()).then(|| of.into_iter().sum::<f64>().round() as i64)
     }
@@ -983,6 +989,7 @@ impl Decoder {
                     "teamId" => p.team = int(v),
                     "preBattleIdOnStart" => p.division = int(v),
                     "clanID" => p.clan = int(v),
+                    "clanTag" => p.clan_tag = if let Obj::Bytes(b) = v { Some(String::from_utf8_lossy(b).into_owned()) } else { None },
                     "shipParamsId" => p.ship = int(v),
                     "maxHealth" => p.max_hp = int(v),
                     "shipId" => p.vehicle = int(v),
@@ -1357,6 +1364,43 @@ mod tests {
             entities,
             hooks: HashMap::new(),
             players: RosterKeys { player: HashMap::new(), bot: HashMap::new(), observer: HashMap::new() },
+        }
+    }
+
+    #[test]
+    fn own_support_credit_follows_client_layout_and_ship_class() {
+        use super::super::defs::Method;
+        // One receiveDamageStat update: {(weapon, kind): (hits, cumulative damage)}.
+        let report = |d: &mut Decoder, weapon, kind, total: i32| {
+            let mut blob = vec![0, 0x80, 2, b'}', b'K', weapon, b'K', kind, 0x86, b'K', 1, b'J'];
+            blob.extend(total.to_le_bytes());
+            blob.extend([0x86, b's', b'.']);
+            blob[0] = (blob.len() - 1) as u8;
+            d.method(1, 0, &blob).unwrap();
+        };
+        for (version, spot, agro) in [("15_11_0", 2, 3), ("26_12_0", 3, 2), ("26_13_0", 2, 3)] {
+            let mut defs = empty_defs(vec![EntityDef {
+                name: "Avatar".into(), client: vec![], internal: vec![], base: vec![],
+                methods: vec![Method { name: "receiveDamageStat".into(), header: 1, args: vec![(None, 0)] }],
+            }]);
+            defs.types = vec![Type::Blob];
+            defs.version = version.into();
+            let mut d = Decoder::new(defs);
+            d.insert(1, Entity::new(&d.defs, 0));
+            d.me = Some(1);
+            d.players = [1, 2].map(|id| Player {
+                id, avatar: Some(id), account: Some(id), team: Some(id - 1), max_hp: Some(20_100), ..Default::default()
+            }).to_vec();
+            let totals = |d: &Decoder| (d.own_stat(OWN_SPOT), d.own_stat(OWN_AGRO));
+            assert_eq!(totals(&d), (None, None));
+            report(&mut d, 1, agro, 0);
+            assert_eq!(totals(&d), (None, Some(0)));
+            report(&mut d, 1, spot, 40_000);
+            report(&mut d, 2, spot, 50_000);
+            report(&mut d, 1, spot, 50_000);
+            report(&mut d, 1, agro, 1_000_000);
+            assert_eq!(totals(&d), (Some(100_000), Some(1_000_000)));
+            assert!(crate::live::LiveModel::new().is_err());
         }
     }
 

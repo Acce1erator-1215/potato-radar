@@ -113,6 +113,8 @@ pub struct Brief {
     pub room: Option<super::TierRoom>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spared: Option<super::BlameSpared>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub support: Option<crate::support::Support>,
 }
 
 fn is_pvp(mode: &str) -> bool {
@@ -342,6 +344,7 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
         dr: (!clan).then(|| verdict::damage_ratio(b, expected.get(&b.ship))).flatten(),
         room: (!clan).then_some(b.room).flatten(),
         spared: (!clan).then_some(b.log.spared).flatten(),
+        support: b.support(),
     }
 }
 

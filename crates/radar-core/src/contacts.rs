@@ -124,6 +124,48 @@ pub(crate) fn ensure_loader(res: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Stages the read-only friends mod in `<data_dir>/friends-mod/` for manual installation in the Microsoft Store
+pub fn stage_manual(data_dir: &Path) -> io::Result<PathBuf> {
+    let root = data_dir.join("friends-mod");
+    let mod_root = root.join(MOD);
+    fs::create_dir_all(&mod_root)?;
+    crate::cache::replace(&mod_root.join("Main.py"), SOURCE)?;
+    let loader = root.join("PnFModsLoader.py");
+    if crate::own::absent(&loader) {
+        crate::cache::replace(&loader, "")?;
+    }
+    let readme = "\
+海猴通鉴（微软商店版）只读好友插件 — 手动安装说明
+Potato Radar (Microsoft Store Edition) — Manual Read-Only Friends Mod Guide
+
+本插件只读游戏内好友、分组与黑名单（仅用于「小本本导入好友分组」及「主播模式」保留好友真名），不修改游戏玩法或账号数据。微软商店版不会向游戏目录写入或删除任何文件，请按下面步骤手动放置：
+
+1. 安装：
+   - 打开游戏目录下的最新版本号文件夹：<游戏目录>\\bin\\<最大版本号>\\res_mods\\
+   - 若没有 PnFMods 文件夹，请新建一个 PnFMods 文件夹。
+   - 将本目录中的 PotatoRadarFriends 文件夹整个复制到 PnFMods\\ 下面。
+   - 若 res_mods\\ 下还没有 PnFModsLoader.py，请将本目录附带的空文件 PnFModsLoader.py 复制到 res_mods\\ 下（已有则保留原文件）。
+2. 生效：
+   - 重启游戏客户端并进入港口一次，海猴通鉴即可读取（小本本可点「导入好友分组」；主播模式会自动识别好友）。
+3. 卸载（Store 版卸载不会动游戏目录）：
+   - 不再需要时，手动删除 <游戏目录>\\bin\\<版本号>\\res_mods\\PnFMods\\PotatoRadarFriends 文件夹即可。
+
+--- English ---
+This read-only mod only exports your in-game friends, contact groups, and blacklist for Notes import and keeping friends' real names in Streamer Mode. The Microsoft Store edition never writes to or deletes files inside your game folder:
+
+1. Install:
+   - Open <GameFolder>\\bin\\<highest_build>\\res_mods\\ (create res_mods\\PnFMods if missing).
+   - Copy the PotatoRadarFriends folder from this directory into PnFMods\\.
+   - If res_mods\\PnFModsLoader.py does not exist yet, copy the empty PnFModsLoader.py from this directory into res_mods\\ (keep any existing file).
+2. Activate:
+   - Restart World of Warships and enter Port once.
+3. Uninstall:
+   - Delete PnFMods\\PotatoRadarFriends manually whenever you no longer need it.
+";
+    crate::cache::replace(&root.join("README.txt"), readme)?;
+    Ok(root)
+}
+
 /// is none. Nothing else is touched.
 pub fn install(game: &Path) -> std::io::Result<PathBuf> {
     if crate::streamer::is_lesta(game) {
@@ -297,5 +339,18 @@ mod tests {
         fs::remove_dir(&linked_mod).unwrap();
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stage_manual_writes_mod_loader_and_readme() {
+        let root = std::env::temp_dir().join(format!("potato-radar-stage-manual-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let staged = stage_manual(&root).unwrap();
+        assert_eq!(staged, root.join("friends-mod"));
+        assert_eq!(fs::read_to_string(staged.join(MOD).join("Main.py")).unwrap(), SOURCE);
+        assert_eq!(fs::read_to_string(staged.join("PnFModsLoader.py")).unwrap(), "");
+        let readme = fs::read_to_string(staged.join("README.txt")).unwrap();
+        assert!(readme.contains("PnFMods") && readme.contains(MOD));
+        let _ = fs::remove_dir_all(&root);
     }
 }

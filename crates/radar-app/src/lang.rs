@@ -159,6 +159,15 @@ fn han(c: char) -> bool {
 
 /// New headings and 小本本 copy merged into `TABLE` so `assets/lang.json` stays untouched.
 const EXTRA: &[(&str, [&str; 3])] = &[
+    ("支援有功", ["Key Support", "支援で貢献", "支援有功"]),
+    ("战术贡献突出", ["Tactical contribution", "戦術面での貢献", "戰術貢獻突出"]),
+    ("对驱逐侦察伤害 {}", ["Spotting damage against destroyers {}", "駆逐艦への観測ダメージ {}", "對驅逐艦的偵察傷害 {}"]),
+    ("对驱逐伤害 {}", ["Damage to destroyers {}", "駆逐艦へのダメージ {}", "對驅逐艦傷害 {}"]),
+    ("侦察协助相当于 {}% 舰船血量", ["Spotting damage equivalent to {}% of ship HP", "観測ダメージは艦艇 HP の {}% 相当", "偵察協助相當於 {}% 艦艇血量"]),
+    ("占点 {} 分", ["Capture points {}", "占領ポイント {}", "佔領 {} 分"]),
+    ("断占 {} 分", ["Defense points {}", "防衛ポイント {}", "防守 {} 分"]),
+    ("本局获胜，基础经验队内第 {}。", ["Victory. Ranked #{} on the team by base XP.", "勝利。基本経験値はチーム内 {} 位。", "本場獲勝，基礎經驗隊內第 {}。"]),
+    ("本局落败，基础经验队内第 {}。", ["Defeat. Ranked #{} on the team by base XP.", "敗北。基本経験値はチーム内 {} 位。", "本場落敗，基礎經驗隊內第 {}。"]),
     ("隐藏小窗", ["Hide Mini", "簡易を隠す", "隱藏小窗"]),
     ("显示", ["Display", "表示", "顯示"]),
     ("备份与录像", ["Backup & Replays", "バックアップとリプレイ", "備份與錄像"]),
@@ -569,7 +578,23 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("又被抓壮丁又分菜队友，今天双重坐牢", ["Uptiered and matched with weak teammates — double grind today", "大格下＋劣勢マッチの二重苦", "又被抓壯丁又分菜隊友，今天雙重坐牢"]),
     ("天天进壮丁房还能正胜率，硬骨头", ["Positive WR despite heavy uptiers — tough grit", "大格下続きでも勝ち越し、お見事", "天天進壯丁房還能正勝率，硬骨頭"]),
     ("把把当班长都能输，今天真怪不了 WG 了", ["Losing even as top tier — can't blame WG today", "トップ続きでも負け越し、今日は言い訳不可", "把把當班長都能輸，今天真怪不了 WG 了"]),
-    ("班长位拿到手软，今天纯属降维打击", ["Swimming in top-tier rooms — effortless stomping today", "トップ引きまくりで圧倒的有利", "班長位拿到手軟，今天純屬降維打擊"]),
+    ("班长位拿到手软，今天纯属降维打击", ["Swimming in top-tier rooms — effortless stomping today", "トップ引きまくりで圧倒的有利", "班長位拿到手软，今天純屬降維打擊"]),
+    ("实况估算", ["Live est.", "実況推定", "實況估算"]),
+    ("已打够 {}（实况估算）", ["{} done (live est.)", "{} 達成（実況推定）", "已打夠 {}（實況估算）"]),
+    ("目标{} · 实况估算", ["Goal {} · Live est.", "目標 {} · 実況推定", "目標{} · 實況估算"]),
+    ("车队还要打 {} · 实况估算", ["Div needs {} · Live est.", "分隊あと {} · 実況推定", "車隊還要打 {} · 實況估算"]),
+    ("个人还要打 {} · 实况估算", ["You need {} · Live est.", "あと {} · 実況推定", "個人還要打 {} · 實況估算"]),
+    ("车队目标伤害", ["Division Damage Goal", "分隊の目標ダメージ", "車隊目標傷害"]),
+    ("个人目标伤害", ["Personal Damage Goal", "個人の目標ダメージ", "個人目標傷害"]),
+    ("目标", ["Goal", "目標", "目標"]),
+    ("直接伤害", ["Direct dmg", "直接ダメージ", "直接傷害"]),
+    ("侦察/潜伤折算", ["Spot/Pot credit", "観測/潜在換算", "偵察/潛傷折算"]),
+    ("合计", ["Total", "合計", "合計"]),
+    ("完成", ["Progress", "達成率", "完成"]),
+    ("还差", ["Remaining", "残り", "還差"]),
+    ("已按最终结算直接伤害与重算折算更新", ["Updated from final settled damage and recomputed credit.", "最終リザルトの直接ダメージと再計算換算で更新済みです。", "已按最終結算直接傷害與重算折算更新"]),
+    ("结算未能重算最终折算，保留最后一次完整实况估算", ["Could not recompute settled credit; keeping last complete live estimate.", "最終換算を再計算できないため、最終実況推定を保持しています。", "結算未能重算最終折算，保留最後一次完整實況估算"]),
+    ("2:00 起计直接伤害与侦察/潜伤折算，目标按开局整局估算", ["From 2:00, counts direct damage plus spot/potential credit against opening goal.", "2:00以降は直接ダメージと観測/潜在換算を開局目標に対して集計します。", "2:00 起計直接傷害與偵察/潛傷折算，目標按開局整局估算"]),
 ];
 
 static TABLE: LazyLock<Table> = LazyLock::new(|| {

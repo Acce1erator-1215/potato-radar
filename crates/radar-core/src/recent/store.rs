@@ -22,7 +22,7 @@ pub struct Store {
     /// Replays skipped as test ships, keyed with `(replay_stamp, (ships_extra_stamp, ships_testing_stamp))` so updating either file retries them.
     tried_test: HashMap<PathBuf, ((u64, SystemTime), (Option<(u64, SystemTime)>, Option<(u64, SystemTime)>))>,
     /// Last `(path, size, mtime)` read for a row's log so Settler additions refresh `row.log`.
-    log_seen: HashMap<String, (PathBuf, u64, SystemTime)>,
+    log_seen: HashMap<String, LogStamp>,
     progress: Arc<Progress>,
     /// Every replay read here also goes into this table; one it lacks is read for that alone.
     seen: Option<Arc<crate::seen::Table>>,
@@ -207,13 +207,7 @@ impl Store {
             } else {
                 digest::row(&arena, &results, id).and_then(|mut row| {
                     let log_path = log_dir.join(format!("{id}.jsonl"));
-                    let stamp = file_stamp(&log_path)
-                        .map(|(l, m)| (log_path.clone(), l, m))
-                        .or_else(|| {
-                            let p = log_dir.join(format!("{id}.pack"));
-                            file_stamp(&p).map(|(l, m)| (p, l, m))
-                        });
-                    if let Some(s) = stamp {
+                    if let Some(s) = log_stamp(log_dir, id) {
                         self.log_seen.insert(id.to_string(), s);
                     }
                     row.log = log::facts(&log_path, results["accountDBID"].as_i64()?);
@@ -313,21 +307,23 @@ impl Store {
             }
         }
         // Refresh `row.log` whenever the Settler (or live tail) adds to the log after the row was first made.
+        // A Windows directory listing already carries sizes and write times. For long histories,
+        // use one snapshot per sync instead of probing up to two paths per battle on every poll.
+        let stamps = (self.rows.len() >= 64).then(|| log_stamps(log_dir)).flatten();
         for row in &mut self.rows {
             if !crate::history::is_id(&row.id) {
                 continue;
             }
-            let jsonl = log_dir.join(format!("{}.jsonl", row.id));
-            let stamp = file_stamp(&jsonl).map(|(l, m)| (jsonl.clone(), l, m)).or_else(|| {
-                let pack = log_dir.join(format!("{}.pack", row.id));
-                file_stamp(&pack).map(|(l, m)| (pack, l, m))
-            });
+            let stamp = match &stamps {
+                Some(index) => index.get(&row.id).cloned(),
+                None => log_stamp(log_dir, &row.id),
+            };
             let Some(stamp) = stamp else { continue };
             if self.log_seen.get(&row.id) == Some(&stamp) {
                 continue;
             }
             self.log_seen.insert(row.id.clone(), stamp);
-            let mut fresh = log::facts(&jsonl, row.account.unwrap_or(0));
+            let mut fresh = log::facts(&log_dir.join(format!("{}.jsonl", row.id)), row.account.unwrap_or(0));
             if fresh == super::Log::default() {
                 continue;
             }
@@ -441,6 +437,38 @@ fn read_replay(p: &Path, defs: Option<&Path>, add_sighted: impl Fn(&Path, &Value
         }
         (arena, results)
     })
+}
+
+type LogStamp = (PathBuf, u64, SystemTime);
+
+fn log_stamp(dir: &Path, id: &str) -> Option<LogStamp> {
+    ["jsonl", "pack"].into_iter().find_map(|ext| {
+        let path = dir.join(format!("{id}.{ext}"));
+        file_stamp(&path).map(|(len, time)| (path, len, time))
+    })
+}
+
+/// Prefer a plain log while both copies exist. If enumeration is incomplete or a
+/// link needs following, fall back to the same per-file checks as a short history.
+fn log_stamps(dir: &Path) -> Option<HashMap<String, LogStamp>> {
+    let mut stamps = HashMap::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some((id, ext)) = name.to_str().and_then(|s| s.rsplit_once('.')) else { continue };
+        if !crate::history::is_id(id) || !(ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("pack")) {
+            continue;
+        }
+        if ext.eq_ignore_ascii_case("pack") && stamps.contains_key(id) {
+            continue;
+        }
+        let meta = entry.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        stamps.insert(id.to_owned(), (entry.path(), meta.len(), meta.modified().ok()?));
+    }
+    Some(stamps)
 }
 
 /// File `(size, mtime)` for change detection.
@@ -560,6 +588,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn large_history_picks_up_new_appended_and_packed_logs() {
+        let dir = temp("stamp-index");
+        let id = "20261212_010000";
+        let mut store = Store::open(dir.join("recent.jsonl"));
+        let mut base = digest::row(&arena("15,11,0,1"), &packet(1, 0, vec![player(1, 0, 0, true, 700.0)]), id).unwrap();
+        base.room = Some(TierRoom { my: 9, min: 9, top: 10, higher: 1 });
+        let rows = (0..100).map(|n| Row { id: format!("20261212_01{:02}{:02}", n / 60, n % 60), ..base.clone() }).collect();
+        store.merge(rows).unwrap();
+        let plain = dir.join(format!("{id}.jsonl"));
+        let packed = plain.with_extension("pack");
+        let head = b"{\"battle\":{\"win\":{\"margin\":0.6}}}\n";
+        std::fs::write(&packed, crate::log_pack::pack(head).unwrap()).unwrap();
+        let mut sync = || {
+            store.sync(&[], &dir).unwrap();
+            let row = &store.rows()[0];
+            assert_eq!(row.id, id);
+            (row.log.margin, row.log.p5)
+        };
+        assert_eq!(sync(), (Some(0.6), None));
+        std::fs::write(&plain, b"{\"battle\":{\"win\":{\"margin\":0.4}}}\n").unwrap();
+        assert_eq!(sync(), (Some(0.4), None));
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&plain).unwrap().write_all(b"{\"live\":{\"sec\":300,\"p\":0.7}}\n").unwrap();
+        assert_eq!(sync(), (Some(0.4), Some(0.7)));
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(sync(), (Some(0.6), None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

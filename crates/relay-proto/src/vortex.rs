@@ -71,9 +71,45 @@ pub fn parse_deep(account: &Value) -> Option<DeepStats> {
     })
 }
 
+/// The fields of one Vortex ship response. The optional counters are separate
+/// so neither legacy Combat sums nor the rating inputs change.
+#[derive(Clone, Debug, Default)]
+pub struct ShipSnapshot {
+    pub ships: Ships,
+    pub base_xp: crate::ShipBaseXp,
+}
+
+impl ShipSnapshot {
+    pub fn from_vortex(v: &Value) -> Option<Self> {
+        let rows = v["statistics"].as_object()?;
+        let mut result = Self::default();
+        for (id, ship) in rows {
+            let pvp = &ship["pvp"];
+            let counts = parse_combat(pvp);
+            if counts.battles == 0 {
+                continue;
+            }
+            if let Some(xp) = pvp["original_exp"].as_u64().filter(|&x| crate::check::valid_ship_base_xp(&counts, x)) {
+                result.base_xp.insert(id.clone(), xp);
+            }
+            result.ships.insert(id.clone(), counts);
+        }
+        Some(result)
+    }
+
+    pub fn into_stats(self, account: Account) -> crate::Stats {
+        crate::Stats { account, ships: self.ships, ship_base_xp: self.base_xp }
+    }
+
+    pub fn into_delta(mut self, id: u64, account: Account, ship_id: u64) -> crate::ShipDelta {
+        let key = ship_id.to_string();
+        crate::ShipDelta { id, account, ship: self.ships.remove_entry(&key), ship_base_xp: self.base_xp.remove(&key) }
+    }
+}
+
 /// `data[id]` of vortex `/{id}/ships/pvp/`; None when it is not a list of ships.
 pub fn parse_vortex_ships(v: &Value) -> Option<Ships> {
-    Some(v["statistics"].as_object()?.iter().map(|(id, ship)| (id.clone(), parse_combat(&ship["pvp"]))).filter(|(_, c)| c.battles > 0).collect())
+    Some(ShipSnapshot::from_vortex(v)?.ships)
 }
 
 /// Civil date-time to Unix seconds (Howard Hinnant's `days_from_civil`); no range checks.
@@ -289,7 +325,7 @@ mod tests {
         assert_eq!(a.solo, Combat::default());
         assert_eq!(a.base_xp, None);
         assert_eq!(a.deep, Some(DeepStats { created_at: Some(1_718_576_136), has_pvp: true, ..Default::default() }));
-        assert!(crate::check::sound(&crate::Stats { account: a, ships: crate::Ships::new() }));
+        assert!(crate::check::sound(&crate::Stats { account: a, ..Default::default() }));
 
         for bad in [
             serde_json::json!({"name": "Player_1"}),

@@ -6,6 +6,9 @@
 <!-- The layout page (docs/native-ui.md「阵容自定义」): served by the app's local server at /layout, saved to
      /layout.json, which the window reads within a second. Its previews copy the native roster (view/roster.rs, A 主次)
      and the mini panel (view/side.rs) with made-up players; keep them alike when either changes. -->
+<script>
+if (new URLSearchParams(location.search).get('dark') === '1') document.documentElement.classList.add('dark');
+</script>
 <style>
 *{box-sizing:border-box}
 html{background:#e9ecef}
@@ -25,6 +28,7 @@ button{font:inherit;color:inherit}
 .btn.main:disabled{background:#9aa2ab;border-color:#9aa2ab;cursor:default}
 .page{display:flex;gap:20px;align-items:flex-start;padding:20px 24px 40px;flex-wrap:wrap}
 .left{flex:none;width:860px;max-width:100%}
+#rosterpage .left{flex-grow:1;min-width:0}
 .right{flex:1;min-width:300px;max-width:380px;display:flex;flex-direction:column;gap:16px}
 .box{background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(20,23,26,.08)}
 .opts{display:flex;gap:16px;align-items:center;padding:10px 14px;margin-bottom:12px;flex-wrap:wrap}
@@ -38,6 +42,8 @@ button{font:inherit;color:inherit}
 h2{font-size:14px;font-weight:600;margin:0;padding:12px 14px 4px}
 h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 /* the six slots */
+#preset{display:flex;margin:8px 14px 0}
+#preset button{flex:1;padding:5px 4px;transition:background .14s,color .14s}
 .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:8px 14px 14px}
 .lineno{grid-column:1/-1;font-size:12px;color:#6b747d;margin-top:2px}
 .slot{height:38px;border:1.5px dashed #c9ced4;border-radius:6px;display:flex;align-items:center;justify-content:center;gap:4px;font-size:13px;color:#9aa2ab;position:relative;user-select:none}
@@ -58,12 +64,24 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .field .no.empty{background:none}
 .libover{background:#fbeaea}
 /* the preview: view/roster.rs at 1060 */
-.card{padding:10px;position:relative}
-.pair{display:flex;gap:20px;position:relative}
+.card{padding:10px;position:relative;container-type:inline-size}
+.pair{display:flex;gap:20px;position:relative;justify-content:center}
 .pair::before{content:'';position:absolute;left:50%;top:60px;bottom:0;width:1px;background:#e8ebee}
 /* narrower than the preview's own 860 the marks run over the figures: one team under the other */
-@media (max-width:900px){.pair{flex-direction:column}.pair::before{display:none}}
-.half{flex:1;min-width:0}
+@media (max-width:900px){.pair{flex-direction:column;align-items:center}.pair::before{display:none}}
+.half{flex:none;width:min(100%,424px);min-width:0}
+@media (min-width:901px){@container (min-width:788px){
+  .half{width:calc(50% - 10px);--extra:calc((100cqw - 868px)/6);--grow:clamp(0px,calc(var(--extra)/24),2px)}
+  .half .hd .who{flex:0 0 130px}
+  .half .g{grid-template-columns:calc(48px + var(--extra)) repeat(2,calc(54px + var(--extra)))}
+  .half .g span{padding-right:calc(4px + max(0px,var(--extra)/2))}
+  .half .hd .g span,.half .mh{font-size:calc(12px + var(--grow)/2)}
+  .half .hd .g span.b{font-size:calc(11px + var(--grow)/2)}
+  .half .row .g .t{font-size:calc(14px + var(--grow))}
+  .half .row .g .b{font-size:calc(12px + var(--grow))}
+}}
+@container (max-width:787px){.pair{flex-direction:column;align-items:center}.pair::before{display:none}}
+@container (max-width:423px){.half{max-width:256px}.half .g{display:none}.half .hd{height:0;visibility:hidden}}
 .th{display:flex;align-items:baseline;gap:10px;height:28px;padding:0 6px}
 .th b{font-size:16px;font-weight:600}
 .a .th b{color:#11603f}.e .th{flex-direction:row-reverse}.e .th b{color:#a3282a}
@@ -72,6 +90,8 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .e .hd,.e .row{flex-direction:row-reverse}
 .hd{height:34px;border-bottom:1px solid #d9dde1;margin-bottom:1px}
 .hd .who{flex:1}
+.impact{width:40px;flex:none;text-align:center;font-size:12px;line-height:15px;color:#59626b}
+.row .impact{align-self:stretch;display:grid;place-items:center;margin:3px 0;border-radius:4px;font-size:15px;font-weight:700}
 .g{display:grid;grid-template-columns:48px 54px 54px;column-gap:3px;flex:none}
 .g span{text-align:right;padding-right:4px;white-space:nowrap;overflow:hidden}
 /* the enemy's columns run from the right, as roster.rs `Column::ends` has them; the text itself still reads left to right */
@@ -81,24 +101,28 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .hd .g span.empty{color:#c9ced4;cursor:default}
 .mh{flex:none;width:62px;text-align:center;font-size:12px;color:#59626b}
 .row{height:46px;position:relative}
+.row .mid{margin-left:auto}.e .row .mid{margin:0 auto 0 0}
 .row.short{height:26px}
 .row+.row{border-top:1px solid #f0f2f4}
 .row.me{background:#eef5f1;border-radius:6px;box-shadow:inset 0 0 0 1.5px rgba(17,96,63,.45)}
-.front{flex:1;min-width:0;display:flex;align-items:center;gap:6px;align-self:stretch;margin:3px 0;border-radius:6px;padding-right:6px;position:relative}
+.front{flex:0 0 130px;min-width:0;display:flex;align-items:center;gap:6px;align-self:stretch;margin:3px 0;border-radius:6px;padding-right:6px;position:relative}
 .e .front{flex-direction:row-reverse;padding:0 0 0 6px}
 .tier{width:30px;flex:none;font-size:12px;font-weight:600;color:#8a929b;text-align:center}
 .front.dyed .tier{font-size:13px;font-weight:700}
 .who{flex:1;min-width:0}
 .e .who{text-align:right}
-.s{font-size:15px;line-height:20px;white-space:nowrap;display:flex;align-items:center;min-width:0;gap:5px}
-.e .s{flex-direction:row-reverse}
-.s .nm{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.s{font-size:15px;line-height:20px;white-space:nowrap;display:flex;align-items:center;min-width:0;gap:3px;overflow:hidden}
+.n.sub{display:flex;align-items:center;gap:3px}
+.e .s,.e .n.sub{flex-direction:row-reverse}
+.who .nm{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .n{font-size:13px;color:#59626b;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .front.dyed .n{font-weight:600}
-.short .who{display:flex;gap:8px;align-items:baseline}
+.short .who{display:flex;gap:5px;align-items:baseline}
+.short .s{max-width:55%;flex-shrink:0}
 .e.half .short .who{flex-direction:row-reverse}
 .me .s{font-weight:700}
 .dead .s,.dead .n,.dead .tier,.dead .g span{color:#9aa2ab !important}
+.dead .front.dyed :is(.s,.n,.tier){color:#495360 !important}
 .dead .s .nm{text-decoration:line-through}
 .tag{flex:none;font-size:11px;font-weight:600;border-radius:3px;padding:0 3px;line-height:15px;color:#fff}
 .badge{position:absolute;top:-4px;left:-10px;width:17px;height:17px;border-radius:4px;color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 2px #fff;z-index:1}
@@ -118,6 +142,7 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .e .divhead{text-align:right}
 .divhead i{font-style:normal;font-weight:600;color:#59626b;margin-left:8px}
 .division{position:relative;padding-left:4px;margin-bottom:4px}
+.division .row{padding-left:2px}.e .division .row{padding:0 2px 0 6px}
 .e .division{padding:0 4px 0 0}
 .division::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;border-radius:2px;background:var(--c)}
 .e .division::before{left:auto;right:0}
@@ -186,6 +211,33 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .guide .more ol{margin:0;padding-left:22px}
 .guide .more li{margin-bottom:6px}
 @media (prefers-reduced-motion:no-preference){.slot,.field,.hd .g span{transition:background .12s,outline-color .12s}}
+
+html.dark{color-scheme:dark;background:#101419}
+.dark body,.dark .fade output,.dark .th small i,.dark .pill.ink{color:#e1e6eb}
+.dark .top,.dark .box,.dark .btn{background:#1a2027;border-color:#394654;color:#e1e6eb}
+.dark .seg{background:#101419}
+.dark .btn:hover,.dark .seg button.on,.dark .slot.full,.dark .pos,.dark .field:hover{background:#232a32;color:#e1e6eb}
+.dark .slot,.dark .pos,.dark .shot{border-color:#586a80}
+.dark .btn.main,.dark .field .no,.dark .pos .no{background:#194c78;border-color:#91c9ea}
+.dark .btn.main:hover{background:#215e90}
+.dark .btn.main:disabled,.dark .pill.sunk{background:#394654;border-color:#394654}
+.dark .pill.grey{background:#303946;color:#bdc7d1}
+.dark .say,.dark .top h1 small,.dark .seg button:not(.on),.dark .opts .hint,.dark h2 small,
+.dark .lineno,.dark .group,.dark .field .ds,.dark .th small,.dark .hd .g span,.dark .mh,
+.dark .note,.dark .divhead i,.dark .guide small,.dark .guide .end,
+.dark .figs .say1,.dark .how th,.dark .pos.fixed,.dark .slot:not(.full){color:#bdc7d1}
+.dark .a .th b,.dark .say.ok{color:#8ae5af}
+.dark .e .th b,.dark .say.bad,.dark .slot.full .x:hover,.dark .pos .x:hover{color:#febab4}
+.dark .figs .say1 b{color:#ffb4d7}
+.dark .g .b,.dark .hd .g span.b{color:#98a7b5}
+.dark .dead .g span{color:#8594a3 !important}
+.dark .dead .front.dyed :is(.s,.n,.tier){color:#c2ccda !important}
+.dark .pair::before{background:#343d46}
+.dark .row+.row,.dark .hd,.dark .how td,.dark .how th{border-color:#343d46}
+.dark .row.me{background:#203443;box-shadow:inset 0 0 0 1.5px #79b1d1}
+.dark .fade input,.dark .field input{accent-color:#91c9ea}
+.dark .over{outline-color:#91c9ea;background:#203443 !important}
+.dark .libover{background:#542a27}
 </style>
 
 <div class="top">
@@ -219,6 +271,7 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
     <p><b>怎么调</b>：就在下面这一页改，改完点右上角「保存」（或 Ctrl+S），雷达窗口一秒内自动换上，不用重开。</p>
     <table class="how">
       <tr><th>想要的效果</th><th>怎么设</th></tr>
+      <tr><td>切换六格预设</td><td>在「六个格子」选「账号优先」（新装默认）或「单船优先」（上图排法），再点「保存」。</td></tr>
       <tr><td>回到原来的人人两行，组队的排在最上面</td><td>选「海猴式」，勾「组队的放在一起」</td></tr>
       <tr><td>人人两行，组队的按舰种排（同海猴雷达）</td><td>选「海猴式」，不勾（同车的人船名前标同色数字）</td></tr>
       <tr><td>紧凑版，但车队不集中排</td><td>选「自定义」，不勾</td></tr>
@@ -233,13 +286,13 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
     <p><b>左边：等级、船名、ID 底下的底色是「个人实力」。</b>看他开这艘船的历史水平：账号的单排胜率、总胜率、伤害和平均等级打底，再按本船战绩修正，本船满 100 场修正全部到位。等级数字和玩家名用同一个颜色。指针停在底色上显示「实力分」：换成 PR 的刻度方便比较，但不是 PR，不看击杀。没有底色是没评分（隐藏战绩、查不到、脚本号、旧记录），和灰色不是一回事。只用在随机战。</p>
     <table class="how">
       <tr><th>底色</th><th>历史实力</th><th>标签</th></tr>
-      <tr><td><span class="chip" style="background:#ffb3ae;color:#991b1b">红</span></td><td>最低</td><td>团队短板</td></tr>
-      <tr><td><span class="chip" style="background:#ffc58a;color:#853600">橙</span></td><td>偏低</td><td></td></tr>
-      <tr><td><span class="chip" style="background:#fbe36c;color:#5f4800">黄</span></td><td>略低</td><td></td></tr>
-      <tr><td><span class="chip" style="background:#d8dee5;color:#49535d">灰</span></td><td>中间</td><td></td></tr>
-      <tr><td><span class="chip" style="background:#8fdef0;color:#0a5063">青</span></td><td>较强</td><td></td></tr>
-      <tr><td><span class="chip" style="background:#d9b8ff;color:#5c22a3">紫</span></td><td>很强</td><td>大佬</td></tr>
-      <tr><td><span class="chip" style="background:#b78bee;color:#35105c">深紫</span></td><td>顶尖</td><td>神佬</td></tr>
+      <tr><td><span class="chip" style="background:#ff9998;color:#67101b">红</span></td><td>最低</td><td>团队短板</td></tr>
+      <tr><td><span class="chip" style="background:#ffb465;color:#662600">橙</span></td><td>偏低</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#f6d549;color:#4c3700">黄</span></td><td>略低</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#c9d2dd;color:#303f50">灰</span></td><td>中间</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#65d1e9;color:#003e4c">青</span></td><td>较强</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#ce9cf9;color:#431575">紫</span></td><td>很强</td><td>大佬</td></tr>
+      <tr><td><span class="chip" style="background:#a887ff;color:#200550">深紫</span></td><td>顶尖</td><td>神佬</td></tr>
     </table>
     <p>标签要账号满 300 场、不是新手，不标自己。</p>
     <p><b>「分量」是另一回事。</b>假设本来五五开，把他换成开同一条船的普通玩家，他那边的胜率会变多少个百分点；正数在带，负数在拖。车队颜色、「核心」和格子里的「分量」用它；排位等其他模式的底色也用它，按 −8 / −4 / −1.5 / +1.5 / +4 / +8 / +12 分红橙黄灰绿青紫深紫八档。</p>
@@ -257,7 +310,7 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
       <tr><td><b style="color:#582b80">2,450 起</b></td><td>神佬</td></tr>
     </table>
     </div></div>
-    <p>「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，不是查到的：算进均分和随机战胜率，不给底色和标签。船场次是红色粗体时，这条船不到 20 场，这时船胜率、船场均不上色（样本太少）。</p>
+    <p>「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，不是查到的：算进均分和随机战胜率，不给底色和标签。本船随机战不足 20 场时，场次、胜率和场均使用普通字色。</p>
     <p><b>别的列也按八档上色：</b>船胜率、总胜率的分档是 45 / 49 / 51 / 52.5 / 55 / 60 / 70%；船场均看「场均伤害 ÷ 这条船的平均伤害」，分档是 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。总场次、经验不上色；第二行的数平时灰，落在最差或最好一档才上色。</p>
     <details class="more">
       <summary>公式集合：每个数怎么算出来的</summary>
@@ -289,6 +342,7 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
   <div class="right">
     <div class="box">
       <h2>六个格子<small id="slotsfor"></small></h2>
+      <div class="seg" id="preset"><button data-v="account">账号优先</button><button data-v="ship">单船优先</button></div>
       <div class="slots" id="slots"></div>
     </div>
     <div class="box" id="libbox">
@@ -381,6 +435,10 @@ const WORDS = {
   '开打后': ['開打後', 'In battle', '開戦後'],
   '预览里的玩家是编的，只看排法。字段可以直接拖到列头上，列头之间也能互相拖。': ['預覽裡的玩家是編的，只看排法。欄位可以直接拖到欄頭上，欄頭之間也能互相拖。', 'The players in the preview are made up; it only shows the layout. Drag a figure straight onto a column head, or column heads onto each other.', 'プレビューのプレイヤーは架空で、並び方の確認用です。データは列見出しへ直接ドラッグでき、見出し同士の入れ替えもできます。'],
   '六个格子': ['六個格子', 'Six cells', '6 つの枠'],
+  '账号优先': ['帳號優先', 'Account first', 'アカウント優先'],
+  '单船优先': ['單艦優先', 'Ship first', '艦艇優先'],
+  '切换六格预设': ['切換六格預設', 'Choose a six-cell preset', '6 枠のプリセットを切り替える'],
+  '在「六个格子」选「账号优先」（新装默认）或「单船优先」（上图排法），再点「保存」。': ['在「六個格子」選「帳號優先」（新安裝預設）或「單艦優先」（上圖排列），再按「儲存」。', 'Under Six cells, choose Account first (new installs) or Ship first (shown above), then Save.', '「6 つの枠」で「アカウント優先」（新規インストール時の初期設定）か「艦艇優先」（上図）を選び、保存します。'],
   '可选数据': ['可選資料', 'Figures', '選べるデータ'],
   '勾选、或拖进格子；拖回这里就是去掉': ['勾選、或拖進格子；拖回這裡就是去掉', 'Tick, or drag into a cell; drag back here to remove', 'チェックするか枠へドラッグ。ここへ戻すと外れます'],
   '不透明度': ['不透明度', 'Opacity', '不透明度'],
@@ -404,7 +462,7 @@ const WORDS = {
   '船场次': ['船場次', 'Shp Btl', '艦戦数'],
   '单船场次': ['單船場次', 'Ship Battles', '単艦戦数'],
   '本船': ['本船', 'Ship', '本艦'],
-  '这条船打了几场，不到 20 场标红': ['這條船打了幾場，不到 20 場標紅', 'Battles in this ship; red under 20', 'この艦の戦闘数。20 戦未満は赤'],
+  '本船随机战场次，不足 20 场不分级': ['本船隨機戰場次，不足 20 場不分級', 'Random Battles in this ship. No grading below 20.', 'この艦のランダム戦数。20戦未満は色分けなし'],
   '船胜率': ['船勝率', 'Shp WR', '艦勝率'],
   '本船综合胜率': ['本船綜合勝率', 'Ship Overall WR', '本艦総合勝率'],
   '单船胜率': ['單船勝率', 'Ship WR', '単艦勝率'],
@@ -429,6 +487,9 @@ const WORDS = {
   '单排胜率': ['單排勝率', 'Solo WR', 'ソロ勝率'],
   '同排': ['同排', 'Same-Div', '同分隊'],
   '账号同排胜率': ['帳號同排勝率', 'Acct Same-Div WR', '通算同分隊勝率'],
+  '船同排': ['船同排', 'Ship div', '艦分隊'],
+  '本船同排胜率': ['本船同排勝率', 'Ship WR by division size', '本艦の同分隊人数勝率'],
+  '按本局单排、双排或三排显示本船随机战胜率。该组不足 20 场不分级，人数未确定或无记录时显示横线。': ['按本局單排、雙排或三排顯示本船隨機戰勝率。該組不足 20 場不分級，人數未確定或無紀錄時顯示橫線。', 'Random Battle win rate for this ship with the same group size (solo, duo or trio). No color below 20 battles. A dash means the group size or record is unknown.', 'この艦で今回と同じ人数（ソロ、2人、3人）で出撃したランダム戦の勝率です。20戦未満は色分けせず、人数や戦績が不明なら横線で表示します。'],
   '按本局组队人数显示的账号胜率，开打前按单排': ['按本局組隊人數顯示的帳號勝率，開打前按單排', 'Account WR matching this battle\'s division size (1/2/3); solo before stream', '今戦の分隊人数（1/2/3人）に合わせた通算勝率。開戦前はソロ'],
   '单野胜率': ['單野勝率', 'Win rate playing solo', 'ソロでの勝率'],
   '人品': ['業力', 'Karma', 'カルマ'],
@@ -459,6 +520,7 @@ const WORDS = {
   '三人车的第二个队友': ['三人車的第二個隊友', 'The second mate in a three-player division', '3 人分隊の 2 人目'],
   '还得打': ['還得打', 'Still Need', '残り必要'],
   '五五开或稳赢至少要打多少，个人的还是车队的，打了几成；打完写打够了几成': ['五五開或穩贏至少要打多少，個人的還是車隊的，打了幾成；打完寫打夠了幾成', 'The damage an even game or a safe win takes, yours or your division\'s, and how much of it is done; after the battle, how much you dealt', '五分または安定勝ちに必要なダメージ（個人か分隊か）と達成率。戦闘後は達成率のみ'],
+  '胜率贡献': ['勝率貢獻', 'WR Impact', '勝率寄与'],
   '我的胜率贡献': ['我的勝率貢獻', 'My WR Impact', '自分の勝率貢献'],
   '按战绩算，你（或车队）比开同船的路人给开局胜率多加几个点': ['按戰績算，你（或車隊）比開同船的路人給開局勝率多加幾個點', 'From stats: how many points you (or your division) add to the starting win chance over an average player in the same ship', '戦績から見て、同じ艦の平均的なプレイヤーより開戦時の勝率を何ポイント上げるか（分隊なら分隊で）'],
   '进攻目标 1': ['進攻目標 1', 'Target 1', '攻撃目標 1'],
@@ -589,7 +651,7 @@ const WORDS = {
   '好': ['良好', 'Good', '良好'],
   '很好': ['很好', 'Very Good', '優良'],
   '非常好': ['非常好', 'Great', '優秀'],
-  '「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，不是查到的：算进均分和随机战胜率，不给底色和标签。船场次是红色粗体时，这条船不到 20 场，这时船胜率、船场均不上色（样本太少）。': ['「隱藏」是他關了戰績；灰字「約1,180」是這台電腦的錄像裡見過他，按那幾局估的，不是查到的：算進均分和隨機戰勝率，不給底色和標籤。船場次是紅色粗體時，這條船不到 20 場，這時船勝率、船場均不上色（樣本太少）。', '"Hidden" means he hides his stats; a grey "≈1,180" means this computer\'s replays have met him and it is estimated from those battles, not looked up: it counts in the averages and the random battles\' win chance, and gives no tint or tags. Ship battles in bold red: fewer than 20 in this ship, so its win rate and damage are not coloured (too few to say).', '「非公開」は戦績を隠している人。灰色の「約1,180」はこの PC のリプレイで見かけた試合からの推定で、照会値ではありません。平均とランダム戦の勝率に入り、背景色とタグは付きません。艦戦数が赤い太字なら、この艦は 20 戦未満で、艦勝率・艦ダメは色なし（少なすぎるため）。'],
+  '「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，不是查到的：算进均分和随机战胜率，不给底色和标签。本船随机战不足 20 场时，场次、胜率和场均使用普通字色。': ['「隱藏」是他關了戰績；灰字「約1,180」是這台電腦的錄像裡見過他，按那幾局估的，不是查到的：算進均分和隨機戰勝率，不給底色和標籤。本船隨機戰不足 20 場時，場次、勝率和場均使用普通字色。', '"Hidden" means he hides his stats; a grey "≈1,180" means this computer\'s replays have met him and it is estimated from those battles, not looked up: it counts in the averages and the random battles\' win chance, and gives no tint or tags. Under 20 Random Battles in this ship, battles, win rate and average damage appear in neutral text.', '「非公開」は戦績を隠している人。灰色の「約1,180」はこの PC のリプレイで見かけた試合からの推定で、照会値ではありません。平均とランダム戦の勝率に入り、背景色とタグは付きません。この艦のランダム戦が20戦未満の場合、戦闘数・勝率・平均ダメージは色分けされません。'],
   '别的列也按八档上色：': ['別的欄也按八檔上色：', 'The other columns use eight bands too: ', 'ほかの列も 8 段階で色分け：'],
   '船胜率、总胜率的分档是 45 / 49 / 51 / 52.5 / 55 / 60 / 70%；船场均看「场均伤害 ÷ 这条船的平均伤害」，分档是 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。总场次、经验不上色；第二行的数平时灰，落在最差或最好一档才上色。': ['船勝率、總勝率的分檔是 45 / 49 / 51 / 52.5 / 55 / 60 / 70%；船場均看「場均傷害 ÷ 這條船的平均傷害」，分檔是 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。總場數、經驗不上色；第二行的數平時灰，落在最差或最好一檔才上色。', 'ship and account win rate at 45 / 49 / 51 / 52.5 / 55 / 60 / 70%; ship damage by "average damage ÷ this ship\'s average" at 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7. Battles and XP are not coloured; second-line figures stay grey unless in the lowest or highest band.', '艦勝率・総勝率は 45 / 49 / 51 / 52.5 / 55 / 60 / 70%、艦ダメは「平均ダメ ÷ この艦の平均ダメ」で 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。総戦数・EXP は色なし。2 行目の数値は普段灰色で、最低か最高の段階だけ色が付きます。'],
   '公式集合：每个数怎么算出来的': ['公式集合：每個數怎麼算出來的', 'All the formulas: how each figure is worked out', '計算式の一覧：各数値の出し方'],
@@ -628,8 +690,9 @@ if (LANG !== undefined) {
 }
 // the fields as the app names them (view.rs Fig): key, head over the column, long name, group, what it is
 const FIELDS = [
-  ['ShipBattles', '船场次', '单船场次', '本船', '这条船打了几场，不到 20 场标红'],
+  ['ShipBattles', '船场次', '单船场次', '本船', '本船随机战场次，不足 20 场不分级'],
   ['ShipWin', '船胜率', '本船综合胜率', '本船', '这条船的胜率'],
+  ['ShipSameDiv', '船同排', '本船同排胜率', '本船', '按本局单排、双排或三排显示本船随机战胜率。该组不足 20 场不分级，人数未确定或无记录时显示横线。'],
   ['ShipDamage', '船场均', '单船场均', '本船', '这条船的场均伤害，按同船均值上色'],
   ['Battles', '总场次', '账号场次', '账号', '随机战总场数'],
   ['Win', '总胜率', '账号胜率', '账号', '账号总胜率'],
@@ -647,7 +710,11 @@ const FIELDS = [
   ['Hp', '血量', '剩余血量', '本局（开打后才有）', ''],
 ].map(([k, ...w]) => [k, ...w.map(T)]);
 const BY = Object.fromEntries(FIELDS.map(f => [f[0], f]));
-const DEFAULT = { ape: true, group: true, figs: ['ShipBattles', 'ShipWin', 'ShipDamage', 'Battles', 'Win', 'Xp'], mini: ['Target1', 'Target2', 'Goal', 'Alert', 'Sink'], mini_opacity: 100 };
+const PRESETS = {
+  account: ['Battles', 'Win', 'Pr', 'ShipBattles', 'ShipWin', 'ShipDamage'],
+  ship: ['ShipBattles', 'ShipWin', 'ShipDamage', 'Battles', 'Win', 'Xp'],
+};
+const DEFAULT = { ape: true, group: true, figs: PRESETS.account, mini: ['Target1', 'Target2', 'Goal', 'Alert', 'Sink'], mini_opacity: 100 };
 // the mini panel's bands as the app names them (view.rs Band): key, name, group, what it is
 const BANDS = [
   ['Mate1', '车队队友 1', '自己和车队', '队友的实时伤害，按发挥上色；打完换成结算数。没组队时空着'],
@@ -664,18 +731,30 @@ const BAND = Object.fromEntries(BANDS.map(b => [b[0], b]));
 const fresh = () => ({ ...DEFAULT, figs: [...DEFAULT.figs], mini: [...DEFAULT.mini] });
 
 // colours of view/roster.rs and recent.rs
-const LT = ['#cd3333', '#c25400', '#8f6b00', '#2f8000', '#1d5c00', '#177a93', '#793db6', '#582b80'];
-const BT = ['#cf3030', '#c25400', '#8f6b00', '#24804a', '#2368b8', '#7c42c4', '#47208c'];
-const BLOCK = ['#cf3030', '#e7781b', '#d9a800', '#24804a', '#226fc2', '#8a4ed6', '#47208c'];
-const PULL_C = ['#cd3333', '#c25400', '#b08a00', '#9aa1a8', '#2f8000', '#177a93', '#793db6', '#582b80'];
-const PULL_T = ['#991b1b', '#853600', '#5f4800', '#49535d', '#1f5600', '#0a5063', '#5c22a3', '#35105c'];
+// Same lightness bands as radar-app/src/view/dark.rs. Leave the in-game mini overlay alone.
+const darkMode = document.documentElement.classList.contains('dark');
+const ink = ['#febab4', '#febe95', '#e8cc74', '#b6dd8e', '#8ae5af', '#80dff0', '#e5bcf8', '#c5c8ff'];
+const LT = darkMode ? ink : ['#cd3333', '#c25400', '#8f6b00', '#2f8000', '#1d5c00', '#177a93', '#793db6', '#582b80'];
+const BT = darkMode ? [...ink.slice(0, 3), ink[4], '#a8d3fd', ink[6], ink[7]] : ['#cf3030', '#c25400', '#8f6b00', '#24804a', '#2368b8', '#7c42c4', '#47208c'];
+const BLOCK = darkMode ? ['#723331', '#693c1d', '#574712', '#215539', '#194c78', '#5e356f', '#413d86'] : ['#cf3030', '#e7781b', '#d9a800', '#24804a', '#226fc2', '#8a4ed6', '#47208c'];
+const PULL_BG = darkMode ? ['#6c3037', '#663f22', '#544716', '#39485c', '#2b5235', '#0a5064', '#603874', '#3e4090'] : ['#ff9998', '#ffb465', '#f6d549', '#c9d2dd', '#9bdb72', '#65d1e9', '#ce9cf9', '#a887ff'];
+const PULL_T = darkMode ? ['#ffc5c6', '#ffd3ab', '#ffe69a', '#e3eaf5', '#c4f59e', '#9fecff', '#f3d2ff', '#e3deff'] : ['#67101b', '#662600', '#4c3700', '#303f50', '#103f08', '#003e4c', '#431575', '#200550'];
+const PULL_C = darkMode ? [...ink.slice(0, 3), '#c9ced8', ink[3], ...ink.slice(5)] : ['#cd3333', '#c25400', '#b08a00', '#9aa1a8', '#2f8000', '#177a93', '#793db6', '#582b80'];
 // 个人实力's seven, the front block's
-const GRADE_C = ['#ffb3ae', '#ffc58a', '#fbe36c', '#d8dee5', '#8fdef0', '#d9b8ff', '#b78bee'];
-const GRADE_T = ['#991b1b', '#853600', '#5f4800', '#49535d', '#0a5063', '#5c22a3', '#35105c'];
-const DIVC = ['#d6336c', '#495057', '#3b5bdb'];
+const GRADE_C = darkMode ? ['#8c2b38', '#844318', '#71590e', '#454b54', '#006179', '#783394', '#413eaa'] : ['#ff9998', '#ffb465', '#f6d549', '#c9d2dd', '#65d1e9', '#ce9cf9', '#a887ff'];
+const GRADE_T = darkMode ? ['#ffc5c6', '#ffd3ab', '#ffe69a', '#e3eaf5', '#9fecff', '#f3d2ff', '#e3deff'] : ['#67101b', '#662600', '#4c3700', '#303f50', '#003e4c', '#431575', '#200550'];
+const DIVC = darkMode ? ['#840056', '#394654', '#194c78'] : ['#d6336c', '#495057', '#3b5bdb'];
 const PR = [750, 1100, 1350, 1550, 1750, 2100, 2450], WIN = [45, 49, 51, 52.5, 55, 60, 70], DMG = [.6, .8, .95, 1.05, 1.2, 1.4, 1.7];
 const PULL = [-8, -4, -1.5, 1.5, 4, 8, 12];
-const TAGC = { '神佬': '#582b80', '大佬': '#793db6', '转生': '#2f8000', '新手': '#bd4312', '团队短板': '#bd4312', '核心': '#14171a', '靠车队': '#a3282a', '大佬车': '#793db6', '玩具车': '#c25400' };
+const TAGC = darkMode ? { '神佬': BLOCK[6], '大佬': BLOCK[5], '转生': '#3b5122', '新手': BLOCK[1],
+    '团队短板': BLOCK[1], '核心': '#394654', '靠车队': BLOCK[0], '大佬车': BLOCK[5], '玩具车': BLOCK[1] } : { '神佬': '#582b80', '大佬': '#793db6', '转生': '#2f8000', '新手': '#bd4312', '团队短板': '#bd4312', '核心': '#14171a', '靠车队': '#a3282a', '大佬车': '#793db6', '玩具车': '#c25400' };
+if (darkMode) {
+  document.querySelectorAll('.how .chip').forEach((el, i) => {
+    el.style.background = GRADE_C[i] + 'bf';
+    el.style.color = GRADE_T[i];
+  });
+  document.querySelectorAll('.how b[style]').forEach((el, i) => el.style.color = LT[i]);
+}
 const lv = (v, t) => { let i = 0; while (i < t.length && v >= t[i]) i++; return i; };
 const int = n => Math.round(n).toLocaleString('en-US');
 const pct = (n, d = 1) => n.toFixed(d) + '%';
@@ -716,8 +795,14 @@ function value(p, key, live) {
   const level = (v, t) => { const l = lv(v, t); return { c: LT[l], end: l === 0 || l === 7 }; };
   const band = b => ({ c: BT[Math.min(b, 6)], end: b === 0 || b >= 6 });
   switch (key) {
-    case 'ShipBattles': return [int(p.sb), p.sb < 20 ? { c: LT[0], end: true, bold: true } : {}];
+    case 'ShipBattles': return [int(p.sb), {}];
     case 'ShipWin': return [pct(p.sw), p.sb < 20 ? {} : level(p.sw, WIN)];
+    case 'ShipSameDiv': {
+      const sample = { Player_01: [32, 19], Player_02: [12, 8], Player_03_LongName: [47, 22] }[p.name];
+      if (!sample) return ['–', {}];
+      const wr = 100 * sample[1] / sample[0];
+      return [pct(wr), sample[0] < 20 ? {} : level(wr, WIN)];
+    }
     case 'ShipDamage': return [wan(p.sd), p.sb < 20 ? {} : level(p.sr, DMG)];
     case 'Battles': return [int(p.b), {}];
     case 'Win': return [pct(p.w), level(p.w, WIN)];
@@ -739,6 +824,8 @@ function value(p, key, live) {
 
 let state = fresh();
 let saved = JSON.stringify(state);
+let saving = false;
+const dirty = () => JSON.stringify(state) !== saved;
 let etag = null;
 let live = false;
 // the 本局 fields: before the battle they would only be –
@@ -764,13 +851,15 @@ function row(p, enemy, divs) {
   const short = !state.ape && !key(p);
   const tags = [...p.tags];
   if (!state.group && p.div && divs[p.div] && divs[p.div][0] !== '普通车') tags.push(divs[p.div][0]);
-  const tg = short ? '' : tags.map(x => `<span class="tag" style="background:${dead ? '#9aa2ab' : (TAGC[x] || '#59626b')}">${T(x)}</span>`).join('');
+  const tg = short ? [] : tags.map(x => `<span class="tag" style="background:${dead ? (darkMode ? '#394654' : '#52606d') : (TAGC[x] || '#59626b')}">${T(x)}</span>`);
   const badge = !state.group && p.div ? `<span class="badge" style="background:${DIVC[(p.div - 1) % 3]}">${p.div}</span>` : '';
   const dark = GRADE_T[p.grade];
   const who = short
     ? `<div class="s"><span class="nm">${esc(T(p.ship))}</span></div><div class="n" style="color:${dark}">${esc(p.name)}</div>`
-    : `<div class="s"><span class="nm">${esc(T(p.ship))}</span>${tg}</div><div class="n" style="color:${dark}">${esc(p.name)}</div>`;
-  const front = `<div class="front dyed" style="background:${GRADE_C[p.grade]}${dead ? '66' : ''}">${badge}<span class="tier" style="color:${dark}">${p.t}</span><div class="who">${who}</div></div>`;
+    : `<div class="s"><span class="nm">${esc(T(p.ship))}</span>${tg[0] || ''}</div><div class="n sub" style="color:${dark}"><span class="nm">${esc(p.name)}</span>${tg.slice(1).join('')}</div>`;
+  const band = lv(p.pull, PULL);
+  const impact = `<div class="impact" style="background:${dead ? (darkMode ? '#394654' : '#6b737b') : PULL_BG[band]};color:${dead ? '#fff' : PULL_T[band]}">${p.pull >= 0 ? '+' : ''}${p.pull.toFixed(1)}</div>`;
+  const front = `<div class="front dyed" style="background:${GRADE_C[p.grade]}${dead ? '29' : darkMode ? 'bf' : '66'}">${badge}<span class="tier" style="color:${dark}">${p.t}</span><div class="who">${who}</div></div>`;
   let g = '';
   if (!short) {
     g = '<div class="g">';
@@ -781,7 +870,7 @@ function row(p, enemy, divs) {
       if (v) {
         const h = v[1];
         if (h.c && (first || h.end)) style = `color:${h.c};font-weight:${h.bold ? 700 : 600}`;
-        else if (first) style = 'color:#14171a';
+        else if (first) style = darkMode ? 'color:#e1e6eb' : 'color:#14171a';
       }
       g += `<span class="${first ? 't' : 'b'}" style="${style}">${f ? (v ? v[0] : '–') : ''}</span>`;
     }
@@ -792,20 +881,20 @@ function row(p, enemy, divs) {
   if (L) {
     const text = blockWan(L.dealt, L.exact);
     const pill = L.blame
-      ? `<div class="pill" style="background:${dead ? '#6b737b' : '#a3282a'}">${T('战犯')}</div>`
+      ? `<div class="pill" style="background:${dead ? (darkMode ? '#394654' : '#6b737b') : (darkMode ? BLOCK[0] : '#a3282a')}">${T('战犯')}</div>`
       : dead ? `<div class="pill sunk">${text}</div>`
       : `<div class="pill${L.band === 1 || L.band === 2 ? ' ink' : ''}" style="background:${BLOCK[L.band]}">${text}</div>`;
     mid = pill + (short ? '' : `<div class="sc" style="color:${scoreColour}">${int(p.score)}</div>`);
   } else {
     mid = `<div class="big" style="color:${scoreColour}">${int(p.score)}</div>`;
   }
-  return `<div class="row${short ? ' short' : ''}${p.me ? ' me' : ''}${dead ? ' dead' : ''}">${front}${g}<div class="mid">${mid}</div></div>`;
+  return `<div class="row${short ? ' short' : ''}${p.me ? ' me' : ''}${dead ? ' dead' : ''}">${impact}${front}${g}<div class="mid">${mid}</div></div>`;
 }
 
 function half(players, enemy) {
   const divs = enemy ? DIV_NAME_E : DIV_NAME;
   let h = `<div class="half ${enemy ? 'e' : 'a'}"><div class="th"><b>${T(enemy ? '敌方' : '我方')}</b><small>${T('均分')} <i>${enemy ? '1,008' : '1,120'}</i>　${T('账号胜率')} <i>${enemy ? '50.1%' : '50.0%'}</i></small></div>`;
-  h += '<div class="hd"><span class="who"></span><div class="g">';
+  h += `<div class="hd"><span class="impact">${T('胜率贡献')}</span><span class="who"></span><div class="g">`;
   for (let k = 0; k < 6; k++) {
     const f = shown()[k];
     h +=`<span class="${k < 3 ? 't' : 'b'}${f ? '' : ' empty'}" data-slot="${k}" ${f ? 'draggable="true"' : ''} title="${f ? BY[f][2] : T('空格子')}">${f ? BY[f][1] : '·'}</span>`;
@@ -833,6 +922,8 @@ function draw() {
   $('card').innerHTML = `<div class="pair">${half(ALLIES, 0)}${half(ENEMIES, 1)}</div>`;
   for (const [id, on] of [['mode', +state.ape], ['phase', +live]])
     for (const b of $(id).children) b.classList.toggle('on', +b.dataset.v === on);
+  for (const b of $('preset').children)
+    b.classList.toggle('on', PRESETS[b.dataset.v].every((f, i) => shown()[i] === f));
   $('group').checked = state.group;
   $('modehint').textContent = T(state.ape ? '海猴式：人人两行' : '自定义：关键的人两行，其余一行');
   // the slots, of the phase on show
@@ -866,9 +957,10 @@ function draw() {
   for (const b of $('tab').children) b.classList.toggle('on', +b.dataset.v === +onMini);
   $('rosterpage').hidden = onMini;
   $('minipage').hidden = !onMini;
-  draw0();
+  updateSaveButton();
   if (!etag) say(T('未能读取当前布局，请刷新页面后再保存'), 'bad');
-  else if (!$('save').disabled) say(T('有改动，还没保存'), '');
+  else if (dirty()) say(T('有改动，还没保存'), 'dirty');
+  else if ($('say').classList.contains('dirty')) say('');
 }
 let onMini = location.hash === '#mini';
 
@@ -918,7 +1010,7 @@ function drawMini() {
     o += `<div class="pos" draggable="true" data-pos="${i}" title="${BAND[k][3]}"><span class="no">${i + 1}</span>${BAND[k][1]}`
       + `<button class="x" data-unband="${i}" aria-label="${F('去掉{}', BAND[k][1])}">×</button></div>`;
   });
-  if (state.mini.length < 7) o += `<div class="pos end" data-pos="${state.mini.length}">${T(state.mini.length ? '拖到这里放在最下面' : '还没选，小窗只剩最上面一条')}</div>`;
+  o += `<div class="pos end" data-pos="${state.mini.length}">${T(state.mini.length ? '拖到这里放在最下面' : '还没选，小窗只剩最上面一条')}</div>`;
   $('order').innerHTML = o;
   const full = state.mini.length >= 7;
   let l = '', group = '';
@@ -935,8 +1027,11 @@ function drawMini() {
 // a band to position `to` of the order: moved if it is there already, else put in
 function place(k, to) {
   const at = state.mini.indexOf(k);
-  if (at >= 0) { state.mini.splice(at, 1); if (at < to) to--; }
-  else if (state.mini.length >= 7) return;
+  if (at >= 0) {
+    state.mini.splice(at, 1);
+    // Drop on the last row to append. Other rows insert before the target.
+    if (at < to && to < state.mini.length) to--;
+  } else if (state.mini.length >= 7) return;
   state.mini.splice(Math.min(to, state.mini.length), 0, k);
   draw();
 }
@@ -1015,6 +1110,12 @@ document.addEventListener('click', e => {
 $('mode').onclick = e => { const v = e.target.dataset.v; if (v !== undefined) { state.ape = v === '1'; draw(); } };
 $('group').onchange = e => { state.group = e.target.checked; draw(); };
 $('phase').onclick = e => { const v = e.target.dataset.v; if (v !== undefined) { live = v === '1'; draw(); } };
+$('preset').onclick = e => {
+  const fields = PRESETS[e.target.dataset.v];
+  if (!fields || e.target.classList.contains('on')) return;
+  edit().splice(0, 6, ...fields);
+  draw();
+};
 // 恢复默认 puts back the tab on show only; on 开打后, the battle's six only, as those of before again
 $('reset').onclick = () => {
   const d = fresh();
@@ -1028,11 +1129,12 @@ $('miniphase').onclick = e => { const v = e.target.dataset.v; if (v !== undefine
 $('opacity').oninput = e => { state.mini_opacity = +e.target.value; draw(); };
 
 async function save() {
-  if (!etag) return;
+  if (!etag || saving) return;
   const text = JSON.stringify(state);
   // none picked for the battle: no figs_live, as a layout.json from before
   const body = JSON.stringify({ ...state, figs_live: state.figs_live || undefined });
-  $('save').disabled = true;
+  saving = true;
+  updateSaveButton();
   try {
     // the server's key of this run, in the address the app opened (a 403 after a restart: open it again from the app)
     const key = new URLSearchParams(location.search).get('key') || '';
@@ -1048,22 +1150,24 @@ async function save() {
     }
     if (r.status === 409 || got.conflict) {
       say(T('另一个页面刚保存过设置，请刷新后再保存（以免覆盖）'), 'bad');
-      draw0();
       return;
     }
     if (got.error) throw new Error(got.error);
     if (got.etag) etag = got.etag;
     saved = text;
-    say(T('已保存，雷达里一秒内换上'), 'ok');
+    if (dirty()) say(T('有改动，还没保存'), 'dirty');
+    else say(T('已保存，雷达里一秒内换上'), 'ok');
   } catch (err) {
     say(F('没存上：{}', err.message || T('后台没开？先打开海猴通鉴')), 'bad');
+  } finally {
+    saving = false;
+    updateSaveButton();
   }
-  draw0();
 }
-function draw0() { $('save').disabled = !etag || JSON.stringify(state) === saved; }
+function updateSaveButton() { $('save').disabled = !etag || saving || !dirty(); }
 $('save').onclick = save;
 document.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); if (!$('save').disabled) save(); } });
-window.addEventListener('beforeunload', e => { if (JSON.stringify(state) !== saved) e.preventDefault(); });
+window.addEventListener('beforeunload', e => { if (saving || dirty()) e.preventDefault(); });
 
 // what the window has now; another field than these (from a newer version) is an empty slot
 async function load() {
@@ -1072,7 +1176,7 @@ async function load() {
     if (r.status === 200) {
       const got = await r.json();
       const six = list => Array.from({ length: 6 }, (_, k) => list[k]).map(f => (f && BY[f] ? f : null));
-      const figs = six(got.figs || []);
+      const figs = six(got.figs ?? PRESETS.ship);
       // a layout.json from before has no figs_live: the battle shows those of before
       const figsLive = Array.isArray(got.figs_live) ? six(got.figs_live) : null;
       // a layout.json from before the mini panel could be picked has the four of old

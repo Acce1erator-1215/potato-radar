@@ -285,9 +285,20 @@ pub(super) const MOD_WARNS: [&str; 2] = ["装好后要重启游戏，否则插�
 
 /// What the shared confirm window says (already in the window's language): title, body paragraphs, optional red
 /// warnings, two buttons (the second blank: only one), and whether to show `d.mod_at`.
-fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'static str; 2], bool) {
+fn ask_content(d: &Lists, store: bool, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'static str; 2], bool) {
     let t = |s: &str| crate::lang::t(s).into_owned();
     match ask {
+        Ask::Notes if store => (
+            t("手动安装好友分组插件"),
+            vec![
+                t("微软商店版不会向游戏目录写入或删除任何文件。导入好友分组需要由你手动放入只读好友插件："),
+                t("1. 点下方「打开插件文件夹」，将里面的 PotatoRadarFriends 文件夹复制到下面显示的 PnFMods 目录（没有 res_mods\\PnFMods 时手动新建；若 res_mods 下没有 PnFModsLoader.py，把同目录的空文件 PnFModsLoader.py 一并放进 res_mods）。"),
+                t("2. 重启游戏并进港一次，再回来点「导入好友分组」。不再使用时请手动删除游戏目录里的 PotatoRadarFriends。"),
+            ],
+            MOD_WARNS.into_iter().map(t).collect(),
+            ["打开插件文件夹", "取消"],
+            true,
+        ),
         Ask::Notes => (
             t("装好友分组插件"),
             vec![
@@ -298,6 +309,20 @@ fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'sta
             ["装", "不装"],
             true,
         ),
+        Ask::Streamer if store => {
+            let mut says = vec![
+                t("别人的名字从下一局起显示成编号，不用重启游戏。"),
+                t("编号规则同步游戏里主播插件「主播福音-屏蔽全场id」的设置(名字前缀，本人、车队、军团改不改名)，每局开局读一次；没装它就按它的默认规则。"),
+                t("微软商店版不会向游戏目录写入或删除任何文件，不装好友插件也能正常隐藏 ID。如需让好友保留真名，请点击下方按钮打开插件文件夹，手动将 PotatoRadarFriends 复制到下面显示的 PnFMods 目录并重启游戏进港（不用时手动删除）。"),
+            ];
+            if d.mod_in {
+                says.pop();
+                says.push(t("已在游戏目录检测到只读好友插件，开启后好友将按规则保留真名。微软商店版不会修改或删除游戏目录文件。"));
+            }
+            let warns = if d.mod_in { Vec::new() } else { MOD_WARNS.into_iter().map(t).collect() };
+            let yes = if d.mod_in { "启用" } else { "启用并打开文件夹" };
+            (t("打开主播模式"), says, warns, [yes, "取消"], !d.mod_in)
+        }
         Ask::Streamer => (
             t("打开主播模式"),
             vec![
@@ -373,7 +398,7 @@ fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'sta
 /// The shared confirm window (`View::mod_ask`): mod install asks, 小本本 deletes and its failed writes. Over everything else.
 pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     let Some(ask) = v.mod_ask else { return };
-    let (title, says, warns, [yes, no], show_path) = ask_content(d, ask);
+    let (title, says, warns, [yes, no], show_path) = ask_content(d, v.store, ask);
     pen.cover();
     pen.section("mod-ask");
     let (w, h) = v.size;
@@ -702,7 +727,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     pen.fill(left, top, right - left, 48.0 + pitch, 8.0, WHITE);
     let r = Rect::new(left, top, right - left, 48.0);
     pen.hit(r, Hit::Contacts);
-    pen.tip(r, "book_import");
+    pen.tip(r, if v.store { "book_import_store" } else { "book_import" });
     pen.text("导入好友分组", left + 16.0, top + 12.0 + base(24.0, 16.0), Align::Left, (16.0, 500, INK));
     let said = if d.contacts.is_empty() { "从游戏里读好友、分组和黑名单 ›" } else { d.contacts };
     let label = pen.width("导入好友分组", (16.0, 500, INK));

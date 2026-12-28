@@ -40,7 +40,7 @@ struct State {
     picks: Vec<(Sec, u32, u32, i64, i64)>,
     loading: Vec<(Sec, u32, u32, i64, Int, Int, Int, Int)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    setup_changes: Vec<(Sec, u32, u32, i64, u8, u32, u8, Json, u8)>,
+    setup_changes: Vec<setup::Change>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stock: Vec<(Sec, u32, u32, i64, u32, u8, u8, Int, Int, Int, Int, Int, Int, Option<f64>, u8)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -128,6 +128,8 @@ pub(super) struct Trace {
     buff_items: usize,
     target_totals: BTreeMap<i64, f64>,
     signals: Option<Box<signals::Signals>>,
+    /// Local only. Never drained into a capture or an ordinary joint packet.
+    opening: Option<Box<setup::Opening>>,
 }
 
 impl Decoder {
@@ -578,6 +580,9 @@ impl Trace {
         let types = &d.defs.types;
         let int = |k| ent.get(&d.defs, k).and_then(Value::int);
         let stage = int("battleStage");
+        if matches!(stage, Some(0 | 3)) {
+            self.opening = None;
+        }
         let left = int("timeLeft").filter(|t| (0..=86400).contains(t));
         let duration = int("duration").filter(|t| (1..=86400).contains(t));
         self.sec = duration.zip(left).filter(|(dur, t)| stage == Some(0) && dur >= t).map(|(dur, t)| dur - t);

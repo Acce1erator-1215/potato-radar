@@ -1,4 +1,4 @@
-use crate::{Account, Combat, DeepStats, PlayerClan, ShipDelta, Ships, Stats};
+use crate::{Account, Combat, DeepStats, PlayerClan, ShipBaseXp, ShipDelta, Ships, Stats};
 
 /// Two readings of one account, the earlier one first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,9 +110,34 @@ fn add_ship(s: Combat, c: &Combat) -> Option<Combat> {
     })
 }
 
+/// Missing/invalid XP must never change whether the five counters are accepted.
+pub fn valid_ship_base_xp(c: &Combat, xp: u64) -> bool {
+    c.battles > 0 && xp != 4_000_000_001 && xp <= c.battles.saturating_mul(MOST_XP)
+}
+
+/// Optional XP never gates a cache hit or triggers a retry. Discard bad entries alone.
+pub fn clean_ship_base_xp(ships: &Ships, xp: &mut ShipBaseXp) {
+    xp.retain(|id, n| valid_ship_key(id) && ships.get(id).is_some_and(|c| valid_ship_base_xp(c, *n)));
+}
+
+/// For an already matched public account only. A WG or legacy refresh may omit XP.
+/// Carry an observation only while every counter for that ship still matches.
+pub fn carry_ship_base_xp(ships: &Ships, xp: &mut ShipBaseXp, old_ships: &Ships, old_xp: &ShipBaseXp) {
+    if xp.len() == ships.len() {
+        return;
+    }
+    for (id, &n) in old_xp {
+        if let Some(c) = ships.get(id) {
+            if old_ships.get(id) == Some(c) && valid_ship_base_xp(c, n) && !xp.contains_key(id) {
+                xp.insert(id.clone(), n);
+            }
+        }
+    }
+}
+
 /// A delta must explain the whole change. Full Vortex responses have looser rounding and missing-ship allowances.
 pub fn merge_single_ship(base: &Stats, delta: &ShipDelta) -> Option<Stats> {
-    let mut stats = Stats { account: delta.account.clone(), ships: Ships::new() };
+    let mut stats = Stats { account: delta.account.clone(), ..Default::default() };
     if !stats.account.hidden {
         let (id, new) = delta.ship.as_ref()?;
         if let Some(old) = base.ships.get(id) {
@@ -124,6 +149,12 @@ pub fn merge_single_ship(base: &Stats, delta: &ShipDelta) -> Option<Stats> {
         }
         stats.ships = base.ships.clone();
         stats.ships.insert(id.clone(), *new);
+        stats.ship_base_xp = base.ship_base_xp.clone();
+        if let Some(xp) = delta.ship_base_xp.filter(|&xp| valid_ship_base_xp(new, xp)) {
+            stats.ship_base_xp.insert(id.clone(), xp);
+        } else if base.ships.get(id) != Some(new) {
+            stats.ship_base_xp.remove(id);
+        }
     }
     let sum = stats.ships.values().try_fold(Combat::default(), add_ship)?;
     let total = &stats.account.pvp;
@@ -358,7 +389,7 @@ mod tests {
         let (b, w, d) = ships.values().fold((0, 0, 0), |s, c| (s.0 + c.battles, s.1 + c.wins, s.2 + c.damage));
         let mut account = account(b, w, d);
         account.pvp.survived = ships.values().map(|c| c.survived).sum();
-        Stats { account, ships }
+        Stats { account, ships, ..Default::default() }
     }
 
     #[test]
@@ -366,6 +397,7 @@ mod tests {
         let base = stats(&[(10, 4, 100_000), (5, 2, 50_000)]);
         let delta = |next: &Stats, ship: &str| crate::ShipDelta {
             id: 7, account: next.account.clone(), ship: Some((ship.into(), next.ships[ship])),
+            ..Default::default()
         };
         let next = stats(&[(11, 5, 120_000), (5, 2, 50_000)]);
         assert_eq!(merge_single_ship(&base, &delta(&next, "1")), Some(next.clone()));
@@ -419,8 +451,8 @@ mod tests {
         deep.account.deep.as_mut().unwrap().pvp_battles += 1;
         assert!(!sound(&deep));
         // hidden is only the flag
-        assert!(sound(&Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::new() }));
-        assert!(!sound(&Stats { account: Account { hidden: true, ..Default::default() }, ships: good.ships }));
+        assert!(sound(&Stats { account: Account { hidden: true, ..Default::default() }, ..Default::default() }));
+        assert!(!sound(&Stats { account: Account { hidden: true, ..Default::default() }, ships: good.ships, ..Default::default() }));
     }
 
     /// An honest-looking account: the given ships plus the account's own totals moved by `f`.
@@ -553,7 +585,7 @@ mod tests {
             let (acc, ships) = (read(f.path()), read(dir.join(format!("{id}.ships.json"))));
             let account = Account::from_vortex(&acc["data"][id]).unwrap();
             let ships = if account.hidden { Ships::new() } else { crate::vortex::parse_vortex_ships(&ships["data"][id]).unwrap() };
-            if !sound(&Stats { account, ships }) {
+            if !sound(&Stats { account, ships, ..Default::default() }) {
                 unsound.push(id.to_string());
             }
             seen += 1;
@@ -679,6 +711,7 @@ mod tests {
                 last_battle: None,
             },
             ships,
+            ..Default::default()
         };
         assert!(!sound(&s));
 
@@ -762,10 +795,11 @@ mod tests {
                     last_battle: None,
                 },
                 ships: Ships::new(),
+                ..Default::default()
             };
             assert!(!sound(&s), "battles={battles} with empty ships must be rejected");
         }
-        let zero = Stats { account: Account::default(), ships: Ships::new() };
+        let zero = Stats { account: Account::default(), ..Default::default() };
         assert!(sound(&zero));
     }
 
@@ -785,6 +819,7 @@ mod tests {
                     last_battle: None,
                 },
                 ships,
+                ..Default::default()
             };
             assert!(!sound(&s), "ship key {bad:?} must be rejected");
         }
@@ -802,6 +837,7 @@ mod tests {
                     last_battle: None,
                 },
                 ships,
+                ..Default::default()
             };
             assert!(sound(&s), "ship key {good:?} must be accepted");
         }
@@ -812,6 +848,7 @@ mod tests {
         let make = |ships: Ships, pvp: Combat| Stats {
             account: Account { hidden: false, pvp, solo: Combat::default(), karma: None, base_xp: None, deep: None, last_battle: None },
             ships,
+            ..Default::default()
         };
 
         // battles-only overflow (damage == 0)
@@ -945,8 +982,8 @@ mod tests {
     fn hidden_account_with_last_battle_is_unsound_and_contradicts() {
         let clean = Account { hidden: true, ..Default::default() };
         let dirty = Account { hidden: true, last_battle: Some(1), ..Default::default() };
-        assert!(sound(&Stats { account: clean.clone(), ships: Ships::new() }));
-        assert!(!sound(&Stats { account: dirty.clone(), ships: Ships::new() }));
+        assert!(sound(&Stats { account: clean.clone(), ..Default::default() }));
+        assert!(!sound(&Stats { account: dirty.clone(), ..Default::default() }));
         assert_eq!(compare(&clean, &dirty, 600), Verdict::Contradicts);
         assert_eq!(compare(&dirty, &clean, 600), Verdict::Contradicts);
     }

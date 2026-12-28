@@ -133,7 +133,7 @@ pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
         } else if b.rank <= FEAST_RANK || dr0 >= FEAST_DR || b.kills >= FEAST_KILLS {
             "feast"
         } else if bottom || low {
-            "carried"
+            if b.support().is_some() { "support" } else { "carried" }
         } else if above(wo, EASY_WO) || above(pmin, EASY_PMIN) {
             "easy"
         } else {
@@ -148,7 +148,7 @@ pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
     } else if top {
         "tried"
     } else if big_top && (b.log.blame || instant || sudden || low || (bottom && dr.is_some_and(|d| d < TOP_FAIL_DR))) {
-        "top_fail"
+        if !b.log.blame && !instant && !sudden && b.support().is_some() { "support" } else { "top_fail" }
     } else if instant {
         if underdog && b.log.spared.is_some() { "underdog_jail" } else { "instant" }
     } else if sudden {
@@ -160,7 +160,9 @@ pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
     } else if b.lost7[0] >= COLLAPSE_LOST && b.lost7[0] as i64 - b.lost7[1] as i64 >= COLLAPSE_GAP {
         "collapse"
     } else if bottom || low {
-        if underdog {
+        if b.support().is_some() {
+            "support"
+        } else if underdog {
             "underdog_jail"
         } else if rigged {
             "fed_rigged"
@@ -284,6 +286,35 @@ mod tests {
                 assert_eq!(battle(&b, Some(&E)) == "carried", rank >= first && rank > FEAST_RANK, "{mode} {rank}/{size}");
             }
         }
+    }
+
+    #[test]
+    fn support_rechecks_low_output_without_hiding_early_death() {
+        let mut b = row(true);
+        b.damage = 18_000.0;
+        b.account = Some(11);
+        let mut value = serde_json::to_value(&b).unwrap();
+        value["support"] = serde_json::json!({"ship":1, "ddspot":0.50, "dd_spotting":10_000.0});
+        b = serde_json::from_value(value).unwrap();
+        assert_eq!(battle(&b, Some(&E)), "support");
+        b.win = false;
+        assert_eq!(battle(&b, Some(&E)), "support");
+        b.log.without = Some(0.2);
+        assert_eq!(battle(&b, Some(&E)), "support");
+        b.alive = false;
+        b.life = 200.0;
+        assert_eq!(battle(&b, Some(&E)), "instant");
+        b.win = true;
+        assert_eq!(battle(&b, Some(&E)), "sudden_win");
+        b.alive = true;
+        b.owner_inferred = true;
+        assert_eq!(battle(&b, Some(&E)), "carried");
+        b.owner_inferred = false;
+        b.ship = "2".into();
+        assert_eq!(battle(&b, Some(&E)), "carried");
+        b.ship = "1".into();
+        b.mode = "ranked".into();
+        assert_eq!(battle(&b, Some(&E)), "carried");
     }
 
     #[test]

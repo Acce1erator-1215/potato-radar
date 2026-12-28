@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// The medal of each award, 240 pixels a side.
-pub const MEDALS: [(&str, &[u8]); 17] = [
+pub const MEDALS: [(&str, &[u8]); 23] = [
+    ("sail", include_bytes!("../assets/medals/sail.png")),
     ("best", include_bytes!("../assets/medals/best.png")),
     ("tank", include_bytes!("../assets/medals/tank.png")),
     ("fires", include_bytes!("../assets/medals/fires.png")),
@@ -27,6 +28,11 @@ pub const MEDALS: [(&str, &[u8]); 17] = [
     ("spotter", include_bytes!("../assets/medals/spotter.png")),
     ("underdog", include_bytes!("../assets/medals/underdog.png")),
     ("top_fail", include_bytes!("../assets/medals/top_fail.png")),
+    ("behind", include_bytes!("../assets/medals/behind.png")),
+    ("ddspot", include_bytes!("../assets/medals/ddspot.png")),
+    ("defend", include_bytes!("../assets/medals/defend.png")),
+    ("cap", include_bytes!("../assets/medals/cap.png")),
+    ("dd", include_bytes!("../assets/medals/dd.png")),
 ];
 
 #[derive(Deserialize)]
@@ -138,7 +144,8 @@ pub fn figure(kind: &str, i: usize, v: f64) -> String {
     let form = match kind {
         "best" | "underdog" => "xnw",
         "top_fail" => "xwn",
-        "tank" => "wwn",
+        "tank" => "wwx",
+        "sail" => "xnn",
         "fires" | "torpedoed" | "star" => "nw",
         "burnt" | "secondary" => "wp",
         "barely" => "dn",
@@ -148,6 +155,7 @@ pub fn figure(kind: &str, i: usize, v: f64) -> String {
         "sudden" => "tw",
         "miss" => "dnn",
         "spotter" => "ww",
+        "ddspot" | "dd" => "cn",
         _ => "n",
     };
     match form.as_bytes().get(i) {
@@ -155,6 +163,8 @@ pub fn figure(kind: &str, i: usize, v: f64) -> String {
         Some(b'w') => wan(Some(v)),
         // a repaired ship can lose more than it has
         Some(b'p') => format!("{:.0}%", v.min(1.0) * 100.0),
+        // Contributions against several destroyers can exceed a full health bar.
+        Some(b'c') => format!("{:.0}%", v * 100.0),
         Some(b'd') => format!("{:.1}%", v * 100.0),
         Some(b't') => mmss(v),
         Some(b's') => say(if v > 0.0 { "沉了" } else { "没沉" }).into(),
@@ -173,7 +183,7 @@ mod tests {
     #[test]
     fn every_award_of_the_core_has_its_words_and_a_form_for_each_figure() {
         // as many figures as radar-core's `Award` lists for each
-        let kinds = [("best", 3), ("tank", 3), ("fires", 2), ("burnt", 2), ("barely", 2), ("torpedoed", 2), ("burst", 3), ("steal", 2), ("turn", 2), ("flak", 1), ("sudden", 2), ("miss", 3), ("secondary", 2), ("star", 2), ("spotter", 2), ("underdog", 3), ("top_fail", 3)];
+        let kinds = [("sail", 3), ("best", 3), ("tank", 3), ("fires", 2), ("burnt", 2), ("barely", 2), ("torpedoed", 2), ("burst", 3), ("steal", 2), ("turn", 2), ("flak", 1), ("sudden", 2), ("miss", 3), ("secondary", 2), ("star", 2), ("spotter", 2), ("underdog", 3), ("top_fail", 3), ("behind", 4), ("ddspot", 2), ("defend", 1), ("cap", 1), ("dd", 2)];
         assert_eq!(FLAGS.awards.len(), kinds.len());
         for (k, n) in kinds {
             let kind = &FLAGS.awards[k];
@@ -226,11 +236,29 @@ mod tests {
         lang::set(Lang::Zh);
     }
 
+    #[test]
+    fn support_medals_distinguish_scouting_from_fire_and_allow_more_than_one_destroyer() {
+        let title = |key, value| fill(&kind(&award(key, &[])).unwrap().figure, &figure(key, 0, value));
+        lang::set(Lang::Zh);
+        assert_eq!(title("ddspot", 0.5), "侦察 50%");
+        assert_eq!(title("dd", 1.34), "伤害 134%");
+        assert_eq!(title("cap", 120.0), "占点 120");
+        assert_eq!(title("defend", 80.0), "断占 80");
+        assert_eq!(title("behind", 1129.0), "裸经验 1129");
+        assert_eq!(figure("behind", 1, 2.0), "2");
+        assert_eq!(figure("behind", 2, 31_828.0), "31828");
+        assert_eq!(figure("ddspot", 1, 18_234.0), "18234");
+        lang::set(Lang::Tw);
+        assert_eq!(title("ddspot", 1.21), "偵察 121%");
+        assert_eq!(say("驱逐质检员"), "驅逐質檢員");
+        lang::set(Lang::Zh);
+    }
+
     /// A word with a character that the table changes in another word has a form of its own there.
     #[test]
-    fn no_word_of_the_two_tier_awards_is_left_in_simplified() {
+    fn no_word_of_tier_or_support_awards_is_left_in_simplified() {
         let changed: std::collections::HashSet<char> = FLAGS.tw.iter().filter(|(k, v)| k.chars().count() == v.chars().count()).flat_map(|(k, v)| k.chars().zip(v.chars())).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
-        for k in ["underdog", "top_fail"].map(|k| &FLAGS.awards[k]) {
+        for k in ["underdog", "top_fail", "behind", "ddspot", "defend", "cap", "dd", "sail"].map(|k| &FLAGS.awards[k]) {
             let words = [&k.name, &k.why, &k.figure].into_iter().chain(k.pairs.iter().flat_map(|p| [&p.0, &p.1])).chain(k.lines.iter().flatten()).chain(&k.says);
             for w in words {
                 // 克 is 剋 in 剋星 alone; 战绩 has this one unchanged too (lang.rs)

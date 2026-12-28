@@ -52,10 +52,10 @@ const ZONE: f64 = 60.0;
 /// 点亮王 and 挨打王: the most spotting damage, and the most potential damage, of the battle, from these on.
 const SPOT: f64 = 70_000.0;
 const TANK: f64 = 2_000_000.0;
-/// Columns of a results row, counted back from the damage one: spotting damage, and the four kinds of potential
-/// damage. Known by name for clients 15.2 to 15.11, where the base experience sits `KNOWN` before the damage.
+/// Columns of a results row, counted back from the damage one: spotting damage (followed by the four kinds of
+/// potential damage at `damage - 10 ..= damage - 7`). Known by name for clients 15.2 to 15.11, where the base
+/// experience sits `KNOWN` before the damage.
 pub(crate) const SPOT_BACK: usize = 14;
-const TANK_BACK: std::ops::RangeInclusive<usize> = 7..=10;
 pub(crate) const KNOWN: usize = 23;
 
 fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
@@ -67,6 +67,8 @@ fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) ->
 #[serde(default)]
 pub struct Frame {
     pub sec: Option<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub score: [Option<i64>; 2],
     pub p: Option<f64>,
     pub my_team: Option<i64>,
     #[serde(deserialize_with = "or_default")]
@@ -736,29 +738,66 @@ fn zones(frames: &[(f64, &Frame)], found: &mut Vec<(f64, Moment)>) {
 
 /// 点亮王 and 挨打王: the most spotting damage and the most potential damage in the results.
 fn told(results: Results, who: &HashMap<i64, Who>, found: &mut Vec<(f64, Moment)>) {
-    let num = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0);
-    // (account, spotting damage, potential damage)
-    let rows: Vec<(i64, f64, f64)> = match results {
-        Results::Packet(results, c) if !c.own_full && c.damage == c.raw_exp + KNOWN => {
-            let cell = |r: &[Value], back: usize| num(c.damage.checked_sub(back).and_then(|c| r.get(c)));
+    let valid_spot = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|n| n.is_finite() && (0.0..=u32::MAX as f64).contains(n));
+    // (account, spotting damage) and (account, complete potential damage)
+    let mut spot_rows: Vec<(i64, f64)> = Vec::new();
+    let mut tank_rows: Option<Vec<(i64, f64)>> = Some(Vec::new());
+    match results {
+        Results::Packet(results, c) if !c.own_full && c.damage == c.raw_exp + KNOWN && c.potential_known => {
             let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
-            rows.filter_map(|r| Some((r[0].as_i64()?, r.as_array()?))).map(|(a, r)| (a, cell(r, SPOT_BACK), TANK_BACK.map(|back| cell(r, back)).sum())).collect()
+            for row in rows {
+                let Some((a, r)) = row[0].as_i64().zip(row.as_array()) else { continue };
+                if let Some(s) = valid_spot(c.damage.checked_sub(SPOT_BACK).and_then(|idx| r.get(idx))) {
+                    spot_rows.push((a, s));
+                }
+                match crate::research::wg_potential_from_row(None, c, r) {
+                    crate::research::Potential::Complete(p) => {
+                        if let Some(ref mut t) = tank_rows {
+                            t.push((a, p));
+                        }
+                    }
+                    _ => tank_rows = None,
+                }
+            }
         }
         // Lesta's results have the spotting damage of the recorder alone: he is not the most of anything by that
-        Results::Kept(kept) if kept["schema_layout"].as_str().is_some_and(|l| l.starts_with("wg-")) => {
-            let tank = |p: &Value| ["agro_art", "agro_tpd", "agro_air", "agro_dbomb"].iter().map(|k| num(p.get(k))).sum();
-            kept["results"]["players"].as_array().into_iter().flatten().filter_map(|p| Some((p["account_id"].as_i64()?, num(p.get("spotting")), tank(p)))).collect()
+        Results::Kept(kept) => {
+            let schema_layout = kept["schema_layout"].as_str();
+            let Some((false, 15, 2..=11, _)) = schema_layout.and_then(crate::research::parse_schema_layout) else { return };
+            let mut seen = HashSet::new();
+            for p in kept["results"]["players"].as_array().into_iter().flatten() {
+                let Some(a) = p["account_id"].as_i64() else {
+                    tank_rows = None;
+                    continue;
+                };
+                if a > 0 && !seen.insert(a) {
+                    continue;
+                }
+                if let Some(s) = valid_spot(p.get("spotting")) {
+                    spot_rows.push((a, s));
+                }
+                match crate::research::wg_potential_from_label(schema_layout, p) {
+                    crate::research::Potential::Complete(pot) => {
+                        if let Some(ref mut t) = tank_rows {
+                            t.push((a, pot));
+                        }
+                    }
+                    _ => tank_rows = None,
+                }
+            }
         }
         _ => return,
-    };
-    let mut most = |kind: &'static str, least: f64, of: &dyn Fn(&(i64, f64, f64)) -> f64| {
-        let top = rows.iter().filter_map(|r| Some((of(r), r.0, who.get(&r.0)?.ally))).max_by(|x, y| x.0.total_cmp(&y.0));
+    }
+    let mut most = |kind: &'static str, least: f64, list: &[(i64, f64)]| {
+        let top = list.iter().filter_map(|&(a, v)| Some((v, a, who.get(&a)?.ally))).max_by(|x, y| x.0.total_cmp(&y.0));
         if let Some((value, account, ally)) = top.filter(|t| t.0 >= least) {
             found.push((value / least, Moment { kind, sec: None, account: Some(account), ally, value, span: None, zone: None }));
         }
     };
-    most("spot", SPOT, &|r| r.1);
-    most("tank", TANK, &|r| r.2);
+    most("spot", SPOT, &spot_rows);
+    if let Some(ref tank_rows) = tank_rows {
+        most("tank", TANK, tank_rows);
+    }
 }
 
 #[cfg(test)]
@@ -1191,7 +1230,7 @@ mod tests {
             let mut r = vec![json!(0); 550];
             (r[0], r[438 - 14]) = (json!(acc(n)), json!(spot));
             for (k, t) in tank.iter().enumerate() {
-                r[438 - 10 + k] = if *t == 0.0 { Value::Null } else { json!(t) };
+                r[438 - 10 + k] = json!(t);
             }
             rows.insert(acc(n).to_string(), json!(r));
         }
@@ -1262,5 +1301,39 @@ mod tests {
         assert_eq!(Did::default().dealt(), None);
         assert_eq!(Did { damage: None, credit: Some(8000.0), exact: false, ..Default::default() }.dealt(), Some(8000.0));
         assert_eq!(Did { damage: None, credit: Some(8000.0), exact: true, ..Default::default() }.dealt(), None);
+    }
+
+    #[test]
+    fn potential_integrity_rejects_missing_or_invalid_without_blocking_spot() {
+        let b = battle();
+        let kept = |layout: &str, p1_agro: [Value; 4], p4_agro: [Value; 4]| {
+            json!({
+                "schema_layout": layout,
+                "results": { "players": [
+                    { "account_id": acc(1), "spotting": 30000.0, "agro_art": p1_agro[0], "agro_tpd": p1_agro[1], "agro_air": p1_agro[2], "agro_dbomb": p1_agro[3] },
+                    { "account_id": acc(4), "spotting": 90000.0, "agro_art": p4_agro[0], "agro_tpd": p4_agro[1], "agro_air": p4_agro[2], "agro_dbomb": p4_agro[3] }
+                ] }
+            })
+        };
+        let run = |v: &Value| kinds(&Input { battle: &b, frames: &[], players: &[], end: None, results: Some(Results::Kept(v)), rows: &[], id: "", ctx: None, clan: None });
+
+        // Complete four fields (including real zeros): both spot and tank work.
+        assert_eq!(
+            run(&kept("wg-15.11-550", [json!(3_456_789), json!(0), json!(0), json!(0)], [json!(0), json!(0), json!(0), json!(0)])),
+            [("tank", Some(ME), 3_456_789.0), ("spot", Some(acc(4)), 90000.0)]
+        );
+        // Missing one field (null) or invalid (-1): tank is blocked, spot still works!
+        assert_eq!(
+            run(&kept("wg-15.11-550", [json!(3_456_789), json!(0), json!(0), Value::Null], [json!(0), json!(0), json!(0), json!(0)])),
+            [("spot", Some(acc(4)), 90000.0)]
+        );
+        assert_eq!(
+            run(&kept("wg-15.11-550", [json!(3_456_789), json!(0), json!(0), json!(0)], [json!(-1), json!(0), json!(0), json!(0)])),
+            [("spot", Some(acc(4)), 90000.0)]
+        );
+        // Unsupported WG versions and Lesta: neither spot nor tank from kept labels.
+        assert!(run(&kept("wg-14.5-485", [json!(3_456_789), json!(0), json!(0), json!(0)], [json!(0), json!(0), json!(0), json!(0)])).is_empty());
+        assert!(run(&kept("wg-15.12-550", [json!(3_456_789), json!(0), json!(0), json!(0)], [json!(0), json!(0), json!(0), json!(0)])).is_empty());
+        assert!(run(&kept("lesta-26.12-124", [json!(3_456_789), json!(0), json!(0), json!(0)], [json!(0), json!(0), json!(0), json!(0)])).is_empty());
     }
 }

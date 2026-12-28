@@ -255,6 +255,14 @@ pub(super) fn now() -> Option<u64> {
 }
 
 impl Evidence {
+    /// The normalized ship maps can omit zero-game ships. Only trust a zero for this exact
+    /// ship, with a real battle counter and no indication that parsing rejected the row.
+    pub(crate) fn confirms_ship_zero(&self, id: &str) -> bool {
+        let h = self.hint;
+        h.ship_zero && !h.ship_invalid && positive_id(id).is_some_and(|id| Some(id) == h.ship_id)
+            && h.ship.is_some_and(|Masks(missing, capped, rejected)| !rejected && (missing | capped) & 1 == 0)
+    }
+
     pub(crate) fn cached(source: &'static str, at: u64, age: Option<u64>) -> Self {
         let received_at = Some(at).filter(|t| *t > 0);
         Self {
@@ -578,6 +586,18 @@ impl RawPlayer {
             } else {
                 ship_status = "no_record";
             }
+            if matches!(ship_status, "recorded" | "normalized") {
+                let key = id.to_string();
+                if let Some((&xp, c)) = self.ship_base_xp.get(&key).zip(self.ships.get(&key)) {
+                    if relay_proto::check::valid_ship_base_xp(c, xp) && value["ship"]["battles"].as_u64() == Some(c.battles) {
+                        // Keep the original response and its missing bits intact when WG omitted XP.
+                        value["ship_base_xp_applied"] = xp.into();
+                        if ship_status == "normalized" && masks.is_none_or(|m| m.0 & (1 << 6) == 0) {
+                            value["ship"]["base_xp"] = xp.into();
+                        }
+                    }
+                }
+            }
         }
         value["ship_status"] = ship_status.into();
         if ship_status == "invalid" || ship_groups(self, catalog, &mut value).is_none() {
@@ -613,4 +633,28 @@ fn normalized(c: &Combat, masks: Option<Masks>) -> Value {
     json!({"battles":c.battles, "wins":c.wins, "damage":c.damage, "frags":c.frags, "survived":c.survived,
         "default_mask":masks.map(Masks::default_mask),
         "missing_mask":masks.map(|m|m.0), "capped_mask":masks.map_or(u32::from(c.damage == 4_000_000_001) << 2,|m|m.1)})
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn opening_zero_needs_an_explicit_matching_ship_counter_even_from_cache() {
+        for (row, confirmed) in [
+            (None, false),
+            (Some(json!({"pvp":{}})), false),
+            (Some(json!({"pvp":{"battles":0,"wins":1}})), false),
+            (Some(json!({"pvp":{"battles":0}})), true),
+            (Some(json!({"pvp":{"battles_count":0}})), true),
+            (Some(json!({"pvp":{"battles":3}})), false),
+        ] {
+            let mut e = Evidence { ship_id: Some(10), ..Default::default() };
+            e.ships(ShipEvidence::read(row.as_ref(), None, true));
+            assert_eq!(e.confirms_ship_zero("10"), confirmed);
+            let cached = Evidence { hint: e.hint, ..Default::default() };
+            assert_eq!(cached.confirms_ship_zero("10"), confirmed);
+            assert!(!cached.confirms_ship_zero("11"));
+        }
+    }
 }

@@ -86,6 +86,25 @@ pub struct ShipModes {
     pub rank: Option<ShipModeCombat>,
 }
 
+impl ShipModeCombat {
+    pub fn win_rate(self) -> Option<f64> {
+        (self.battles > 0. && self.battles.fract() == 0. && self.wins.fract() == 0. && (0.0..=self.battles).contains(&self.wins))
+            .then(|| self.wins / self.battles * 100.)
+    }
+}
+
+impl ShipModes {
+    /// A click may return cached results. Prefer the detail source on ties, independently for each group.
+    pub fn merge_details(&mut self, details: &Self) {
+        for (current, direct) in [(&mut self.solo, details.solo), (&mut self.div2, details.div2), (&mut self.div3, details.div3)] {
+            if direct.win_rate().is_some() && (current.win_rate().is_none() || direct.battles >= current.battles) {
+                *current = direct;
+            }
+        }
+        if details.rank.is_some() { self.rank = details.rank; }
+    }
+}
+
 fn default_seven() -> u32 {
     7
 }
@@ -195,8 +214,11 @@ pub struct Player {
     #[serde(default)]
     pub estimate: Option<Guess>,
     /// 个人实力, random battles only; none in a log from before it (never made up from `score`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strength_card")]
     pub p13: Option<radar_core::p13::Card>,
+    /// 个人实力 (P20 keep_low_now), random battles only; none in logs written before it (falls back to `p13`).
+    #[serde(default, deserialize_with = "strength_card")]
+    pub p20: Option<radar_core::p20::Card>,
     pub flags: Flags,
     /// Ranked battles only: solo and ranked numbers (`radar_core::fetch::ranked`).
     #[serde(default)]
@@ -204,6 +226,15 @@ pub struct Player {
     /// On-demand per-ship division modes (fetched on row click via POST /recent7).
     #[serde(default)]
     pub ship_modes: Option<ShipModes>,
+}
+
+/// A public build cannot interpret a saved strength card on its original scale.
+fn strength_card<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    if radar_core::p13::is_stub() || radar_core::p20::is_stub() {
+        serde::de::IgnoredAny::deserialize(d)?;
+        return Ok(None);
+    }
+    Option::deserialize(d)
 }
 
 /// The PR estimated of a hidden profile, in the class he sails now (radar-core `battle::Guess`).
@@ -344,6 +375,7 @@ fn roster_players<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Player>,
         p.ship_stats = None;
         p.score = None;
         p.p13 = None;
+        p.p20 = None;
         p.flags = Flags::default();
         p.ranked = None;
         p.ship_modes = None;
@@ -563,6 +595,7 @@ impl Own {
         step(prev, now)
     }
     /// What counts towards the goal: the damage dealt, and the spotting and potential damage worth as much.
+    #[allow(dead_code)]
     pub fn done(&self) -> f64 {
         self.dealt + self.credit
     }
@@ -616,6 +649,8 @@ impl Live {
 
 #[derive(Deserialize, Clone, Default)]
 pub struct Live {
+    /// The game can switch to running before the first battle second is available.
+    pub stage: Option<i64>,
     pub sec: Option<f64>,
     pub my_team: Option<usize>,
     pub p: Option<f64>,
@@ -642,6 +677,12 @@ pub struct Live {
     pub pulls: Vec<radar_core::live::divisions::PlayerPull>,
     #[serde(default)]
     pub divisions: Vec<radar_core::live::divisions::Division>,
+    /// True once `history::Settler` has closed this battle with final replay results.
+    #[serde(default)]
+    pub settled: bool,
+    /// Post-match recomputed `Own::credit` from settled spotting & potential damage, stored separately from `own.credit`.
+    #[serde(default)]
+    pub settled_credit: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -658,10 +699,36 @@ pub enum Outcome {
     Draw,
 }
 
+/// Personal rewards from a port notice. Earned XP is not team base XP.
+#[derive(Deserialize, Clone)]
+pub struct Recovery {
+    pub killer_weapon: Option<u32>,
+    #[serde(default)]
+    pub afk: bool,
+    #[serde(default)]
+    pub leaver: bool,
+    pub pre: Option<f64>,
+    pub p5: Option<f64>,
+    pub without: Option<f64>,
+    pub with: Option<f64>,
+    pub damage: u64,
+    pub kills: u32,
+    pub alive: bool,
+    pub credits: Option<u64>,
+    pub exp: Option<u64>,
+    pub elite_xp: Option<u64>,
+    pub free_xp: Option<u64>,
+    pub crew_xp: Option<u64>,
+    #[serde(default)]
+    pub achievements: Vec<(u64, u32)>,
+}
+
 /// One item of `/history`: a battle with how it ended; None until the finished replay has it.
 #[derive(Deserialize, Clone)]
 pub struct Past {
     pub id: String,
+    pub replay_id: Option<String>,
+    pub recovery: Option<Recovery>,
     pub battle: Battle,
     pub result: Option<Outcome>,
     pub duration: Option<f64>,
@@ -670,6 +737,10 @@ pub struct Past {
 }
 
 impl Past {
+    pub fn recent_id(&self) -> &str {
+        self.replay_id.as_deref().unwrap_or(&self.id)
+    }
+
     /// What was still pending when the battle was logged will never arrive: "–", not a spinner.
     pub fn settled(mut self) -> Past {
         self.battle.settle();
@@ -733,18 +804,31 @@ impl Player {
     }
 
     /// The one figure shown for a player: DD and CV are judged on win rate, BB and CA on damage.
-    pub fn key_figure(&self) -> String {
+    fn key_figure(&self, compact: bool) -> String {
         match &self.ship_stats {
             Some(s) if s.battles > 0.0 => match self.ship.kind.as_str() {
                 "Destroyer" | "AirCarrier" => format!("胜率 {}", pct(s.win_rate, 0)),
                 _ => format!("场均 {}", wan(s.avg_damage)),
             },
-            _ => "没开过".into(),
+            _ => self.score.filter(|s| s.is_finite()).map_or_else(
+                || "本船暂无记录".into(),
+                |s| opening::missing_record(rounded(s) as i64, compact),
+            ),
         }
     }
 }
 
 impl Battle {
+    /// Operations and Co-op have no opposing players. A PvP match with bots still has two sides.
+    pub fn allies_only(&self) -> bool {
+        radar_core::arena::pve_group(Some(&self.mode)) || self.mode.trim().eq_ignore_ascii_case("cooperative")
+    }
+
+    pub fn shown_players(&self) -> impl Iterator<Item = &Player> {
+        let enemies = if self.allies_only() { &[][..] } else { &self.enemies.players[..] };
+        self.allies.players.iter().chain(enemies)
+    }
+
     pub fn everyone(&self) -> impl Iterator<Item = &Player> {
         self.allies.players.iter().chain(&self.enemies.players)
     }
@@ -886,9 +970,12 @@ const KINDS: [(&str, &str); 6] = [("AirCarrier", "航母"), ("Battleship", "战�
 fn or_dash(v: Option<f64>, f: impl Fn(f64) -> String) -> String {
     v.map_or("–".into(), f)
 }
+fn rounded(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
 pub fn int(v: Option<f64>) -> String {
     or_dash(v, |v| {
-        let digits = format!("{:.0}", (v + 0.5).floor());
+        let digits = format!("{:.0}", rounded(v));
         digits.as_bytes().rchunks(3).rev().map(String::from_utf8_lossy).collect::<Vec<_>>().join(",")
     })
 }
@@ -943,6 +1030,8 @@ pub fn verdict(p: Option<f64>) -> (&'static str, Side) {
         _ => word("优势在我", "大势已去"),
     }
 }
+
+pub(crate) mod opening;
 
 /// Top and bottom of the enemy's rated humans, which never overlap: the top takes at most half of them.
 pub fn threats_and_soft(b: &Battle) -> (Vec<&Player>, Vec<&Player>) {
@@ -1011,6 +1100,10 @@ pub struct JointDisplay {
     /// read is left out, the numbers above stay.
     #[serde(deserialize_with = "or_none")]
     pub story: Option<radar_cli::story::Story>,
+    #[serde(default, deserialize_with = "or_none")]
+    pub combat: Option<radar_cli::combat::Snapshot>,
+    #[serde(default, deserialize_with = "or_none")]
+    pub lineup: Option<radar_cli::lineup::Lineup>,
     pub seats: Vec<i64>,
 }
 
@@ -1068,11 +1161,17 @@ pub struct Model {
     pub frame: Option<Live>,
     /// What every player has done: a settled battle has one more frame after the end, with the real damage.
     pub did: Vec<PlayerNow>,
+    /// Last live players snapshot before settlement, used when a settled frame lacks `settled_credit`.
+    pub live_did: Vec<PlayerNow>,
     /// `Live::named` of the frame `did` is from; empty once the battle is settled.
     pub named: Vec<Option<f64>>,
     /// Where the win chance swung so far, and why.
     pub swings: Vec<Swing>,
     pub ended: bool,
+    /// True once a settled frame (`live.settled == true`) has been applied.
+    pub settled: bool,
+    /// Recomputed final `Own::credit` from settlement, stored separately from `frame.own.credit`.
+    pub settled_credit: Option<f64>,
     /// (battle second, our win chance)
     pub curve: Vec<(f64, f64)>,
     /// The chance of the last frame with `own` before 2:00: 开局预判 of the live battle.
@@ -1082,8 +1181,11 @@ pub struct Model {
     pub past: Option<(Option<Outcome>, Option<f64>)>,
     /// Of a battle from the history: it is the one being played right now (`Radar::mark_playing`).
     pub playing: bool,
+    /// Of an opened live battle from history: the live battle has started (countdown ended or live frame/did arrived).
+    pub playing_started: bool,
     /// Of a battle from the history: its line in /recent, once that is known.
     pub brief: Option<crate::recent::Brief>,
+    pub recovery: Option<Recovery>,
     /// Of a battle that is over: what it is told by, once the server has worked it out.
     pub review: Option<crate::review::Review>,
     /// Display-only overlay of the joint model (win chance, damage estimates, sinking warning); never modifies `p()`, `forecast()`, `pre`, `curve`, or `PlayerNow::dealt()`.
@@ -1095,22 +1197,35 @@ pub struct Model {
 impl Model {
     /// The curve and what the players did come separately.
     pub fn of_past(p: &Past) -> Model {
-        Model { battle: Some(p.battle.clone()), past: Some((p.result, p.duration)), ..Default::default() }
+        Model { battle: Some(p.battle.clone()), past: Some((p.result, p.duration)), recovery: p.recovery.clone(), ..Default::default() }
     }
 
     pub fn add(&mut self, f: Frame) {
+        let is_settled = f.live.settled;
         if !f.live.players.is_empty() {
+            if !is_settled && !self.settled {
+                self.live_did.clone_from(&f.live.players);
+            }
             self.did.clone_from(&f.live.players);
             self.named.clone_from(&f.live.named);
         }
         self.clock = f.clock;
-        self.ended = f.live.p.is_none() && self.frame.is_some();
-        if let Some(p) = f.live.p {
-            // the same frame /recent takes 开局预判 from (recent::log::facts): the last before 2:00 with the roster read
-            if f.live.own.is_some() && f.live.sec.is_none_or(|s| s < 120.0) {
-                self.pre = Some(p);
+        if is_settled {
+            self.settled = true;
+            // Overwrite idempotently on repeated settled frames; never accumulate.
+            self.settled_credit = f.live.settled_credit.filter(|c| c.is_finite() && *c >= 0.0);
+        }
+        let allies_only = self.battle.as_ref().is_some_and(Battle::allies_only);
+        let running_live = !is_settled && (f.live.p.is_some() || (allies_only && f.live.sec.is_some()));
+        self.ended = (!running_live && self.frame.is_some()) || is_settled;
+        if running_live {
+            if let Some(p) = f.live.p {
+                // the same frame /recent takes 开局预判 from (recent::log::facts): the last before 2:00 with the roster read
+                if f.live.own.is_some() && f.live.sec.is_none_or(|s| s < 120.0) {
+                    self.pre = Some(p);
+                }
+                self.curve.extend(f.live.sec.map(|sec| (sec, p)));
             }
-            self.curve.extend(f.live.sec.map(|sec| (sec, p)));
             self.frame = Some(f.live);
         }
     }
@@ -1123,7 +1238,7 @@ impl Model {
     /// of a battle from the history, what its line in /recent says. Until then the margin made before the roster.
     pub fn forecast(&self) -> Option<f64> {
         let logged = if self.past.is_some() { self.brief.as_ref().and_then(|b| b.margin) } else { self.pre };
-        logged.or_else(|| self.battle.as_ref()?.win.margin)
+        logged.or_else(|| self.recovery.as_ref()?.pre).or_else(|| self.battle.as_ref()?.win.margin)
     }
 
     /// The opening win chance of Refresh31_s, once it is worked out: the same number as on 开局胜率拆解 (user, 2026-12-23:
@@ -1175,6 +1290,8 @@ pub struct Playback {
     pub curve: Vec<(f64, f64)>,
     pub end: f64,
     pub at: f64,
+    /// The replay is missing or unreadable: this is only the saved live-log.
+    pub no_replay: bool,
     /// What the joint models said along the way; None = a battle they do not read, all of it is the original model's.
     joint: Option<Replayed>,
 }
@@ -1191,7 +1308,7 @@ struct Replayed {
 
 impl Playback {
     /// From a log as live-log keeps it (the battle on its first line, then the frames) and its swings; it opens at the
-    /// first swing after the opening minutes, or at the end.
+    /// start of the battle (the user, 2026-12-28).
     pub fn of_log(log: &[u8], swings: Vec<Swing>) -> Option<Playback> {
         let mut lines = log.split(|b| *b == b'\n');
         let mut first: serde_json::Value = serde_json::from_slice(lines.next()?).ok()?;
@@ -1200,12 +1317,7 @@ impl Playback {
         let frames: Vec<Frame> = lines.filter_map(|l| serde_json::from_slice(l).ok()).collect();
         let curve: Vec<(f64, f64)> = frames.iter().filter_map(|f| Some((f.live.sec?, f.live.p?))).collect();
         let end = frames.iter().filter_map(|f| f.live.sec).fold(0.0, f64::max);
-        let at = Self::opens_at(&swings, end);
-        Some(Playback { battle, frames, swings, curve, end, at, joint: None })
-    }
-
-    fn opens_at(swings: &[Swing], end: f64) -> f64 {
-        swings.iter().map(|s| s.to).find(|t| *t >= 120.0).unwrap_or(end)
+        Some(Playback { battle, frames, swings, curve, end, at: 0.0, no_replay: false, joint: None })
     }
 
     /// With the joint models' numbers as the backend handed them over: the strip then has their curve and swings.
@@ -1215,7 +1327,6 @@ impl Playback {
             && let Some(swings) = j.swings.take()
         {
             (self.swings, self.curve) = (swings, j.over.points());
-            self.at = Self::opens_at(&self.swings, self.end);
         }
         self
     }
@@ -1242,7 +1353,10 @@ impl Playback {
     pub fn model(&self) -> Model {
         let mut m = Model { battle: Some(self.battle.clone()), ..Default::default() };
         // a frame without a second (the settled one after the end) is passed only once the whole battle is on show
-        self.frames.iter().take_while(|f| f.live.sec.is_none_or(|s| s <= self.at)).for_each(|f| m.add(f.clone()));
+        self.frames
+            .iter()
+            .take_while(|f| f.live.sec.is_none_or(|s| s <= self.at) && (!f.live.settled || self.at >= self.end))
+            .for_each(|f| m.add(f.clone()));
         m.swings = self.swings.iter().filter(|s| s.to <= self.at).cloned().collect();
         if let Some(j) = self.joint_at(m.clock, m.ended) {
             m.take_joint(j);

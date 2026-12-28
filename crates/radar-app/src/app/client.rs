@@ -331,11 +331,18 @@ fn read_http_response(reader: &mut BufReader<TcpStream>, deadline: std::time::In
 struct KeepAliveConn {
     addr: Option<SocketAddr>,
     reader: Option<BufReader<TcpStream>>,
+    #[cfg(test)]
+    prepared: std::collections::VecDeque<TcpStream>,
 }
 
 impl KeepAliveConn {
     fn new() -> Self {
-        Self { addr: None, reader: None }
+        Self {
+            addr: None,
+            reader: None,
+            #[cfg(test)]
+            prepared: Default::default(),
+        }
     }
 
     fn close(&mut self) {
@@ -362,7 +369,11 @@ impl KeepAliveConn {
             let rem = remaining(deadline)?;
             let reused = self.reader.is_some();
             if !reused {
-                let stream = TcpStream::connect_timeout(&addr, rem.min(Duration::from_secs(1))).ok()?;
+                let connect = || TcpStream::connect_timeout(&addr, rem.min(Duration::from_secs(1))).ok();
+                #[cfg(test)]
+                let stream = self.prepared.pop_front().or_else(connect)?;
+                #[cfg(not(test))]
+                let stream = connect()?;
                 let _ = stream.set_nodelay(true);
                 self.reader = Some(BufReader::new(stream));
                 self.addr = Some(addr);
@@ -421,26 +432,30 @@ pub(super) fn replay_at(port: u16) -> Option<u8> {
     ask(port, "GET /replay-view")?.trim().parse().ok()
 }
 
-/// 录像回放: has the server find or make the log of `replay` (`import::view`), and reads it with its swings. Waits long:
-/// a replay without a log is looked up and run through the live pipeline.
-pub(super) fn replay(port: u16, replay: &Path) -> News {
-    let answer = exchange(port, "POST /replay-view", "", &replay.to_string_lossy(), Duration::from_secs(600));
+/// 录像回放: has the server find or make the log of `replay`, a path or `id:<battle id>` (`import::view`), and reads it
+/// with its swings. Waits long: a replay without a log is looked up and run through the live pipeline.
+pub(super) fn replay(port: u16, replay: &str) -> News {
+    let answer = exchange(port, "POST /replay-view", "", replay, Duration::from_secs(600));
     let answer: Option<serde_json::Value> = answer.filter(|(head, _)| head.starts_with("HTTP/1.1 200")).and_then(|(_, body)| serde_json::from_str(&body).ok());
     let Some(mut v) = answer else { return News::Replay(Err("没打开：后台没有回应".into())) };
     if let Some(why) = v["error"].as_str() {
         return News::Replay(Err(format!("没打开：{why}")));
     }
-    let joint = v["joint"].take();
+    let (joint, no_replay) = (v["joint"].take(), v["no_replay"] == true);
     let (dir, id) = (Path::new(v["dir"].as_str().unwrap_or_default()), v["id"].as_str().unwrap_or_default());
     let swings = radar_core::history::swings(dir, id).and_then(|s| serde_json::from_value(serde_json::to_value(s).ok()?).ok()).unwrap_or_default();
-    let played = radar_core::history::read_log(dir, id).and_then(|log| Playback::of_log(&log, swings)).map(|p| p.with_joint(joint));
+    let played = radar_core::history::read_log(dir, id).and_then(|log| Playback::of_log(&log, swings)).map(|p| {
+        let mut p = p.with_joint(joint);
+        p.no_replay = no_replay;
+        p
+    });
     // opened with whoever was found: the row says who was not, and why
     let note = v["missed"].as_str().map(|m| format!("已打开，{m}")).unwrap_or_default();
     News::Replay(played.map(|p| (p, note)).ok_or_else(|| "没打开：这局的记录读不懂".into()))
 }
 
 /// 近7天 and on-demand per-ship division modes of one account, asked for when his row is opened (POST /recent7).
-pub(super) fn seven(port: u16, id: String, ship_id: Option<String>, yuyuko: bool) -> News {
+pub(super) fn seven(port: u16, generation: u64, id: String, ship_id: Option<String>, yuyuko: bool) -> News {
     // Yuyuko takes up to a minute at times, and the server tries again after a failure
     let payload = serde_json::json!({
         "id": id,
@@ -459,7 +474,7 @@ pub(super) fn seven(port: u16, id: String, ship_id: Option<String>, yuyuko: bool
         None
     };
     let modes = answer.as_ref().and_then(|v| serde_json::from_value(v["ship_modes"].clone()).ok());
-    News::Seven(id, recent, ship_id, modes)
+    News::Seven(generation, id, recent, ship_id, modes)
 }
 
 #[derive(Debug, Clone)]
@@ -610,7 +625,7 @@ pub(super) enum News {
     /// Independent J04 + D19 display revision, delivered outside clock-dedup.
     Joint(u64, JointDisplay),
     Frame(u64, Frame),
-    History(Vec<Past>),
+    History(u64, Option<Vec<Past>>),
     Recent(Option<Answer>),
     Curve(String, Vec<(f64, f64)>),
     Pulls(String, Vec<radar_core::live::divisions::PlayerPull>),
@@ -642,7 +657,7 @@ pub(super) enum News {
     /// The folder picked in 游戏目录.
     GameDir(std::path::PathBuf),
     /// 近7天 and per-ship division modes of an account.
-    Seven(String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
+    Seven(u64, String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.
     Noted(String, String, Typed, String),
     /// Change `seq` of 小本本 is in `notes.json`, which now has `notes`; or it is not (no lock, unreadable, not
@@ -1027,6 +1042,46 @@ mod tests {
         port
     }
 
+    // One ready connection per server generation. Poll, reset, HTTP framing and fallback still
+    // run through the client, with their normal deadlines and no retry of a missing tick.
+    fn poll_fixture(
+        state: &mut PollState,
+        generations: usize,
+        mut answer: impl FnMut(String, Vec<(String, String)>) -> (&'static str, String) + Send + 'static,
+    ) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peers = Vec::new();
+        for _ in 0..generations {
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_nodelay(true).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            peer.write_all(b"ready").unwrap();
+            let mut ready = [0; 5];
+            stream.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready");
+            state.conn.prepared.push_back(stream);
+            peers.push(peer);
+        }
+        std::thread::spawn(move || {
+            for mut peer in peers {
+                loop {
+                    let (line, headers) = read_http_request(&mut peer);
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (status, body) = answer(line, headers);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                        body.len()
+                    );
+                    peer.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+        });
+        addr.port()
+    }
     #[test]
     fn poll_ten_normal_ticks_make_ten_poll_requests_without_extra_latest() {
         let battle = fixture_battle();
@@ -1080,7 +1135,9 @@ mod tests {
         let f1 = frames[1].clone();
         let step = Arc::new(AtomicU64::new(0));
         let step_c = step.clone();
-        let port = spawn_mock(move |_line, _headers, mut conn| {
+        let mut state = PollState::new(1);
+        let port = poll_fixture(&mut state, 1, move |line, _headers| {
+            assert!(line.starts_with("GET /poll "));
             let n = step_c.fetch_add(1, Ordering::SeqCst);
             let body = match n {
                 // First battle with no frames yet.
@@ -1092,11 +1149,10 @@ mod tests {
                 // New incremental frame with later clock must arrive.
                 _ => format!(r#"{{"cursor":"1.1.1.3","reset":false,"battle":null,"frames":null,"live":{f1},"swings":[],"latest":null}}"#),
             };
-            write_http(&mut conn, "200 OK", &body);
+            ("200 OK", body)
         });
 
         let starts = || 1u64;
-        let mut state = PollState::new(1);
         let clocks = Mutex::new(Vec::<f64>::new());
         for _ in 0..4 {
             assert!(state.poll_once(port, &starts, &|n| {
@@ -1119,7 +1175,9 @@ mod tests {
         let cursors_c = cursors.clone();
         let call = Arc::new(AtomicU64::new(0));
         let call_c = call.clone();
-        let port = spawn_mock(move |_line, headers, mut conn| {
+        let mut state = PollState::new(1);
+        let port = poll_fixture(&mut state, 1, move |line, headers| {
+            assert!(line.starts_with("GET /poll "));
             let cur = headers.iter().find(|(k, _)| k == "x-radar-cursor").map(|(_, v)| v.clone());
             cursors_c.lock().unwrap().push(cur);
             let n = call_c.fetch_add(1, Ordering::SeqCst);
@@ -1128,11 +1186,10 @@ mod tests {
                 1 => "{not valid json".into(),
                 _ => r#"{"cursor":"1.1.2.0","reset":false,"battle":null,"frames":null,"live":null,"swings":null,"latest":null}"#.into(),
             };
-            write_http(&mut conn, "200 OK", &body);
+            ("200 OK", body)
         });
 
         let starts = || 1u64;
-        let mut state = PollState::new(1);
         for _ in 0..3 {
             assert!(state.poll_once(port, &starts, &|_| true));
         }
@@ -1650,33 +1707,30 @@ mod tests {
         let step = Arc::new(AtomicU64::new(0));
         let step_c = step.clone();
         let joint = r#"{"rev":3,"active":true,"lib_id":"m","p":0.6,"opening":0.55,"five":0.58,"has_credit":false,"curve":[],"damage_est":[],"d19_stop":null}"#;
-        let port = spawn_mock(move |line, _headers, mut conn| {
+        let mut state = PollState::new(5);
+        let port = poll_fixture(&mut state, 2, move |line, _headers| {
             let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
             if path == "/poll" {
                 let n = step_c.fetch_add(1, Ordering::SeqCst);
                 let body = match n {
                     0 => format!(r#"{{"cursor":"1","reset":true,"battle":{battle},"frames":[],"live":null,"swings":[],"latest":null,"joint":{joint}}}"#),
                     1 => format!(r#"{{"cursor":"2","reset":false,"battle":{battle},"frames":null,"live":{},"swings":[],"latest":null,"joint":{joint}}}"#, frames[0]),
-                    _ => {
-                        write_http(&mut conn, "204 No Content", "");
-                        return;
-                    }
+                    _ => return ("204 No Content", String::new()),
                 };
-                write_http(&mut conn, "200 OK", &body);
+                ("200 OK", body)
             } else if path == "/battle" {
-                write_http(&mut conn, "200 OK", &battle);
+                ("200 OK", battle.clone())
             } else if path == "/frames" || path == "/swings" {
-                write_http(&mut conn, "200 OK", "[]");
+                ("200 OK", "[]".into())
             } else if path == "/live" {
-                write_http(&mut conn, "200 OK", &frames[1]);
+                ("200 OK", frames[1].clone())
             } else {
-                write_http(&mut conn, "204 No Content", "");
+                ("204 No Content", String::new())
             }
         });
 
         let starts_val = AtomicU64::new(5);
         let starts_now = || starts_val.load(Ordering::SeqCst);
-        let mut state = PollState::new(5);
         let seen = Mutex::new(Vec::<(&'static str, u64)>::new());
         let record = |n: News| {
             let tag = match n {
@@ -1696,6 +1750,7 @@ mod tests {
         starts_val.store(6, Ordering::SeqCst);
         assert!(state.poll_once(port, &starts_now, &record));
         assert!(state.poll_once(port, &starts_now, &record));
+        assert!(state.conn.prepared.is_empty(), "the new generation must reconnect");
         let got = seen.lock().unwrap().clone();
         assert_eq!(
             got,

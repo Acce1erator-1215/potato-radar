@@ -18,6 +18,22 @@ pub struct Combat {
 /// Every ship's random battles, by ship id; ships never played are left out.
 pub type Ships = HashMap<String, Combat>;
 
+/// Cumulative `pvp.original_exp` by ship in the same snapshot. A missing key means unknown.
+pub type ShipBaseXp = HashMap<String, u64>;
+
+/// The XP extension is optional even on a mixed or damaged row. Keep the old
+/// counters usable, including other players in the same cache file or reply.
+pub fn read_ship_base_xp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ShipBaseXp, D::Error> {
+    let serde_json::Value::Object(values) = serde_json::Value::deserialize(d)? else {
+        return Ok(ShipBaseXp::new());
+    };
+    Ok(values.into_iter().filter_map(|(id, v)| v.as_u64().map(|xp| (id, xp))).collect())
+}
+
+fn read_delta_base_xp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_u64())
+}
+
 /// What the cache keeps of vortex `/{id}/`. A hidden profile is only the flag.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Account {
@@ -56,6 +72,8 @@ pub fn wg_realm(id: u64) -> Option<&'static str> {
 pub struct Stats {
     pub account: Account,
     pub ships: Ships,
+    #[serde(default, skip_serializing_if = "ShipBaseXp::is_empty", deserialize_with = "read_ship_base_xp")]
+    pub ship_base_xp: ShipBaseXp,
 }
 
 /// How long a record counts as up to date, in seconds (user, 2026-12-17: vortex 20 minutes, 2026-12-18 an hour: "vortex的
@@ -95,6 +113,9 @@ pub const URGENT_WAIT_SECS: u64 = 20;
 /// `POST /v1/lookup`: what one battle needs. Ids not asked for get no answer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Lookup {
+    /// Opt in to bounded random-battle mode totals. Never send the current ships or team assignments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ship_modes: bool,
     /// Local seat from the live roster. Omitted for non-battle lookups and ambiguous identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "recording_seat")]
@@ -195,8 +216,15 @@ pub struct RecordingSeat {
     pub class: ShipClass,
 }
 
+/// Account -> (ship, mode index 0/1/2 = solo/div2/div3, battles, wins, damage).
+/// No ranked data, per-match history, or observations of other accounts.
+pub type ShipModeTotals = HashMap<u64, Vec<(u32, u8, u64, u64, u64)>>;
+pub const MODE_SHIPS_PER_ACCOUNT: usize = 64;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Answer {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub ship_modes: ShipModeTotals,
     /// Restricted to the recording player's own hidden account. Never a roster-wide list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_prior: Option<u16>,
@@ -236,6 +264,28 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// Scope after proxy replacements too: an updated hidden hit must drop every mode.
+    pub fn scope_ship_modes(&mut self, requested: &[u64], region: u8) {
+        self.ship_modes.retain(|id, rows| {
+            if !requested.contains(id) || rows.len() > MODE_SHIPS_PER_ACCOUNT * 3 {
+                return false;
+            }
+            let mut hits = self.accounts.iter().filter(|hit| hit.id == *id);
+            let Some(hit) = hits.next() else { return false };
+            if hits.next().is_some() || !hit.trusted || hit.data.account.hidden || hit.age > shown_for(region) {
+                return false;
+            }
+            rows.retain(|&(ship, mode, battles, wins, damage)| {
+                ship > 0 && mode < 3 && battles > 0 && wins <= battles
+                    && hit.data.ships.get(&ship.to_string()).is_some_and(|total| {
+                        battles <= total.battles && wins <= total.wins && damage <= total.damage
+                            && battles - wins <= total.battles.saturating_sub(total.wins)
+                    })
+            });
+            !rows.is_empty()
+        });
+    }
+
     /// Apply the same scope at both ends, even if the other side is on an older version. The record's age does not matter:
     /// a battle asks once, and the client uses the estimate only while the account's row in the lineup is a hidden one.
     pub fn scope_self_prior(&mut self, region: &str, requested: &[u64], pov: Option<RecordingSeat>) {
@@ -296,6 +346,11 @@ pub fn yuyuko_slim(v: &serde_json::Value) -> serde_json::Value {
     json!({"code":code})
 }
 
+/// Decompressed limit on the existing relay /v1/upload route (including older relays).
+pub const MAX_UPLOAD_BYTES: usize = 2 << 20;
+/// Decompressed lookup / urgent budget, including both lines on streamed lookups.
+pub const MAX_ANSWER_BYTES: usize = 8 << 20;
+
 /// `POST /v1/upload`: what the client fetched for a ticket's ids, straight from vortex.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Upload {
@@ -319,6 +374,9 @@ pub struct ShipDelta {
     /// None for a hidden profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ship: Option<(String, Combat)>,
+    /// Only for the ship above, not the account or other ships in the base.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_delta_base_xp")]
+    pub ship_base_xp: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,6 +679,33 @@ mod tests {
         let r: Registered = serde_json::from_str(r#"{"bias":[0,3,-7,100]}"#).unwrap();
         assert_eq!(r.each(4), Some(vec![0.0, 0.12, -0.28, 0.28]));
         assert_eq!(r.each(24), None, "not whose they are");
+    }
+
+    #[test]
+    fn ship_modes_omit_legacy_fields_and_recheck_visibility_after_proxy_replacement() {
+        let mut q = Lookup { accounts: vec![7], region: "asia".into(), ..Default::default() };
+        let legacy = serde_json::to_value(&q).unwrap();
+        assert!(legacy.get("ship_modes").is_none());
+        assert!(!serde_json::from_value::<Lookup>(legacy).unwrap().ship_modes);
+        q.ship_modes = true;
+        assert_eq!(serde_json::to_value(&q).unwrap()["ship_modes"], true);
+        let old = serde_json::to_value(Answer::default()).unwrap();
+        assert!(old.get("ship_modes").is_none());
+        let mut a = serde_json::from_value::<Answer>(old).unwrap();
+        let mut data = Stats::default();
+        data.ships.insert("123".into(), Combat { battles: 5, wins: 3, damage: 9000, ..Default::default() });
+        a.accounts.push(Hit { id: 7, age: 0, trusted: true, data });
+        let rows = [(7, vec![(123,0,4,2,8000), (123,1,5,0,3000), (123,3,1,0,3), (456,2,1,1,8)])];
+        a.ship_modes = rows.clone().into();
+        a.scope_ship_modes(&q.accounts, 0);
+        assert_eq!(a.ship_modes[&7], vec![(123,0,4,2,8000)]);
+        a.accounts[0].data.account.hidden = true;
+        a.scope_ship_modes(&q.accounts, 0);
+        assert!(a.ship_modes.is_empty());
+        a.accounts[0].data.account.hidden = false;
+        a.ship_modes = rows.into();
+        a.scope_ship_modes(&[8], 0);
+        assert!(a.ship_modes.is_empty());
     }
 
     #[test]

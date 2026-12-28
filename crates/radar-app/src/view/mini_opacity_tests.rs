@@ -85,6 +85,23 @@ fn is_outline(i: &Item<Style>, opacity: u8) -> bool {
 }
 
 #[test]
+fn pve_allies_only_keeps_mates_and_skips_enemy_alerts_and_win_bands() {
+    let mut m = opening();
+    m.battle.as_mut().unwrap().mode = "cooperative".into();
+    assert!(pressing(&m).is_none());
+    let v = View::default();
+    let p = draw(&m, &v, PANELS[0], 100);
+    assert_eq!(p.wanted, 52.0 + 3.0 * 28.0);
+    assert_eq!(p.scene.height, p.wanted);
+    assert_eq!(p.scene.items.iter().filter(|i| is_ground(i)).count(), 4); // window, head and two mates
+    let p = draw(&m, &v, PANELS[1], 100);
+    assert_eq!(p.wanted, 52.0 + 28.0); // only the sinking alert slot
+    let ally = m.frame.as_ref().unwrap().divisions[0].accounts[1];
+    m.frame.as_mut().unwrap().alerts.push(Alert { account: ally, ally: true, kind: "burst".into(), value: 50_000.0 });
+    assert_eq!(pressing(&m).unwrap().account, ally);
+}
+
+#[test]
 fn the_back_fades_first_and_the_front_keeps_most_of_itself() {
     for (opacity, back, front) in [(100, 1.0, 1.0), (75, 0.65, 0.98), (50, 0.354, 0.9125), (25, 0.125, 0.803), (0, 0.0, 0.65)] {
         let (b, f) = layers(opacity);
@@ -224,7 +241,7 @@ fn a_bad_opacity_costs_nothing_but_itself() {
         let l = Layout { mini_opacity, ..Default::default() };
         assert_eq!(parse(&serde_json::to_string(&l).unwrap()), l);
     }
-    assert_eq!(parse(r#"{"ape": true, "from_a_newer_one": 5}"#), Layout::default());
+    assert_eq!(parse(r#"{"ape": true, "from_a_newer_one": 5}"#), parse(r#"{"ape": true}"#));
     // in layout.json only
     let prefs = serde_json::to_string(&Prefs { mini_opacity: 20, ..Default::default() }).unwrap();
     assert!(!prefs.contains("opacity"));

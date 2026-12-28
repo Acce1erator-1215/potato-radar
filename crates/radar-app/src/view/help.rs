@@ -23,16 +23,80 @@ static FAQ_TW: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../ass
 static FAQ_EN: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../assets/help-en.json"), "Statement"));
 static FAQ_JA: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../assets/help-ja.json"), "ソフトウェア声明"));
 
+pub(crate) fn privacy_url(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "https://potatoradar.pages.dev/privacy",
+        Lang::Tw => "https://potatoradar.pages.dev/zh-tw/privacy",
+        Lang::En => "https://potatoradar.pages.dev/en/privacy",
+        Lang::Ja => "https://potatoradar.pages.dev/ja/privacy",
+    }
+}
+
 /// The software's statement, in Chinese and in English whatever the window's language.
 pub(super) const STATEMENT: [(&str, &str); 2] = [
     ("软件声明（中文）", include_str!("../../assets/statement-zh.txt")),
     ("Software Statement (English)", include_str!("../../assets/statement-en.txt")),
 ];
 
+/// while aligning upload/tip wording and linking the Privacy Policy in the Store build.
+fn statement_store(idx: usize) -> Vec<(String, String)> {
+    match idx {
+        0 => vec![
+            (
+                "- 玩家可以分别选择允许上传的对局模式。".into(),
+                "- 微软商店版本仅提供本地统计与可选的服务器代查、匿名统计，不包含对局数据上传。".into(),
+            ),
+            (
+                "本软件的对局上传功能不上传原始游戏录像文件，不收集游戏聊天正文、账号密码、支付信息或与软件功能无关的个人文件。".into(),
+                "微软商店版本不上传对局数据、战绩与原始游戏录像文件，也不收集游戏聊天正文、账号密码、支付信息或与软件功能无关的个人文件。".into(),
+            ),
+            (
+                "- 对上传的对局数据进行加密保护。".into(),
+                "- 网络通信均采用 HTTPS/TLS 加密传输。".into(),
+            ),
+            (
+                "玩家如对自身数据的使用存在疑问，可以联系开发者申请查询、更正或删除相关数据。".into(),
+                "隐私政策详见 https://potatoradar.pages.dev/privacy ；玩家如对自身数据的使用存在疑问，可通过 GitHub Issues（https://github.com/Simohara/potato-radar/issues）联系开发者申请查询、更正或删除相关数据。".into(),
+            ),
+            (
+                "\n自愿赞赏仅用于服务器等运行开支，不解锁任何功能。".into(),
+                String::new(),
+            ),
+        ],
+        _ => vec![
+            (
+                "- Players can choose separately which battle modes may be uploaded.".into(),
+                "- The Microsoft Store edition offers only local analysis and optional server lookup / anonymous count, with no battle upload.".into(),
+            ),
+            (
+                "The battle upload feature of this software does not upload original game replay files, and does not collect the text of in-game chat, account passwords, payment information or personal files unrelated to the software's functions.".into(),
+                "The Microsoft Store edition does not upload battle data, player statistics, or original game replay files, and does not collect the text of in-game chat, account passwords, payment information or personal files unrelated to the software's functions.".into(),
+            ),
+            (
+                "- Uploaded battle data is protected by encryption.".into(),
+                "- Network communications are protected by HTTPS/TLS encryption.".into(),
+            ),
+            (
+                "Players who have questions about how their own data is used may contact the developer to request access to, correction of or deletion of the related data.".into(),
+                "Full Privacy Policy: https://potatoradar.pages.dev/en/privacy . Players who have questions about how their own data is used may contact the developer via GitHub Issues (https://github.com/Simohara/potato-radar/issues) to request access to, correction of or deletion of the related data.".into(),
+            ),
+            (
+                "\nVoluntary tips go only toward running costs such as servers and do not unlock any feature.".into(),
+                String::new(),
+            ),
+        ],
+    }
+}
+
 /// One language's questions, then the statement under a category of its own, `cat`.
 fn read(json: &str, cat: &str) -> Vec<Qa> {
     let mut faq: Vec<Qa> = serde_json::from_str(json).unwrap_or_default();
-    faq.extend(STATEMENT.map(|(q, a)| Qa { cat: cat.into(), q: q.into(), a: a.into(), store: Vec::new() }));
+    faq.extend(
+        STATEMENT
+            .into_iter()
+            .enumerate()
+            .map(|(i, (q, a))| Qa { cat: cat.into(), q: q.into(), a: a.into(), store: statement_store(i) }),
+    );
     faq
 }
 
@@ -110,15 +174,21 @@ fn consent(v: &View) -> &'static str {
     if v.store { "help_feedback_consent_store" } else { "help_feedback_consent" }
 }
 
-/// Heading row (`帮助 | 赞赏` segmented pill + clickable `"反馈 ›"` on the Help sub-page), then active sub-page.
+/// Heading row (`帮助 | 赞赏` segmented pill, or `"帮助"` alone in Store builds + clickable `"反馈 ›"`), then active sub-page.
 pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     pen.section("feedback");
     let (left, right) = (pen.pane.0, pen.pane.1);
     let top_row = y + 10.0;
-    let tabs = [(Hit::HelpTab(HelpTab::Help), "帮助"), (Hit::HelpTab(HelpTab::Sponsor), "赞赏")];
-    let switch_w = switch(pen, v, left, top_row, tabs, usize::from(v.help_tab == HelpTab::Sponsor), v.fx.help_tab);
+    let switch_w = if v.store {
+        let title_ink = (20.0, 600, INK);
+        pen.text("帮助", left, top_row + base(32.0, title_ink.0), Align::Left, title_ink);
+        pen.width("帮助", title_ink)
+    } else {
+        let tabs = [(Hit::HelpTab(HelpTab::Help), "帮助"), (Hit::HelpTab(HelpTab::Sponsor), "赞赏")];
+        switch(pen, v, left, top_row, tabs, usize::from(v.help_tab == HelpTab::Sponsor), v.fx.help_tab)
+    };
 
-    if v.help_tab == HelpTab::Sponsor {
+    if !v.store && v.help_tab == HelpTab::Sponsor {
         let top = top_row + 32.0 + 12.0;
         let s = anim::ease_at(&anim::PAGE_SLIDE, v.fx.help_tab, anim::PAGE_SLIDE_D);
         let a = anim::ease_at(&anim::PAGE_FADE, v.fx.help_tab, anim::PAGE_FADE_D);

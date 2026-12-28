@@ -256,7 +256,7 @@ pub fn cell(b: &Brief, c: Col, ship: &str, narrow: bool) -> String {
         Col::Damage => sp(Some(b.damage)),
         Col::Rank => format!("第 {}", b.rank),
         // a battle the app did not log says so where there is room
-        Col::Wo if b.wo.is_none() && !openable(b) && !narrow => "没记录".into(),
+        Col::Wo if b.wo.is_none() && !b.recovered && !openable(b) && !narrow => "没记录".into(),
         Col::Wo => lean(b.wo),
         Col::Margin => pc(b.margin),
         Col::P5 => pc(b.p5),
@@ -301,7 +301,7 @@ pub fn openable(b: &Brief) -> bool {
     openable_in(b, false)
 }
 pub fn openable_in(b: &Brief, clan: bool) -> bool {
-    b.margin.is_some() || ((clan || b.mode == "clan") && b.p5.is_some())
+    b.recovered || b.margin.is_some() || ((clan || b.mode == "clan") && b.p5.is_some())
 }
 /// A card's battles as the lists show them; the day chart goes the other way, oldest first.
 pub fn newest_first(rows: &[Brief]) -> Vec<&Brief> {

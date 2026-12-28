@@ -3,7 +3,7 @@ use crate::arena::Arena;
 use crate::expected::ExpectedMap;
 use crate::fetch::{Combat, DeepStats, PlayerClan, RawPlayer, Recent, Status};
 use crate::game::Region;
-use crate::p13;
+use crate::{p13, p20};
 use crate::rating::{self, band, BATTLE_CUTS, PR_CUTS, WR_CUTS};
 use crate::ships::{Catalog, Ship};
 use serde::Serialize;
@@ -37,6 +37,9 @@ pub struct Overall {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ShipStats {
+    /// Only for the local roster copy. Scoring and the saved snapshot keep their original counters.
+    #[serde(skip)]
+    pub unconfirmed_zero: bool,
     pub battles: u64,
     /// Raw values; None with zero battles.
     pub win_rate: Option<f64>,
@@ -117,15 +120,20 @@ pub struct PlayerView {
     pub recent: Option<Recent>,
     pub overall: Option<Overall>,
     pub ship_stats: Option<ShipStats>,
+    /// Display-only counters, added to a copy after the ordinary battle snapshot is serialized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ship_modes: Option<crate::fetch::ShipModes>,
     pub score: Option<f64>,
     pub score_band: Option<u8>,
     /// Only in what the window is served (`radar-cli` one_battle/hidden.rs), never in a log or an upload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimate: Option<Guess>,
-    /// 个人实力 (`p13`), random battles only (`build`): his ground's colour and 大佬 / 历史表现偏低. Its version is its name,
-    /// so a later formula never passes for this one in an old log.
+    /// Original strength kept for existing consumers, 团队短板 and old replays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p13: Option<p13::Card>,
+    /// Random roster display only. Store the grade and its integer together at the time of the snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p20: Option<p20::Card>,
     pub flags: Flags,
     /// Ranked battles only: solo and ranked numbers beside the random ones (`fetch::ranked`); filled by `radar-cli serve`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,10 +247,12 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         recent: raw.recent,
         overall: None,
         ship_stats: None,
+        ship_modes: None,
         score: None,
         score_band: None,
         estimate: None,
         p13: None,
+        p20: None,
         flags: Flags::default(),
         ranked: None,
         inputs: Inputs::default(),
@@ -301,7 +311,8 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         damage_band: ratios.map(|r| rating::damage_band(r.damage)),
         pr_band: pr.map(|p| band(p, &PR_CUTS)),
     });
-    let s: Combat = raw.ships.get(&view.ship.id).copied().unwrap_or_default();
+    let record = raw.ships.get(&view.ship.id).copied();
+    let s: Combat = record.unwrap_or_default();
     let afk_account = o.battles >= 100 && overall_wr < 45.0 && ratios.is_some_and(|r| r.damage < 0.3);
     // these accounts script some ships and play others themselves, which the account average hides
     let afk_ship = expected.get(&view.ship.id).is_some_and(|e| {
@@ -344,6 +355,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
     let scored = expected.get(&view.ship.id).and_then(|e| rating::ship_score(s, *e, Some(prior), prior_wr));
     let per = |v: u64| (s.battles > 0).then(|| v as f64 / s.battles as f64);
     view.ship_stats = Some(ShipStats {
+        unconfirmed_zero: record.is_none() && !raw.evidence.confirms_ship_zero(&view.ship.id),
         battles: s.battles,
         win_rate: (s.battles > 0).then(|| pct(s.wins, s.battles)),
         avg_damage: per(s.damage),
@@ -364,12 +376,13 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
 
 /// 个人实力 of a filled row: None = not rated (not ready, an AFK bot, no battles). The solo win rate stays the solo one in a
 /// division too, and `wr_raw` is the padded one; a ship without adjusted numbers leaves the account's score.
-fn strength(p: &PlayerView) -> Option<p13::Card> {
+fn strength(p: &mut PlayerView) {
     let (o, i) = (p.overall.as_ref(), &p.inputs);
     let account =
         o.and_then(|o| Some(p13::Account { battles: o.battles, solo_wr: i.solo_wr?, wr_raw: i.wr_raw?, avg_tier: o.avg_tier?, dmg_ratio: i.dmg_ratio? }));
     let ship = p.ship_stats.as_ref().and_then(|s| Some(p13::Ship { battles: s.battles, wr_adj: s.win_rate_adj?, dmg_adj: s.damage_ratio_adj? }));
-    p13::rate(account, ship, p13::Context { ready: p.status == Status::Ready, script: p.flags.afk_bot, novice: p.flags.novice, is_self: p.is_self })
+    p.p13 = p13::rate(account, ship, p13::Context { ready: p.status == Status::Ready, script: p.flags.afk_bot, novice: p.flags.novice, is_self: p.is_self });
+    p.p20 = p20::rate(p.p13, account, ship);
 }
 
 fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
@@ -528,7 +541,9 @@ pub fn build(arena: &Arena, region: Region, raws: Vec<RawPlayer>, catalog: &Cata
         let mut view = player_view(raw, ship, v.relation == 0, catalog, expected);
         // checked on random battles alone; a history row repaired after the battle (`import.rs`) does not come through
         // here and stays unrated, its numbers being later than the battle
-        view.p13 = strength(&view).filter(|_| arena.match_group.as_deref().is_none_or(|g| g == "pvp"));
+        if arena.match_group.as_deref().is_none_or(|g| g == "pvp") {
+            strength(&mut view);
+        }
         if v.is_ally() {
             allies.push(view)
         } else {
@@ -639,6 +654,12 @@ mod tests {
             build(&arena, Region::Asia, vec![good("me"), enemy], &catalog, &expected)
         };
         let b = battle(Some("pvp"), good("him"));
+        // Per-ship XP is research-only. Even the full rendered battle, including
+        // the current P13 card and score, must be identical when it is present.
+        let mut with_xp = good("him");
+        with_xp.ship_base_xp.insert(ship.to_string(), 131_000);
+        let enriched = battle(Some("pvp"), with_xp);
+        assert_eq!(serde_json::to_value(&enriched).unwrap(), serde_json::to_value(&b).unwrap());
         let (me, him) = (&b.allies.players[0], &b.enemies.players[0]);
         let (o, s) = (him.overall.as_ref().unwrap(), him.ship_stats.as_ref().unwrap());
         let want = p13::rate(
@@ -656,12 +677,20 @@ mod tests {
         let got = him.p13.unwrap();
         assert!((got.value - want.value).abs() < 1e-12 && (got.band, got.tag) == (want.band, want.tag), "{got:?} {want:?}");
         assert_eq!(me.p13.unwrap().value, got.value);
+        assert_eq!(me.p20, him.p20);
+        let mut changed = him.clone();
+        changed.overall.as_mut().unwrap().pr = Some(100.0);
+        strength(&mut changed);
+        assert_eq!((changed.p13, changed.p20, changed.score), (him.p13, him.p20, him.score));
         // the same in another room, and what the desktop reads back
         assert_eq!(battle(None, good("him")).enemies.players[0].p13, him.p13);
         let row = serde_json::to_value(him).unwrap();
+        assert!(row["p20"]["band"].is_u64() && row["p20"]["display"].is_u64());
         assert_eq!((row["p13"]["band"].as_u64(), row["p13"]["tag"].as_str()), (Some(got.band as u64), got.tag.map(|_| "Boss")));
         for mode in ["ranked", "clan", "brawl", "cooperative"] {
-            assert!(battle(Some(mode), good("him")).enemies.players[0].p13.is_none(), "{mode}");
+            let b = battle(Some(mode), good("him"));
+            let p = &b.enemies.players[0];
+            assert!(p.p13.is_none() && p.p20.is_none(), "{mode}");
         }
         // not rated, not a grey middle: hidden, never fought, an AFK bot; a ship never sailed leaves the account's score
         let unrated = [
@@ -675,7 +704,8 @@ mod tests {
         ];
         for raw in unrated {
             let b = battle(Some("pvp"), raw);
-            assert!(b.enemies.players[0].p13.is_none() && serde_json::to_value(&b.enemies.players[0]).unwrap().get("p13").is_none());
+            let row = serde_json::to_value(&b.enemies.players[0]).unwrap();
+            assert!(row.get("p13").is_none() && row.get("p20").is_none());
         }
         let mut fresh = good("him");
         fresh.ships.remove(ship);
@@ -693,6 +723,7 @@ mod tests {
             p13::Context { ready: true, script: false, novice: false, is_self: false },
         );
         assert_eq!(row.p13, alone);
+        assert!(row.p20.is_some());
     }
 
     /// 2026-12-12: one battle on a tier 2 ship, won with a great score, was the whole prior of a tier 9 ship its captain
@@ -931,7 +962,7 @@ mod tests {
         let pvp = Combat { battles: 100, wins: 60, damage: 5_000_000, frags: 100, survived: 40 };
         let big = Combat { battles: u64::MAX - 10, wins: u64::MAX - 20, damage: u64::MAX, frags: u64::MAX, survived: u64::MAX - 20 };
         let stats =
-            relay_proto::Stats { account: relay_proto::Account { pvp, ..Default::default() }, ships: [(ship_id.to_string(), big)].into_iter().collect() };
+            relay_proto::Stats { account: relay_proto::Account { pvp, ..Default::default() }, ships: [(ship_id.to_string(), big)].into_iter().collect(), ..Default::default() };
         assert!(crate::relay::plausible_stats(&stats));
 
         let raw = RawPlayer { status: Status::Ready, overall: pvp, ships: stats.ships, ..RawPlayer::new("overflow") };
@@ -1013,5 +1044,113 @@ mod tests {
         );
         let wg_bb_names: Vec<&str> = wg_bb.players.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(wg_bb_names, vec!["Yamato", "Vermont", "Severomorsk"]);
+    }
+
+    #[test]
+    fn p20_tracks_same_snapshot_as_p13_and_ignores_account_pr_and_non_random_modes() {
+        if p13::is_stub() || p20::is_stub() {
+            return;
+        }
+        let catalog = Catalog::load(None);
+        let ship = "3248404240"; // Statenland, tier 8
+        let other = "3247387984"; // Cordillera, tier 9
+        let expected = ExpectedMap::from([ship, other].map(|id| (id.to_string(), Expected { damage: 60_000.0, frags: 0.8, win_rate: 50.0 })));
+        let mk_raw = |name: &str, frags_ship: u64, frags_other: u64| RawPlayer {
+            account_id: Some("1".into()),
+            status: Status::Ready,
+            overall: Combat { battles: 2100, wins: 1260, damage: 2100 * 75_000, frags: frags_ship + frags_other, survived: 1000 },
+            solo: Combat { battles: 1000, wins: 560, ..Default::default() },
+            ships: HashMap::from([
+                (ship.to_string(), Combat { battles: 100, wins: 65, damage: 100 * 90_000, frags: frags_ship, survived: 50 }),
+                (other.to_string(), Combat { battles: 2000, wins: 1195, damage: 2000 * 74_250, frags: frags_other, survived: 950 }),
+            ]),
+            ..RawPlayer::new(name)
+        };
+        let battle = |group: Option<&str>, enemy: RawPlayer, exp: &ExpectedMap| {
+            let vehicle = |name: &str, relation: i64| serde_json::json!({ "id": 1, "name": name, "relation": relation, "shipId": ship });
+            let arena: Arena = serde_json::from_value(serde_json::json!({ "matchGroup": group, "vehicles": [vehicle("me", 0), vehicle("him", 2)] })).unwrap();
+            build(&arena, Region::Asia, vec![mk_raw("me", 110, 1990), enemy], &catalog, exp)
+        };
+        let b = battle(Some("pvp"), mk_raw("him", 110, 1990), &expected);
+        let him = &b.enemies.players[0];
+        let (o, s) = (him.overall.as_ref().unwrap(), him.ship_stats.as_ref().unwrap());
+        let want_p20 = p20::rate(
+            him.p13,
+            Some(p20::Account {
+                battles: o.battles,
+                solo_wr: him.inputs.solo_wr.unwrap(),
+                wr_raw: him.inputs.wr_raw.unwrap(),
+                avg_tier: o.avg_tier.unwrap(),
+                dmg_ratio: him.inputs.dmg_ratio.unwrap(),
+            }),
+            Some(p20::Ship { battles: s.battles, wr_adj: s.win_rate_adj.unwrap(), dmg_adj: s.damage_ratio_adj.unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(him.p20, Some(want_p20));
+        let row = serde_json::to_value(him).unwrap();
+        assert_eq!(row["p20"], serde_json::json!({ "band": want_p20.band, "display": want_p20.display }));
+
+        // Altering frags changes overall PR & PlayerView.score, while P20 inputs stay identical -> identical P20 card.
+        let b_diff_pr = battle(Some("pvp"), mk_raw("him", 400, 6000), &expected);
+        let him_diff = &b_diff_pr.enemies.players[0];
+        assert_ne!(him_diff.overall.as_ref().unwrap().pr, o.pr);
+        assert_ne!(him_diff.score, him.score);
+        assert_eq!(him_diff.p20, him.p20);
+
+        // Non-random modes leave both p13 and p20 unpopulated and omitted from JSON.
+        for mode in ["ranked", "clan", "brawl", "cooperative"] {
+            let b_mode = battle(Some(mode), mk_raw("him", 110, 1990), &expected);
+            let p = &b_mode.enemies.players[0];
+            assert!(p.p13.is_none() && p.p20.is_none(), "{mode}");
+            assert!(serde_json::to_value(p).unwrap().get("p20").is_none(), "{mode}");
+        }
+
+        // Hidden, zero battles, bot, AFK script -> None.
+        for raw in [
+            RawPlayer { status: Status::Hidden, ..RawPlayer::new("him") },
+            RawPlayer { status: Status::Bot, ..RawPlayer::new("him") },
+            RawPlayer { status: Status::Ready, ..RawPlayer::new("him") },
+            RawPlayer {
+                overall: Combat { battles: 1000, wins: 400, damage: 5_000_000, ..Default::default() },
+                ships: HashMap::from([(other.to_string(), Combat { battles: 1000, wins: 400, damage: 5_000_000, ..Default::default() })]),
+                ..mk_raw("him", 100, 900)
+            },
+        ] {
+            let b_unrated = battle(Some("pvp"), raw, &expected);
+            assert!(b_unrated.enemies.players[0].p20.is_none());
+        }
+
+        // Ship zero battles (or missing expected values so win_rate_adj/damage_ratio_adj are None) -> account-only P20.
+        let mut fresh = mk_raw("him", 0, 1990);
+        fresh.ships.remove(ship);
+        let b_fresh = battle(Some("pvp"), fresh, &expected);
+        let row_fresh = &b_fresh.enemies.players[0];
+        let want_account_only = p20::rate(
+            row_fresh.p13,
+            Some(p20::Account {
+                battles: 2100,
+                solo_wr: row_fresh.inputs.solo_wr.unwrap(),
+                wr_raw: row_fresh.inputs.wr_raw.unwrap(),
+                avg_tier: row_fresh.overall.as_ref().unwrap().avg_tier.unwrap(),
+                dmg_ratio: row_fresh.inputs.dmg_ratio.unwrap(),
+            }),
+            None,
+        );
+        assert_eq!(row_fresh.p20, want_account_only);
+
+        let mut without_p20 = b.clone();
+        for p in without_p20.allies.players.iter_mut().chain(&mut without_p20.enemies.players) {
+            p.p20 = None;
+        }
+        assert_eq!(
+            serde_json::to_string(&crate::plan_a::seat::plan_view(&b, &Default::default())).unwrap(),
+            serde_json::to_string(&crate::plan_a::seat::plan_view(&without_p20, &Default::default())).unwrap(),
+        );
+        let t_with = crate::win::token(him, false);
+        let t_without = crate::win::token(&without_p20.enemies.players[0], false);
+        assert_eq!(
+            (t_with.ally, t_with.me, t_with.tier, &t_with.cls, t_with.bot, t_with.hidden, t_with.afk, t_with.in_div, &t_with.vals),
+            (t_without.ally, t_without.me, t_without.tier, &t_without.cls, t_without.bot, t_without.hidden, t_without.afk, t_without.in_div, &t_without.vals),
+        );
     }
 }

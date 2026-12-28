@@ -373,10 +373,35 @@ pub fn final_sunk(results: &serde_json::Value) -> HashMap<i64, Option<i64>> {
 /// Roster entries seen for one player name in a replay stream.
 /// Human (`account > 0` on the players' list) and bot (the bots' list, or `account <= 0`) entries are kept separate so a
 /// same-named bot and human (e.g. `IDS_BER_TR_1` in an event battle) never overwrite each other.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RosterAccount {
     pub human: Option<i64>,
     pub has_bot: bool,
+    /// Real nickname from the replay roster (survives StreamerMode renaming in tempArenaInfo.json).
+    pub name: Option<String>,
+    /// Replay roster's clanID: Some(0) = confirmed clanless, Some(>0) = in clan, None = field absent.
+    pub clan_id: Option<i64>,
+    /// Replay roster's non-empty clanTag, if any.
+    pub clan_tag: Option<String>,
+}
+
+impl RosterAccount {
+    /// Converts replay clan fields into `PlayerClan`: `Some(default)` when `clan_id <= 0` (confirmed clanless),
+    /// `Some(clan)` when `clan_id > 0`, or `None` when `clan_id` was absent from the roster entry.
+    pub fn player_clan(&self) -> Option<crate::fetch::PlayerClan> {
+        let cid = self.clan_id?;
+        if cid <= 0 {
+            return Some(crate::fetch::PlayerClan::default());
+        }
+        let tag = self.clan_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Some(crate::fetch::PlayerClan { clan_id: Some(cid), tag, role: None, joined_at: None })
+    }
+}
+
+/// True once every combatant (non-observer) has an account id and at least one human is present.
+pub fn roster_complete(players: &[super::decoder::Player]) -> bool {
+    let combatants = || players.iter().filter(|p| p.list != 2);
+    combatants().any(|p| p.list == 0 && p.account.is_some_and(|a| a > 0)) && combatants().all(|p| p.account.is_some())
 }
 
 /// Each combatant's account entries by name from the roster in `stream`: a finished replay's, or what the game has
@@ -412,11 +437,9 @@ fn roster_decoder_for(defs: std::sync::Arc<super::Defs>, stream: &[u8], min_comb
     // all expected seats are present (an early partial CN packet may only list 2), BasePlayerCreate has set `me`
     // when required, and a human is among them (a bots-only packet may come first)
     let done = |d: &Decoder| {
-        let combatants = || d.players().iter().filter(|p| p.list != 2);
-        combatants().count() >= min_combatants
+        d.players().iter().filter(|p| p.list != 2).count() >= min_combatants
             && (!need_me || d.me().is_some())
-            && combatants().any(|p| p.list == 0 && p.account.is_some_and(|a| a > 0))
-            && combatants().all(|p| p.account.is_some())
+            && roster_complete(d.players())
     };
     while let Some(p) = next_packet(stream, &mut pos).filter(|_| !done(&decoder)) {
         let _ = decoder.packet(p.kind, p.data);
@@ -430,7 +453,7 @@ fn accounts_of(players: &[super::decoder::Player]) -> HashMap<String, RosterAcco
     accounts_of_for(players, &[])
 }
 
-fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
+pub fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
     let mut id_counts: HashMap<i64, usize> = HashMap::new();
     for v in vehicles {
         *id_counts.entry(v.id).or_default() += 1;
@@ -444,6 +467,9 @@ fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::arena:
         let e = out.entry(key.to_string()).or_default();
         if p.list == 0 && id > 0 {
             e.human = Some(id);
+            e.name = p.name.clone();
+            e.clan_id = p.clan;
+            e.clan_tag = p.clan_tag.clone().filter(|s| !s.is_empty());
         } else {
             e.has_bot = true;
         }
@@ -770,6 +796,46 @@ pub(crate) mod tests {
         assert!(with * 2 > all, "{with} of {all}");
     }
 
+    /// G01's fixed sample, one path per line. Compare the two counters independently of the model.
+    #[test]
+    #[ignore = "RADAR_G01_LIST: 28 Lesta 26.12 and 40 WG 15.11 replays; RADAR_G01_DEFS: definitions directory"]
+    fn g01_own_stats_match_both_settlement_layouts() {
+        use super::super::decoder::{OWN_AGRO, OWN_SPOT};
+        let defs = std::path::PathBuf::from(std::env::var_os("RADAR_G01_DEFS").unwrap());
+        let files = std::fs::read_to_string(std::env::var_os("RADAR_G01_LIST").unwrap()).unwrap();
+        let (mut n, mut same, mut swapped) = ([0; 2], [0; 2], [0; 2]);
+        for path in files.lines() {
+            let (arena, stream) = read(Path::new(path)).unwrap();
+            let r = results(&stream).unwrap();
+            let version = arena["clientVersionFromXml"].as_str().unwrap();
+            let d = crate::live::Defs::load_cached(&defs, version).unwrap();
+            let mut f = Follower::new(Decoder::new_shared(d));
+            f.feed(&stream);
+            let me = f.decoder.me().unwrap().account.unwrap();
+            let (i, row, spot, potential, len) = if version == "26,12,0,8873943" {
+                (0, &r["fullDataList"], 140, 133..140, 602)
+            } else {
+                assert!(version.starts_with("15,11,"));
+                (1, &r["playersPublicInfo"][me.to_string()], 424, 428..432, 550)
+            };
+            let row = row.as_array().unwrap();
+            assert_eq!(row.len(), len);
+            assert_eq!(row[0].as_i64(), Some(me));
+            let cell = |j: usize| row[j].as_f64().unwrap().round() as i64;
+            let (s, a) = (cell(spot), potential.map(cell).sum::<i64>());
+            let matches = |x: i64, y: i64| usize::from(s.abs_diff(x) <= 2 && a.abs_diff(y) <= 2);
+            let (x, y) = (f.decoder.own_stat(OWN_SPOT).unwrap_or(0), f.decoder.own_stat(OWN_AGRO).unwrap_or(0));
+            n[i] += 1;
+            same[i] += matches(x, y);
+            swapped[i] += matches(y, x);
+        }
+        eprintln!("Lesta/WG n={n:?}, matched={same:?}, swapped={swapped:?}");
+        assert_eq!(n, [28, 40]);
+        assert_eq!(same[0], 28);
+        assert!(same[1] >= 38);
+        assert_eq!(swapped, [0, 0]);
+    }
+
     /// Over the newest replays (RADAR_REPLAYS, or the usual folder): the user's own spotting and potential damage as
     /// the battle reports them (`Decoder::own_stat`), held against the results screen's.
     #[test]
@@ -953,9 +1019,9 @@ pub(crate) mod tests {
             super::super::decoder::Player { name: Some("Pending".into()), account: None, ..Default::default() },
         ];
         let got = accounts_of(&players);
-        assert_eq!(got.get("Human"), Some(&RosterAccount { human: Some(123), has_bot: false }));
-        assert_eq!(got.get(":Bot:"), Some(&RosterAccount { human: None, has_bot: true }));
-        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: None, has_bot: true }));
+        assert_eq!(got.get("Human"), Some(&RosterAccount { human: Some(123), name: Some("Human".into()), ..Default::default() }));
+        assert_eq!(got.get(":Bot:"), Some(&RosterAccount { has_bot: true, ..Default::default() }));
+        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { has_bot: true, ..Default::default() }));
         assert!(!got.contains_key("Pending"));
     }
 
@@ -974,10 +1040,10 @@ pub(crate) mod tests {
             super::super::decoder::Player { id: 999999999, name: Some("OtherBattle".into()), account: Some(7_005_555_555), list: 0, ..Default::default() },
         ];
         let got = accounts_of_for(&players, &vehicles);
-        assert_eq!(got.get("Player_002"), Some(&RosterAccount { human: Some(7_001_234_567), has_bot: false }));
-        assert_eq!(got.get("SelfName"), Some(&RosterAccount { human: Some(7_009_876_543), has_bot: false }));
-        assert_eq!(got.get(":Bot:"), Some(&RosterAccount { human: None, has_bot: true }));
-        assert_eq!(got.get("OtherBattle"), Some(&RosterAccount { human: Some(7_005_555_555), has_bot: false }));
+        assert_eq!(got.get("Player_002"), Some(&RosterAccount { human: Some(7_001_234_567), name: Some("RealAlly".into()), ..Default::default() }));
+        assert_eq!(got.get("SelfName"), Some(&RosterAccount { human: Some(7_009_876_543), name: Some("SelfName".into()), ..Default::default() }));
+        assert_eq!(got.get(":Bot:"), Some(&RosterAccount { has_bot: true, ..Default::default() }));
+        assert_eq!(got.get("OtherBattle"), Some(&RosterAccount { human: Some(7_005_555_555), name: Some("OtherBattle".into()), ..Default::default() }));
 
         // Duplicate vehicle ids (e.g. synthetic fixtures with id=0) safely fall back to name matching
         let dup_vehicles = vec![
@@ -986,7 +1052,7 @@ pub(crate) mod tests {
         ];
         let dup_players = vec![super::super::decoder::Player { id: 0, name: Some("RealName".into()), account: Some(7_001_111_111), list: 0, ..Default::default() }];
         let dup_got = accounts_of_for(&dup_players, &dup_vehicles);
-        assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), has_bot: false }));
+        assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), name: Some("RealName".into()), ..Default::default() }));
         assert!(!dup_got.contains_key("Player_000"));
     }
 
@@ -1010,9 +1076,9 @@ pub(crate) mod tests {
             Player { id: 999999994, name: Some("OtherBattle".into()), account: Some(7_005_555_555), list: 0, ..Default::default() },
         ];
         let got = accounts_of_for(&players, &vehicles);
-        assert_eq!(got.get("Player_002"), Some(&RosterAccount { human: Some(7_001_234_567), has_bot: false }));
+        assert_eq!(got.get("Player_002"), Some(&RosterAccount { human: Some(7_001_234_567), name: Some("RealAlly".into()), ..Default::default() }));
         assert!(!got.contains_key("Player_003"));
-        assert_eq!(got.get("OtherBattle"), Some(&RosterAccount { human: Some(7_005_555_555), has_bot: false }));
+        assert_eq!(got.get("OtherBattle"), Some(&RosterAccount { human: Some(7_005_555_555), name: Some("OtherBattle".into()), ..Default::default() }));
 
         // Duplicate vehicle ids do not own names, so name fallback stays active for synthetic fixtures
         let dup_vehicles = vec![
@@ -1024,8 +1090,8 @@ pub(crate) mod tests {
             Player { id: 0, name: Some("RealName".into()), account: Some(7_001_111_111), list: 0, ..Default::default() },
         ];
         let dup_got = accounts_of_for(&dup_players, &dup_vehicles);
-        assert_eq!(dup_got.get("Player_000"), Some(&RosterAccount { human: Some(7_002_222_222), has_bot: false }));
-        assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), has_bot: false }));
+        assert_eq!(dup_got.get("Player_000"), Some(&RosterAccount { human: Some(7_002_222_222), name: Some("Player_000".into()), ..Default::default() }));
+        assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), name: Some("RealName".into()), ..Default::default() }));
     }
 
     #[test]
@@ -1038,8 +1104,8 @@ pub(crate) mod tests {
             super::super::decoder::Player { name: Some("IDS_OP_1".into()), account: Some(456), ..Default::default() },
         ];
         let got = accounts_of(&players);
-        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: Some(123), has_bot: true }));
-        assert_eq!(got.get("IDS_OP_1"), Some(&RosterAccount { human: Some(456), has_bot: true }));
+        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: Some(123), has_bot: true, name: Some("IDS_BER_TR_1".into()), ..Default::default() }));
+        assert_eq!(got.get("IDS_OP_1"), Some(&RosterAccount { human: Some(456), has_bot: true, name: Some("IDS_OP_1".into()), ..Default::default() }));
     }
 
     #[test]
@@ -1095,8 +1161,8 @@ pub(crate) mod tests {
         let mut stream = roster_pkt(&empty, &bot_only);
         stream.extend_from_slice(&roster_pkt(&human, &empty));
         let got = accounts(defs, &stream);
-        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: None, has_bot: true }));
-        assert_eq!(got.get("HumanCN"), Some(&RosterAccount { human: Some(7_000_000_001), has_bot: false }));
+        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { has_bot: true, ..Default::default() }));
+        assert_eq!(got.get("HumanCN"), Some(&RosterAccount { human: Some(7_000_000_001), name: Some("HumanCN".into()), ..Default::default() }));
     }
 
     #[test]
@@ -1177,12 +1243,43 @@ pub(crate) mod tests {
         assert_eq!(
             accounts(defs, &stream),
             HashMap::from([
-                ("me".into(), RosterAccount { human: Some(7_000_000_001), has_bot: false }),
-                ("ally1".into(), RosterAccount { human: Some(7_000_000_002), has_bot: false }),
-                (":Bot".into(), RosterAccount { human: None, has_bot: true }),
-                (":Bot2".into(), RosterAccount { human: None, has_bot: true }),
+                ("me".into(), RosterAccount { human: Some(7_000_000_001), name: Some("me".into()), ..Default::default() }),
+                ("ally1".into(), RosterAccount { human: Some(7_000_000_002), name: Some("ally1".into()), ..Default::default() }),
+                (":Bot".into(), RosterAccount { has_bot: true, ..Default::default() }),
+                (":Bot2".into(), RosterAccount { has_bot: true, ..Default::default() }),
             ])
         );
+    }
+
+    #[test]
+    fn accounts_for_extracts_clans_clanless_and_survives_streamer_mode() {
+        use crate::live::decoder::Player;
+        let players = vec![
+            Player { id: 101, account: Some(7_000_000_001), name: Some("RealAlice".into()), clan: Some(7_000_000_089), clan_tag: Some("鐵甲戰天下".into()), list: 0, ..Default::default() },
+            Player { id: 102, account: Some(7_000_000_002), name: Some("RealBob".into()), clan: Some(0), clan_tag: Some(String::new()), list: 0, ..Default::default() },
+            Player { id: 103, account: Some(0), name: Some(":Bot".into()), clan: Some(0), clan_tag: Some(String::new()), list: 1, ..Default::default() },
+            Player { id: 104, account: Some(7_000_000_003), name: Some("Obs".into()), clan: Some(7_000_000_001), clan_tag: Some("OBS".into()), list: 2, ..Default::default() },
+        ];
+        let vehicles = vec![
+            crate::arena::Vehicle { id: 101, name: "Player_000".into(), relation: 1, ship_id: "1".into() },
+            crate::arena::Vehicle { id: 102, name: "Player_001".into(), relation: 2, ship_id: "2".into() },
+            crate::arena::Vehicle { id: 103, name: ":Bot".into(), relation: 2, ship_id: "3".into() },
+        ];
+        let got = accounts_of_for(&players, &vehicles);
+        assert_eq!(got.len(), 3, "observers must be excluded: {got:?}");
+        let alice = &got["Player_000"];
+        assert_eq!(alice.name.as_deref(), Some("RealAlice"));
+        assert_eq!(
+            alice.player_clan(),
+            Some(crate::fetch::PlayerClan { clan_id: Some(7_000_000_089), tag: Some("鐵甲戰天下".into()), role: None, joined_at: None })
+        );
+        let bob = &got["Player_001"];
+        assert_eq!(bob.name.as_deref(), Some("RealBob"));
+        assert_eq!(bob.clan_id, Some(0));
+        assert_eq!(bob.clan_tag, None);
+        assert_eq!(bob.player_clan(), Some(crate::fetch::PlayerClan::default()));
+        let bot = &got[":Bot"];
+        assert!(bot.has_bot && bot.human.is_none() && bot.player_clan().is_none());
     }
 
     pub(crate) fn build(blocks: &[&[u8]], raw_stream: &[u8]) -> Vec<u8> {

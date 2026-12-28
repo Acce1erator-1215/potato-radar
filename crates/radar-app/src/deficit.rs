@@ -1,7 +1,9 @@
-//! Below 30% the goal is a line made at the start for the whole battle: what the board says we are behind
-//! goes into a goal or a chance.
+//! Below 30%, the largest negative terms of 当前 or, without a matched breakdown, what the board says we are
 use crate::battle::*;
-use crate::lang::fmt;
+use crate::lang::{fmt, t};
+use radar_core::live::away::{moved, shift, Away};
+
+pub const AMOUNTS: [&str; 10] = ["舰况与交火", "比分", "占点", "位置与视野", "其余局面", "综合局势", "双方战绩", "其余开局因素", "之前的战况", "显示平滑"];
 
 /// The points we are behind by before the score is a reason.
 const SCORE_GAP: f64 = 100.0;
@@ -11,6 +13,8 @@ const MATES_NAMED: f64 = 0.8;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Reason {
+    /// One parent of 当前 and its contribution in percentage points.
+    Factor(&'static str, f64),
     /// Ships lost, ours and theirs.
     Sunk(usize, usize),
     /// Points behind.
@@ -21,6 +25,8 @@ pub enum Reason {
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Deficit {
+    /// The time of the breakdown, absent for board facts.
+    pub at: Option<i32>,
     /// Each only while it is against us, in the order told; at most one of a kind.
     pub reasons: Vec<Reason>,
     /// What the allies outside the user's division dealt over what they usually would have by now, in tens of percent:
@@ -28,13 +34,69 @@ pub struct Deficit {
     pub mates: Option<f64>,
 }
 
-/// What to tell under `goal`; None where no room is kept for it: unless `goal` is the one below 30% of a running battle.
-/// Before 2:00 the chance is the forecast's, and the board has nothing to do with it. From 30% on there is nothing to
-/// tell, but the room stays: a log without a three-to-one line has this goal at any chance.
-pub fn told(m: &Model, goal: Option<Goal>, chance: Option<f64>) -> Option<Deficit> {
-    (matches!(goal, Some(Goal::Base(_) | Goal::Even(_))) && m.past.is_none() && m.weighed().is_some()).then(|| {
-        if chance.is_some_and(|p| p < 0.30) { of(m) } else { Deficit::default() }
-    })
+/// Use the headline itself, even while the goal's hysteresis keeps the previous line.
+/// Without an explanation the old rules for board facts and room under the goal still apply.
+pub fn told(m: &Model, goal: Option<Goal>, chance: Option<f64>, explain: bool) -> Option<Deficit> {
+    if m.ended || m.past.is_some() {
+        return None;
+    }
+    let f = m.frame.as_ref()?;
+    let low = chance.is_some_and(|p| (0.0..0.30).contains(&p));
+    if low && explain && let Some(d) = from_stand(m, f) {
+        return Some(d);
+    }
+    (matches!(goal, Some(Goal::Base(_) | Goal::Even(_))) && m.weighed().is_some()).then(|| if low { of(m) } else { Deficit::default() })
+}
+
+/// Both 当前 and the column apply disconnections at the snapshot's time, not at the newest frame.
+pub fn shown(away: &[Away], p: f64, sec: i32) -> f64 {
+    match shift(away, sec.into()) {
+        0.0 => p,
+        d => 100.0 * moved(p / 100.0, d),
+    }
+}
+
+/// "+1.2", "−15.2". Keep rounding identical in both places.
+pub fn points(v: f64) -> String {
+    match (v * 10.0).round() / 10.0 {
+        0.0 => "0".into(),
+        r => format!("{}{:.1}", if r < 0.0 { "−" } else { "+" }, r.abs()),
+    }
+}
+
+fn from_stand(m: &Model, f: &Live) -> Option<Deficit> {
+    let (b, j) = (m.battle.as_ref()?, m.shown_joint()?);
+    if m.stalled || b.mode != "pvp" || j.seats.len() != 24 || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()? {
+        return None;
+    }
+    let story = j.story.as_ref()?;
+    let s = story.stand.as_ref()?;
+    let at = f64::from(s.t);
+    let frame = f.sec?.floor();
+    let now = frame.max(f64::from(j.curve.last()?.0)).max(f64::from(story.t));
+    if s.t < 0 || s.t > story.t || !frame.is_finite() || at > frame || now - at > 40.0 {
+        return None;
+    }
+    // The joint curve keeps the last prediction of each second. A changed or missing frame cannot be explained.
+    let point = j.curve.binary_search_by_key(&s.t, |c| c.0).ok()?;
+    let screen = 100.0 * j.curve[point].3;
+    let displayed = shown(&j.away, s.p, s.t);
+    let sum = 50.0 + s.amounts.iter().sum::<f64>() + s.hidden + s.personal;
+    // A prior lead can still be inside the time window after the battle turns.
+    // Show the board facts until a breakdown on the losing side arrives.
+    if !((0.0..50.0).contains(&screen) && (sum - s.p).abs() <= 1e-6 && (displayed - screen).abs() <= 1e-6) {
+        return None;
+    }
+    // Neither the events of 刚才 nor the children of 综合局势 are additional contributions.
+    let mut losses: Vec<_> = AMOUNTS.into_iter().zip(s.amounts)
+        .chain([("隐藏战绩估计", s.hidden), ("个人修正", s.personal), ("掉线", displayed - s.p)])
+        .filter(|&(_, v)| v <= -1.0).collect();
+    losses.sort_by(|a, b| a.1.total_cmp(&b.1));
+    if losses.is_empty() {
+        return None;
+    }
+    let reasons = losses.into_iter().take(2).map(|(name, v)| Reason::Factor(name, v)).collect();
+    Some(Deficit { at: Some(s.t), reasons, mates: mates(m, b, f) })
 }
 
 fn of(m: &Model) -> Deficit {
@@ -47,7 +109,7 @@ fn of(m: &Model) -> Deficit {
     reasons.extend(gap.filter(|g| g.is_finite() && *g >= SCORE_GAP).map(Reason::Score));
     let held = |owner: &str| f.zone_weights.iter().filter(|z| z.owner == owner).count();
     reasons.extend(Some(held("enemy")).filter(|n| *n > held("ally")).map(Reason::Zones));
-    Deficit { reasons, mates: mates(m, b, f) }
+    Deficit { at: None, reasons, mates: mates(m, b, f) }
 }
 
 fn account(p: &Player) -> Option<i64> {
@@ -108,7 +170,7 @@ fn mates(m: &Model, b: &Battle, f: &Live) -> Option<f64> {
 impl Deficit {
     /// As long as the reasons get: twelve a side, a thousand points, six zones.
     pub fn longest() -> Deficit {
-        Deficit { reasons: vec![Reason::Sunk(12, 10), Reason::Score(999.0), Reason::Zones(6)], mates: None }
+        Deficit { at: None, reasons: vec![Reason::Sunk(12, 10), Reason::Score(999.0), Reason::Zones(6)], mates: None }
     }
 
     /// The teammates dealt what they usually do or more: no part of the reasons, on a line of its own.
@@ -116,14 +178,17 @@ impl Deficit {
         self.mates.is_some_and(|share| share >= 100.0)
     }
 
-    /// In the window's language, one text for each, the first reason with 劣势来自 before it, the teammates last.
+    /// In the window's language, with the snapshot time or 劣势来自 before the reasons, the teammates last.
     pub fn said(&self) -> Vec<String> {
         let mut said: Vec<String> = self.reasons.iter().map(|r| match r {
+            Reason::Factor(name, v) => format!("{} {}", t(name), points(*v)),
             Reason::Sunk(ours, theirs) => fmt("沉船 {} 比 {}", &[&ours.to_string(), &theirs.to_string()]),
             Reason::Score(gap) => fmt("落后 {} 分", &[&format!("{gap:.0}")]),
             Reason::Zones(n) => fmt("敌方占 {} 点", &[&n.to_string()]),
         }).collect();
-        if let Some(first) = said.first_mut() {
+        if let Some(sec) = self.at {
+            said.insert(0, mmss(sec.into()));
+        } else if let Some(first) = said.first_mut() {
             *first = fmt("劣势来自：{}", &[first]);
         }
         said.extend(self.mates.map(|share| fmt("队友输出约为平时的 {}%", &[&format!("{share:.0}")])));
@@ -269,7 +334,7 @@ mod tests {
         for (n, broken) in broken.into_iter().enumerate() {
             let mut m = Model { battle: m.battle.clone(), frame: m.frame.clone(), did: m.did.clone(), named: m.named.clone(), ..Default::default() };
             broken(&mut m);
-            assert_eq!(of(&m), Deficit { reasons: vec![Reason::Score(230.0)], mates: None }, "{n}");
+            assert_eq!(of(&m), Deficit { at: None, reasons: vec![Reason::Score(230.0)], mates: None }, "{n}");
         }
         // the user and his division are not in it, so nothing is asked of theirs
         (m.did[0].due, m.did[1].due) = (None, None);
@@ -342,24 +407,24 @@ mod tests {
         let even = Some(Goal::Even(1e5));
         let mut m = level();
         for goal in [even, Some(Goal::Base(1e5))] {
-            assert!(told(&m, goal, Some(0.29)).is_some_and(|d| d.mates.is_some()));
+            assert!(told(&m, goal, Some(0.29), true).is_some_and(|d| d.mates.is_some()));
         }
         // the room without a word in it
         for chance in [Some(0.30), None] {
-            assert_eq!(told(&m, even, chance), Some(Deficit::default()));
+            assert_eq!(told(&m, even, chance, true), Some(Deficit::default()));
         }
         for (goal, chance) in [(Some(Goal::Sure(2e5)), Some(0.28)), (Some(Goal::Done), Some(0.2)), (None, Some(0.2))] {
-            assert_eq!(told(&m, goal, chance), None, "{goal:?} {chance:?}");
+            assert_eq!(told(&m, goal, chance, true), None, "{goal:?} {chance:?}");
         }
         // before 2:00 the chance is the forecast's
         frame(&mut m).sec = Some(119.0);
         sink(&mut m, 2, Some(100.0));
-        assert_eq!(told(&m, even, Some(0.2)), None);
+        assert_eq!(told(&m, even, Some(0.2), true), None);
         frame(&mut m).sec = Some(120.0);
-        assert_eq!(told(&m, even, Some(0.2)).unwrap().said(), ["劣势来自：沉船 1 比 0"]);
+        assert_eq!(told(&m, even, Some(0.2), true).unwrap().said(), ["劣势来自：沉船 1 比 0"]);
         m.ended = true;
-        assert_eq!(told(&m, even, Some(0.2)), None);
+        assert_eq!(told(&m, even, Some(0.2), true), None);
         (m.ended, m.past) = (false, Some((None, None)));
-        assert_eq!(told(&m, even, Some(0.2)), None);
+        assert_eq!(told(&m, even, Some(0.2), true), None);
     }
 }

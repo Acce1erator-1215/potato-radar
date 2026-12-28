@@ -1,4 +1,285 @@
 {
+"开局前六概率": ["Top 6 odds", "開幕の上位6率", "開局前六機率"],
+"这名玩家的裸经验进入本队前六的估计概率。按倒计时可见的战绩、配装和血量等信息更新，开战后保留最后一次有效估计。隐藏战绩或资料不全时，判断可能有偏差。": ["Estimated chance of finishing in the top six on this player's team by base XP. Uses stats, loadout and HP visible during countdown. The last reliable estimate is kept at battle start. Hidden or missing data can affect accuracy.", "基本 EXP で自チームの上位 6 人に入る推定確率。カウントダウン中に確認できた戦績、装備、HP などから更新し、開戦後は最後の有効な値を表示します。戦績が非公開の場合やデータが不足する場合は誤差が大きくなることがあります。", "這名玩家的裸經驗進入本隊前六的估計機率。按倒數計時可見的戰績、配裝和血量等資訊更新，開戰後保留最後一次有效估計。戰績隱藏或資料不全時，判斷可能有偏差。"],
+"逐人评分": ["Player ratings", "個人評価", "逐人評分"],
+"整体实力": ["Strength", "総合力", "整體實力"],
+"本局累计表现": ["Battle so far", "戦闘累計", "本局累計表現"],
+"当前交火": ["This fight", "現在の交戦", "目前交火"],
+"开局替补差": ["Opening Δ", "開幕時の差", "開局替補差"],
+"未接战": ["No contact", "未交戦", "未接戰"],
+"已脱战": ["Disengaged", "離脱中", "已脫戰"],
+"按账号和本船历史战绩估计的实力分，刻度和 PR 一致。本局交火不会改变它。": ["Strength estimated from account and ship history on the PR scale. Current combat does not affect it.", "アカウントと艦の過去の戦績から PR と同じ目盛りで推定した実力。今回の交戦では変わりません。", "按帳號和本艦歷史戰績估計的實力分，刻度和 PR 一致。本局交火不會改變它。"],
+"从开战起，按可见的伤害、血量损失、击沉和沉没累计估算。50 分表示交换相当，脱战后保留。视野外的伤害可能漏记，资料不足时留空。": ["Estimated from visible damage, health lost, kills and sinking since battle start. An even exchange scores 50. The total stays after disengagement. Unseen damage may be missed. A dash means insufficient data.", "開戦から観測できた与ダメージ、HP 損失、撃沈と被撃沈で推定。50 は互角。交戦を離れても残ります。視界外の攻撃は含まれない場合があり、資料不足は横線です。", "從開戰起，按可見的傷害、血量損失、擊沉和沉沒累計估算。50 分表示交換相當，脫戰後保留。視野外的傷害可能漏記，資料不足時留空。"],
+"只看这名玩家本轮交火的可见交换，50 分表示相当。超过 20 秒未接触就收起，重新接战时按对手和间隔判断是否续算。": ["Visible exchanges in this player's current fight only. An even fight scores 50. Hidden after 20 seconds without contact. The opponents and time gap determine whether the fight resumes.", "このプレイヤーの現在の交戦で観測できた交換のみ。50 は互角。接触が 20 秒を超えて途絶えると非表示。再接触時は相手と間隔で継続を判定します。", "只看這名玩家本輪交火的可見交換，50 分表示相當。超過 20 秒未接觸就收起，重新接戰時按對手和間隔判斷是否續算。"],
+"开战前，比较原阵容与用同等级同舰种平均战绩替换此人后的本队胜率。正数表示原阵容更高，单位为百分点（pp）。各人的差值不能相加。": ["Opening win chance for this player's team minus the estimate with an average same-tier, same-class replacement, in percentage points (pp). Do not add individual differences.", "開戦前の所属チームの勝率から、この人を同 Tier・同艦種の平均的なプレイヤーに替えたときの推定値を引いた差（パーセントポイント、pp）。各人の値は合算できません。", "開戰前，比較原陣容與用同等級同艦種平均戰績替換此人後的本隊勝率。正數表示原陣容更高，單位為百分點（pp）。各人的差值不能相加。"],
+"深色模式": ["Dark mode", "ダークモード", "深色模式"],
+"浅色模式": ["Light mode", "ライトモード", "淺色模式"],
+"切换主窗口和新打开的界面设置页的配色。": ["Switch colors for the main window and newly opened layout pages.", "メイン画面と次に開くレイアウト設定画面の配色を切り替えます。", "切換主視窗和新開啟的介面設定頁的配色。"],
+"本船 {} 场": [
+"{} ship battles",
+"本艦 {} 戦",
+"本艦 {} 場"
+],
+"综合分 {}": [
+"Score {}",
+"総合 {}",
+"綜合分 {}"
+],
+"敌方可评第 {}": [
+"Rated enemy rank #{}",
+"評価可能な敵艦中 {} 位",
+"敵方可評第 {}"
+],
+"历史实力达标": [
+"Qualified on past performance",
+"過去の実力で選出",
+"歷史實力達標"
+],
+"实力达标·综{}": [
+"Skill qualified · Score {}",
+"実力基準・総合{}",
+"實力達標·綜{}"
+],
+"实力分 {}": [
+"Skill {}",
+"実力 {}",
+"實力分 {}"
+],
+"高分候补": [
+"High-rated reserve",
+"高評価候補",
+"高分候補"
+],
+"实力{}": [
+"Skill {}",
+"実力{}",
+"實力{}"
+],
+"高分候补·实力{}": [
+"Reserve · Skill {}",
+"候補・実力{}",
+"高分候補·實力{}"
+],
+"新船·实力{}": [
+"New ship · Skill {}",
+"新艦・実力{}",
+"新船·實力{}"
+],
+"老手新船·实力{}": [
+"Veteran, new ship · Skill {}",
+"熟練・新艦・実力{}",
+"老手新船·實力{}"
+],
+"未入选硬茬的少场强手、实力分达到 1600 的合格候补和转生玩家。同一人仅显示一次。": [
+"High performers with few battles, eligible reserves rated 1600 or higher, and rerolls outside the threat list. Each appears once.",
+"強敵に入らなかった少数戦の好成績者、実力1600以上の該当候補と転生候補です。重複はありません。",
+"未入選硬茬的少場強手、實力分達到 1600 的合格候補和轉生玩家。同一人僅顯示一次。"
+],
+"船同排": [
+"Ship div",
+"艦分隊",
+"船同排"
+],
+"本船同排胜率": [
+"Ship WR by division size",
+"本艦の同分隊人数勝率",
+"本船同排勝率"
+],
+"随机战不足 20 场，暂不评定实力。": [
+"Fewer than 20 Random Battles. No skill rating yet.",
+"ランダム戦が20戦未満のため実力評価は保留です。",
+"隨機戰不足 20 場，暫不評定實力。"
+],
+"按综合分排序，少场账号另有入选条件。胜率和场均中，显示达到蓝档且档位更高的一项，同档优先场均。都未达到时显示入选依据。": [
+"Ranked by ship score, with extra criteria for newer accounts. Win rate or average damage is shown from blue upward, whichever has the higher band. Damage wins ties. Otherwise, the selection reason is shown.",
+"総合スコア順です。戦闘数が少ない場合は追加条件があります。勝率と平均ダメージのうち青以上でランクが高い方を表示し、同ランクなら平均ダメージを優先。該当しない場合は選出理由を表示します。",
+"按綜合分排序，少場帳號另有入選條件。勝率和場均中，顯示達到藍檔且級別較高的一項，同級優先場均。都未達到時顯示入選依據。"
+],
+"从综合分靠后的可评敌舰中选取，排除硬茬和留意名单中的玩家。": [
+"Lower-scoring opponents outside the threat and watch lists.",
+"総合スコア下位から、強敵と要注意の対象を除いて選びます。",
+"從綜合分靠後的可評敵艦中選取，排除硬茬和留意名單中的玩家。"
+],
+"账号随机战仅 {} 场，暂不评定实力。原始战绩仍可查看。": [
+"Only {} Random Battles. Skill is unrated. Raw stats are still available.",
+"ランダム戦は{}戦のみ。実力評価は保留ですが、戦績は確認できます。",
+"帳號隨機戰僅 {} 場，暫不評定實力。原始戰績仍可查看。"
+],
+"样本少": [
+"Few games",
+"少数戦",
+"樣本少"
+],
+"另有留意 {} 人": [
+"Watch +{}",
+"ほかに要注意 {} 人",
+"另有留意 {} 人"
+],
+"另有留意 {} 人（疑似转生 {} 人）": [
+"Watch +{} (possible rerolls {})",
+"ほかに要注意 {} 人（転生候補 {} 人）",
+"另有留意 {} 人（疑似轉生 {} 人）"
+],
+"留意": [
+"Watch",
+"要注意",
+"留意"
+],
+"暂无符合条件的目标": [
+"No eligible targets",
+"該当する艦なし",
+"暫無符合條件的目標"
+],
+"本船输出高": [
+"High ship damage",
+"本艦の与ダメージ高め",
+"本船輸出高"
+],
+"本船输出低": [
+"Low ship damage",
+"本艦の与ダメージ低め",
+"本船輸出低"
+],
+"综合{}": [
+"Score {}",
+"総合{}",
+"綜合{}"
+],
+"账号{}场": [
+"{} account battles",
+"通算{}戦",
+"帳號{}場"
+],
+"Ⅴ级以上表现强": [
+"Strong at Tier V and up",
+"Tier V以上で好成績",
+"Ⅴ級以上表現強"
+],
+"综合与实力双高": [
+"High score and skill",
+"総合・実力ともに高い",
+"綜合與實力雙高"
+],
+"老手新船": [
+"Veteran, new ship",
+"熟練・新艦",
+"老手新船"
+],
+"老手新船·综{}": [
+"Veteran, new ship · Score {}",
+"熟練・新艦・総合{}",
+"老手新船·綜{}"
+],
+"转生新船": [
+"Reroll, new ship",
+"転生・新艦",
+"轉生新船"
+],
+"转生新船·综{}": [
+"Reroll, new ship · Score {}",
+"転生・新艦・総合{}",
+"轉生新船·綜{}"
+],
+"转生·综{}": [
+"Reroll · Score {}",
+"転生・総合{}",
+"轉生·綜{}"
+],
+"疑似转生": [
+"Possible reroll",
+"転生候補",
+"疑似轉生"
+],
+"疑似转生·综{}": [
+"Possible reroll · Score {}",
+"転生候補・総合{}",
+"疑似轉生·綜{}"
+],
+"少场靠前": [
+"Few games, high rank",
+"少数戦上位",
+"少場靠前"
+],
+"少场靠前·综{}": [
+"Few games, high rank · Score {}",
+"少数戦上位・総合{}",
+"少場靠前·綜{}"
+],
+"新船": [
+"New ship",
+"新艦",
+"新船"
+],
+"新船·综{}": [
+"New ship · Score {}",
+"新艦・総合{}",
+"新船·綜{}"
+],
+"本局获胜": [
+"Victory",
+"勝利",
+"本場獲勝"
+],
+"本局落败": [
+"Defeat",
+"敗北",
+"本場落敗"
+],
+"本局平局": [
+"Draw",
+"引き分け",
+"本場平手"
+],
+"逆风翻盘获胜": [
+"Comeback victory",
+"逆転勝利",
+"逆風逆轉獲勝"
+],
+"大逆转获胜": [
+"Major comeback victory",
+"大逆転勝利",
+"大逆轉獲勝"
+],
+"领先后落败": [
+"Defeat after taking the lead",
+"リードから逆転負け",
+"領先後落敗"
+],
+"大幅领先后落败": [
+"Defeat after a commanding lead",
+"大差を覆されて敗北",
+"大幅領先後落敗"
+],
+"于 {} 沉没": [
+"sunk at {}",
+"{} に沈没",
+"於 {} 沉沒"
+],
+"裸经验队内第 {}": [
+"#{} on your team by Base XP",
+"基本 EXP はチーム内 {} 位",
+"基礎經驗隊內第 {}"
+],
+"侦察伤害 {}": [
+"{} spotting damage",
+"観測ダメージ {}",
+"偵察傷害 {}"
+],
+"击沉 {} 艘": [
+"ships destroyed: {}",
+"撃沈 {} 隻",
+"擊沉 {} 艘"
+],
+"打出 {} 伤害": [
+"{} damage dealt",
+"与ダメージ {}",
+"造成 {} 傷害"
+],
+"{}，你{}。": [
+"{} — {}.",
+"{}。{}。",
+"{}，你{}。"
+],
 "隐藏了战绩，这个 PR 是估的：别人按本机以往随机战里见过的那几局，自己按打过的局。局数越少越不准，点开能看范围。算进均分和胜率，不给底色和标签。": [
 "Hidden profile, so this PR is an estimate: from the past Randoms this PC has met them in, or from your own battles if it is you. The fewer the battles, the rougher; open the row for the range. Counts in the team average and win odds, gives no tint or tags.",
 "戦績非公開のため推定 PR です。相手はこの PC の過去のランダム戦で同席した試合から、自分は自分の試合から推定。試合数が少ないほど粗く、行を開くと範囲が出ます。平均と勝率には入り、背景色とタグは付きません。",
@@ -844,10 +1125,15 @@
 "上段は序盤(0–7分)・中盤(7–13分)・終盤の勝率変動・開始終了値・沈没数(左味方右敵)、枠付が決定打。下段にデータがあれば時間帯・対面・沈没・マッチを表示。マッチは両軍の戦績上位3人のうち、普段の85%以上を出した人数。",
 "上排前7分鐘是開局，7到13分鐘中盤，之後收官：寫勝率漲跌、起訖和沉船（左我右敵），綠漲紅跌，帶框是決勝段。下面有數據才列階段、對位、沉沒和分房。分房看兩邊戰績最好的3人，各有幾人打到自己平時的八成半。"
 ],
-"上行是这条船，下行是全账号，字色从红到紫分8档。靠里是综合分，开打后换这局伤害，下面小字是分。船名划线是沉了，点这行看详情。": [
-"Top row = this ship, bottom = account; colors span 8 tiers (red to purple). Center shows PR, then battle DMG once live (PR below). Strike = sunk; click row for details.",
-"上段は本艦、下段は通算、文字色は赤〜紫の8段階。中央は総合PR、開戦後は今戦与ダメ（下にPR）。艦名の取消線は撃沈、行クリックで詳細。",
-"上行是這艘船，下行是全帳號，字色從紅到紫分8檔。靠裡是綜合分，開打後換這場傷害，下面小字是分。船名畫線是沉了，點這行看詳情。"
+"上行是这条船，下行是全账号，字色从红到紫分8档。中线在开战前显示 PR，开战后显示本局伤害。船名划线是沉了，点这行看详情。": [
+"Top row = this ship, bottom = account; colors span 8 tiers (red to purple). The center column shows PR before battle and damage dealt once battle starts. Strike = sunk; click row for details.",
+"上段は本艦、下段は通算、文字色は赤〜紫の8段階。中央には戦闘開始前はPR、開始後はこの戦闘での与ダメージを表示します。艦名の取消線は撃沈、行クリックで詳細。",
+"上行是這艘船，下行是全帳號，字色從紅到紫分8檔。中線在開戰前顯示 PR，開戰後顯示本場傷害。船名畫線是沉了，點這行看詳情。"
+],
+"上行是账号总场次、总胜率和账号 PR，下行是本船场次、胜率和场均伤害。中线显示单船综合分，开打后显示本局伤害。船名划线表示已沉没，点击该行查看详情。": [
+"The top row shows account battles, win rate and PR. The bottom row shows ship battles, win rate and average damage. The centre shows the ship score before battle and damage during battle. A crossed-out ship has sunk. Click the row for details.",
+"上段はアカウントの総戦闘数・総合勝率・PR、下段は艦別の戦闘数・勝率・平均与ダメです。中央には開戦前は艦別評価、開戦後は今戦の与ダメを表示します。艦名の取り消し線は撃沈を示します。行をクリックすると詳細が開きます。",
+"上行是帳號總場次、總勝率和帳號 PR，下行是本艦場次、勝率和場均傷害。中線顯示單艦綜合分，開戰後顯示本場傷害。艦名劃線表示已沉沒，點選該行查看詳情。"
 ],
 "下载的文件校验不过，已删除": [
 "Downloaded file failed hash check; deleted",
@@ -1029,6 +1315,11 @@
 "劣勢の理由：{}",
 "劣勢來自：{}"
 ],
+"胜率低于 30% 时，按标注时刻的胜率解读，列出拉低我方胜率最多的两项。每项至少影响 1 个百分点，数值表示相对五五开的影响。队友输出仅供参考。": [
+"Below 30%, the time shown marks the latest breakdown. Up to two factors are listed, each costing our team at least one percentage point relative to even odds. Allies' damage is shown for context.",
+"勝率が30%未満のとき、表示時刻の勝率内訳から、味方の勝率を最も下げた要因を最大2つ表示します。数値は勝率50%を基準とした影響度で、1ポイント以上のものに限ります。味方の与ダメージは参考値です。",
+"勝率低於 30% 時，依標示時刻的勝率解讀，列出拉低我方勝率最多的兩項。每項至少影響 1 個百分點，數值表示相對於五五開的影響。隊友輸出僅供參考。"
+],
 "沉船 {} 比 {}": [
 "ships lost {} to {}",
 "沈没 {}対{}",
@@ -1153,6 +1444,91 @@
 "Thrown",
 "逆転負け",
 "優勢翻車"
+],
+"主炮": [
+"Main battery",
+"主砲",
+"主炮"
+],
+"副炮": [
+"Secondary battery",
+"副砲",
+"副炮"
+],
+"飞机": [
+"Aircraft",
+"航空機",
+"飛機"
+],
+"鱼雷": [
+"Torpedo",
+"魚雷",
+"魚雷"
+],
+"起火": [
+"Fire",
+"火災",
+"起火"
+],
+"进水": [
+"Flooding",
+"浸水",
+"進水"
+],
+"撞击": [
+"Ramming",
+"衝突",
+"撞擊"
+],
+"深弹": [
+"Depth charge",
+"爆雷",
+"深彈"
+],
+"经验收益": [
+"XP earned",
+"獲得 EXP",
+"經驗收益"
+],
+"提前离场": [
+"Left early",
+"途中退出",
+"提前離場"
+],
+"对局破损": [
+"Incomplete",
+"記録不完全",
+"對局破損"
+],
+"因提前关闭游戏，对局数据不完整": [
+"Battle data is incomplete because the game was closed early.",
+"ゲームを早めに終了したため、戦闘データの一部がありません。",
+"因提前關閉遊戲，對局資料不完整"
+],
+"银币": [
+"Credits",
+"クレジット",
+"銀幣"
+],
+"精英经验": [
+"Elite XP",
+"エリート EXP",
+"菁英經驗"
+],
+"全局经验": [
+"Free XP",
+"フリー EXP",
+"自由經驗"
+],
+"指挥官经验": [
+"Commander XP",
+"艦長 EXP",
+"指揮官經驗"
+],
+"成就": [
+"Achievements",
+"実績",
+"成就"
 ],
 "伤害": [
 "DMG",
@@ -2259,10 +2635,10 @@
 "BOTを除く敵で最も戦績が低い相手（狙い目）。駆逐・空母は勝率、他は平均与ダメ。",
 "對面最弱的2名真人，不算電腦，是突破口。數字是本船戰績：驅逐航母看勝率，其餘看場均。"
 ],
-"对面综合分最高的几位，对上了别大意。数字是本船战绩：驱逐航母看胜率，其余看场均。": [
-"Highest-rated enemies on their current ships — watch out. DD/CV show WR; BB/CA show avg DMG.",
-"搭乗艦のPRが最も高い敵、要警戒。駆逐・空母は勝率、他は平均与ダメを表示。",
-"對面綜合分最高的幾位，對上了別大意。數字是本船戰績：驅逐航母看勝率，其餘看場均。"
+"按本船综合分选出。胜率和场均达到蓝档时，显示档位较高的一项，同档优先场均。都未达到时显示综合分和排名。": [
+"Selected by ship score. Of win rate and average damage, the higher band at blue or above is shown. Damage wins ties. Otherwise, the score and rank are shown.",
+"艦別総合スコアで選出。勝率と平均ダメージのうち青以上でランクが高い方を表示し、同ランクなら平均ダメージを優先。該当しない場合は総合スコアと順位を表示します。",
+"按本艦綜合分選出。勝率和場均達到藍檔時，顯示級別較高的一項，同級優先場均。都未達到時顯示綜合分和排名。"
 ],
 "导入": [
 "Import",
@@ -2879,10 +3255,40 @@
 "毎回追い風で容赦なし、敵は引き撃ち一辺倒",
 "場場順風毫不留情，對面只能一路拖刀"
 ],
-"把游戏录像文件夹里近 30 天的随机战补进历史：战绩马上出现，胜率曲线在后台慢慢补。事后补算，用的是现在的战绩。": [
-"Imports last 30 days of Randoms from replays: stats appear at once, win curves compute in background using current stats.",
-"リプレイフォルダから直近30日のランダム戦を戦歴補完：戦績は即表示、勝率曲線は現在の戦績で順次計算。",
-"把遊戲重播資料夾裡近 30 天的隨機戰補進歷史：戰績馬上出現，勝率曲線在後台慢慢補。事後補算，用的是現在的戰績。"
+"先选导入范围，再点「导入录像」。默认补近 30 天的随机战和排位战。先读取录像，再用当前战绩在后台补算胜率。": [
+"Select a period, then choose Import Replays. The default is 30 days of Random and Ranked Battles. Win chances are calculated in the background using current stats.",
+"期間を選び、リプレイをインポートします。初期設定は直近30日間のランダム戦とランク戦です。読み込み後、現在の戦績で勝率を計算します。",
+"先選匯入範圍，再點「匯入錄像」。預設補近 30 天的隨機戰和排位戰。先讀取錄像，再用目前戰績在背景補算勝率。"
+],
+"导入范围": [
+"Period",
+"対象期間",
+"匯入範圍"
+],
+"7 天": [
+"7d",
+"7 日",
+"7 天"
+],
+"补近 7 天的历史 ›": [
+"Fill last 7d history ›",
+"直近7日の戦歴を補完 ›",
+"補近 7 天的歷史 ›"
+],
+"30 天": [
+"30d",
+"30 日",
+"30 天"
+],
+"90 天": [
+"90d",
+"90 日",
+"90 天"
+],
+"补近 90 天的历史 ›": [
+"Fill last 90d history ›",
+"直近90日の戦歴を補完 ›",
+"補近 90 天的歷史 ›"
 ],
 "抗线": [
 "Tanking",
@@ -3619,10 +4025,20 @@
 "の占領が止まった",
 "沒人佔了"
 ],
-"没开过": [
-"0 games",
-"未搭乗",
-"沒開過"
+"本船暂无记录": [
+"No ship record",
+"この艦の戦績なし",
+"本艦暫無紀錄"
+],
+"本船暂无记录 · 综合分 {}": [
+"No ship record · Score {}",
+"この艦の戦績なし · 総合 {}",
+"本艦暫無紀錄 · 綜合分 {}"
+],
+"综{}": [
+"Score {}",
+"総合{}",
+"綜{}"
 ],
 "没打开：{why}": [
 "Couldn't open: {why}",
@@ -4263,6 +4679,16 @@
 "Locked In",
 "勝ち確",
 "優勢在我"
+],
+"贡献": [
+"Impact",
+"寄与",
+"貢獻"
+],
+"胜率贡献按五五开的对局折算。将该玩家换成同船平均水平玩家，比较赛前胜率。正值表示他提高了所属队伍的胜率，负值表示降低，单位为百分点。缺少有效数据时显示「–」。": [
+"Change in pre-battle win chance compared with an average player in the same ship, scaled to even odds. Positive values help the player's own team and negative values hurt it. Shown in percentage points. A dash means data is unavailable.",
+"同じ艦の平均的なプレイヤーと交代した場合の開戦前勝率の差を、五分五分の状況に換算した値です。プラスは所属チームの勝率上昇、マイナスは低下を示します。単位はパーセントポイントです。データ不足の場合は「–」と表示します。",
+"勝率貢獻按五五波的對局換算。將該玩家換成同艦平均水準的玩家，比較開戰前勝率。正值表示他提高了所屬隊伍的勝率，負值表示降低，單位為百分點。缺少有效資料時顯示「–」。"
 ],
 "胜率": [
 "WR",
@@ -6513,5 +6939,160 @@
 "View past replies from the author to your feedback.",
 "過去のフィードバックへの返信を表示します。",
 "查看作者對過去回饋的回信。"
+],
+"打开插件文件夹 ›": [
+"Open mod folder ›",
+"MODフォルダを開く ›",
+"開啟外掛資料夾 ›"
+],
+"打开插件文件夹": [
+"Open mod folder",
+"MODフォルダを開く",
+"開啟外掛資料夾"
+],
+"启用": [
+"Enable",
+"有効にする",
+"啟用"
+],
+"启用并打开文件夹": [
+"Enable & open folder",
+"有効化してフォルダを開く",
+"啟用並開啟資料夾"
+],
+"隐私政策": [
+"Privacy Policy",
+"プライバシーポリシー",
+"隱私政策"
+],
+"手动安装好友分组插件": [
+"Install friends-group mod manually",
+"フレンドグループMODの手動導入",
+"手動安裝好友分組外掛"
+],
+"微软商店版不会向游戏目录写入或删除任何文件。导入好友分组需要由你手动放入只读好友插件：": [
+"The Microsoft Store edition never writes to or deletes files in your game folder. To import friend groups, place the read-only friends mod manually:",
+"Microsoft Store 版はゲームフォルダへ書き込み・削除を行いません。フレンドグループの取り込みには読み取り専用 MOD の手動配置が必要です。",
+"Microsoft Store 版不會向遊戲目錄寫入或刪除任何檔案。匯入好友分組需要由你手動放入唯讀好友外掛："
+],
+"1. 点下方「打开插件文件夹」，将里面的 PotatoRadarFriends 文件夹复制到下面显示的 PnFMods 目录（没有 res_mods\\PnFMods 时手动新建；若 res_mods 下没有 PnFModsLoader.py，把同目录的空文件 PnFModsLoader.py 一并放进 res_mods）。": [
+"1. Click \"Open mod folder\" below and copy the PotatoRadarFriends folder into the PnFMods path shown below (create res_mods\\PnFMods if missing; if res_mods has no PnFModsLoader.py, also copy the empty PnFModsLoader.py into res_mods).",
+"1. 下の「MODフォルダを開く」を押し、PotatoRadarFriends フォルダを下の PnFMods パスへコピーします（res_mods\\PnFMods が無ければ作成し、res_mods に PnFModsLoader.py が無ければ空の PnFModsLoader.py も一緒にコピー）。",
+"1. 點下方「開啟外掛資料夾」，將裡面的 PotatoRadarFriends 資料夾複製到下面顯示的 PnFMods 目錄（沒有 res_mods\\PnFMods 時手動新建；若 res_mods 下沒有 PnFModsLoader.py，把同目錄的空檔案 PnFModsLoader.py 一併放進 res_mods）。"
+],
+"2. 重启游戏并进港一次，再回来点「导入好友分组」。不再使用时请手动删除游戏目录里的 PotatoRadarFriends。": [
+"2. Restart the game and enter Port once, then click Import friend groups again. Delete PotatoRadarFriends manually when no longer needed.",
+"2. ゲームを再起動して一度港へ入り、戻ってから再度取り込みを押してください。不要になったら PotatoRadarFriends を手動で削除してください。",
+"2. 重新啟動遊戲並進港一次，再回來點「匯入好友分組」。不再使用時請手動刪除遊戲目錄裡的 PotatoRadarFriends。"
+],
+"微软商店版不会向游戏目录写入或删除任何文件，不装好友插件也能正常隐藏 ID。如需让好友保留真名，请点击下方按钮打开插件文件夹，手动将 PotatoRadarFriends 复制到下面显示的 PnFMods 目录并重启游戏进港（不用时手动删除）。": [
+"The Microsoft Store edition never writes to or deletes files in your game folder, and Streamer Mode still hides all IDs without any mod. To keep friends' real names, click below to open the mod folder, copy PotatoRadarFriends into the PnFMods path shown below, and restart the game (delete manually when not needed).",
+"Microsoft Store 版はゲームフォルダへ書き込み・削除を行わず、MOD なしでも ID を匿名化できます。フレンドの実名を維持したい場合は下のボタンから MOD フォルダを開き、PotatoRadarFriends を下の PnFMods パスへコピーしてゲームを再起動してください（不要時は手動削除）。",
+"Microsoft Store 版不會向遊戲目錄寫入或刪除任何檔案，不裝好友外掛也能正常隱藏 ID。如需讓好友保留真名，請點擊下方按鈕開啟外掛資料夾，手動將 PotatoRadarFriends 複製到下面顯示的 PnFMods 目錄並重新啟動遊戲進港（不用時手動刪除）。"
+],
+"已在游戏目录检测到只读好友插件，开启后好友将按规则保留真名。微软商店版不会修改或删除游戏目录文件。": [
+"Read-only friends mod detected in the game folder: friends will keep their real names per your rules. The Microsoft Store edition never modifies or deletes game files.",
+"ゲームフォルダに読み取り専用フレンド MOD を検出しました。設定に従いフレンドの実名を維持します。Microsoft Store 版はゲームファイルを変更・削除しません。",
+"已在遊戲目錄偵測到唯讀好友外掛，開啟後好友將依規則保留真名。Microsoft Store 版不會修改或刪除遊戲目錄檔案。"
+],
+"已打开插件文件夹：把 PotatoRadarFriends 复制到游戏 PnFMods 目录，重启游戏进港后再点导入": [
+"Mod folder opened: copy PotatoRadarFriends into your game's PnFMods folder, restart the game and enter Port, then click Import again.",
+"MOD フォルダを開きました。PotatoRadarFriends をゲームの PnFMods フォルダへコピーし、再起動して入港後に再度取り込んでください。",
+"已開啟外掛資料夾：把 PotatoRadarFriends 複製到遊戲 PnFMods 目錄，重新啟動遊戲進港後再點匯入"
+],
+"插件文件夹没打开，数据目录写不进去": [
+"Could not open mod folder: data folder is not writable.",
+"MOD フォルダを開けませんでした（データフォルダに書き込めません）。",
+"外掛資料夾沒打開，資料目錄寫不進去"
+],
+"直播时打开：别人的名字照「主播福音」mod 的样子显示成 Player_000 这种编号，和游戏里对得上；谁不改名、前缀是什么，照你游戏里这个 mod 的设置。编号要等游戏读到全场名单后才有，之前显示 Player_???。微软商店版不会自动往游戏目录写文件；如需好友显示真名，点「打开插件文件夹 ›」按说明手动放置只读好友插件即可。": [
+"Turn on while streaming: other players appear as numbered IDs like Player_000 matching the StreamerMode mod, using that mod's prefix and exclusion rules from your game folder (shows Player_??? until the battle roster is loaded). The Microsoft Store edition never writes to your game folder automatically; to keep friends' real names, click \"Open mod folder ›\" and copy the read-only friends mod manually.",
+"配信中にオンにします。他プレイヤー名をゲーム内の配信モード MOD と同じ形式（Player_000 など）にし、接頭辞や除外設定も MOD に合わせます（読み込み前は Player_???）。Microsoft Store 版はゲームフォルダへ自動書き込みしません。フレンドの実名を維持したい場合は「MODフォルダを開く ›」から手動で配置してください。",
+"直播時開啟：別人的名字會依照「主播福音」mod 的規則顯示成 Player_000 這類編號，與遊戲內一致；誰不改名、前綴是什麼，依照你遊戲裡這個 mod 的設定。編號要等遊戲讀到全場名單後才有，之前會顯示 Player_???。Microsoft Store 版不會自動往遊戲目錄寫入檔案；如需好友顯示真名，點「開啟外掛資料夾 ›」依說明手動放置唯讀好友外掛即可。"
+],
+"打开放有只读好友插件 PotatoRadarFriends 的本地文件夹，按里面 README.txt 的步骤手动复制到游戏 PnFMods 目录。微软商店版不会自动写入或删除游戏文件。": [
+"Open the local folder containing the read-only PotatoRadarFriends mod and follow README.txt to copy it into your game's PnFMods folder. The Microsoft Store edition never writes or deletes game files automatically.",
+"読み取り専用フレンド MOD（PotatoRadarFriends）を含むローカルフォルダを開きます。README.txt の手順に従いゲームの PnFMods フォルダへコピーしてください。Microsoft Store 版はゲームファイルを自動変更・削除しません。",
+"開啟放有唯讀好友外掛 PotatoRadarFriends 的本機資料夾，依裡面 README.txt 的步驟手動複製到遊戲 PnFMods 目錄。Microsoft Store 版不會自動寫入或刪除遊戲檔案。"
+],
+"点一下用浏览器打开海猴通鉴的隐私政策网页（potatoradar.pages.dev/privacy）。": [
+"Open Potato Radar's Privacy Policy page (potatoradar.pages.dev/en/privacy) in your browser.",
+"ブラウザで海猿図鑑のプライバシーポリシー（potatoradar.pages.dev/ja/privacy）を開きます。",
+"點一下用瀏覽器開啟海猴通鑑的隱私政策網頁（potatoradar.pages.dev/zh-tw/privacy）。"
+],
+"点一下读出游戏里的好友、好友分组和黑名单，选好要哪几组，再点「导入选中的」贴成小本本的标签。微软商店版不会自动往游戏里写文件；第一次用会先打开插件文件夹，按说明手动复制 PotatoRadarFriends 并重启游戏即可。只加标签，不删。": [
+"Read your in-game friends, friend groups and blacklist, pick which groups to import, and click \"Import selected\" to add them as Notes tags. The Microsoft Store edition never writes to your game folder automatically: if the read-only mod is missing, this opens the mod folder so you can copy PotatoRadarFriends manually and restart the game. Only adds tags; never removes them.",
+"ゲーム内のフレンド・グループ・ブラックリストを読み込み、選んだグループをメモ帳のタグとして取り込みます。Microsoft Store 版はゲームフォルダへ自動書き込みしないため、未導入時は MOD フォルダを開きます。案内に沿って PotatoRadarFriends を手動コピーしてゲームを再起動してください。タグの追加のみ行います。",
+"點一下讀出遊戲裡的好友、好友分組和黑名單，選好要哪幾組，再點「匯入選取的」貼成小本本的標籤。Microsoft Store 版不會自動往遊戲裡寫入檔案；第一次使用會先開啟外掛資料夾，依說明手動複製 PotatoRadarFriends 並重新啟動遊戲即可。只加標籤，不刪。"
+],
+"▶ 逐秒复盘本局": [
+"▶ Replay This Battle",
+"▶ この戦闘を再生",
+"▶ 逐秒復盤本場"
+],
+"▶ 复盘": [
+"▶ Replay",
+"▶ 再生",
+"▶ 復盤"
+],
+"没打开": [
+"Not opened",
+"開けません",
+"打不開"
+],
+"拖动时间轴，查看胜率和拐点": [
+"Scrub win chance and swings",
+"時間軸で勝率と転換点を確認",
+"拖動時間軸，查看勝率和轉折點"
+],
+"正在准备录像回放": [
+"Preparing playback",
+"再生を準備中",
+"正在準備重播回放"
+],
+"← 赛后": [
+"← Post-Battle",
+"← 戦闘後",
+"← 賽後"
+],
+"← 返回详情": [
+"← Battle details",
+"← 戦闘詳細",
+"← 返回詳情"
+],
+"原录像已不在 · 按当时记录回放": [
+"Original replay missing · saved log",
+"元のリプレイなし · 当時の記録で再生",
+"原重播檔已不在 · 按當時記錄回放"
+],
+"对局编号无效": [
+"Invalid battle ID",
+"戦闘IDが無効です",
+"戰鬥編號無效"
+],
+"上一次回放还在准备": [
+"Previous playback still being prepared",
+"前回の再生を準備中です",
+"上一次回放還在準備"
+],
+"录像读不了，也没有这局的记录": [
+"Replay unreadable, and no log saved",
+"リプレイを読めず、記録もありません",
+"重播檔讀不了，也沒有這場的記錄"
+],
+"本人开的是测试船，不读": [
+"Test ship played: replay not read",
+"テスト艦で出撃のため読み込みません",
+"本人開的是測試船，不讀"
+],
+"找不到这局的录像和记录": [
+"No replay or log for this battle",
+"この戦闘のリプレイも記録もありません",
+"找不到這場的重播檔和記錄"
+],
+"逐秒回放本局。优先读取本机录像，并用当前模型补算胜率曲线和沉没风险。原录像已不在时，按当时的记录回放。不计入历史和战绩。": [
+"Replays this battle second by second. Reads the replay file on this PC first and computes win chance and sinking risk with the current models. If the original replay is missing, the log saved at the time is played instead. Not added to history or stats.",
+"この戦闘を 1 秒単位で再生します。この PC のリプレイを優先して読み込み、現在のモデルで勝率の推移と撃沈リスクを計算します。元のリプレイがない場合は、当時の記録で再生します。戦歴と戦績には追加しません。",
+"逐秒回放本場。優先讀取本機重播檔，並用目前模型補算勝率曲線和沉沒風險。原重播檔已不在時，按當時的記錄回放。不計入歷史和戰績。"
 ]
 }

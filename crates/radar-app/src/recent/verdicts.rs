@@ -24,7 +24,7 @@ impl Tone {
 }
 
 /// A battle's verdict key: its label and tone.
-pub(super) const BATTLE: [(&str, &str, Tone); 31] = [
+pub(super) const BATTLE: [(&str, &str, Tone); 32] = [
     ("miracle", "绝境翻盘", Tone::StrongWin),
     ("turned", "力挽狂澜", Tone::StrongWin),
     ("hard_carry", "海王附体", Tone::StrongWin),
@@ -35,6 +35,7 @@ pub(super) const BATTLE: [(&str, &str, Tone); 31] = [
     ("underdog_feast", "越级吃肉", Tone::Win),
     ("top_bully", "班长炸鱼", Tone::Win),
     ("feast", "吃肉局", Tone::Win),
+    ("support", "支援有功", Tone::Neutral),
     ("carried", "抱大腿", Tone::Win),
     ("easy", "顺风局", Tone::Win),
     ("win", "拿下了", Tone::Win),
@@ -107,6 +108,29 @@ fn room_context(room: Option<TierRoom>) -> Option<String> {
     }
 }
 
+/// Credit only demonstrated outcomes. A spotting result does not certify a radar activation.
+pub fn support_line(b: &Brief) -> Option<String> {
+    use crate::lang::fmt;
+    use radar_core::support::Highlight::*;
+    let s = b.support.as_ref().filter(|s| matches!(b.mode.as_str(), "" | "pvp") && s.notable())?;
+    let parts = s.highlights().map(|h| match h {
+        SpottedDestroyers(n) => fmt("对驱逐侦察伤害 {}", &[&sp(Some(n))]),
+        SpottedFleet(n) => fmt("侦察协助相当于 {}% 舰船血量", &[&format!("{:.0}", n * 100.0)]),
+        HitDestroyers(n) => fmt("对驱逐伤害 {}", &[&sp(Some(n))]),
+        Capture(n) => fmt("占点 {} 分", &[&sp(Some(n))]),
+        Defense(n) => fmt("断占 {} 分", &[&sp(Some(n))]),
+    }).collect::<Vec<_>>();
+    Some(parts.join(" · "))
+}
+
+pub fn reason_tip(b: &Brief) -> String {
+    let why = reason(b);
+    if b.v == "support" && let Some(line) = support_line(b) {
+        return format!("{} {line}", crate::lang::t(&why));
+    }
+    why
+}
+
 /// Why a battle got its verdict: the condition that fired, with its own numbers.
 pub fn reason(b: &Brief) -> String {
     let x = |v: Option<f64>| format!("{:.1}", v.unwrap_or(0.0));
@@ -119,6 +143,8 @@ pub fn reason(b: &Brief) -> String {
     let ctx = room_context(b.room);
     let room_or = |fallback: &str| ctx.clone().unwrap_or_else(|| fallback.to_string());
     let mut text = match b.v.as_str() {
+        "support" if b.win == 1 => format!("本局获胜，基础经验队内第 {rank}。"),
+        "support" => format!("本局落败，基础经验队内第 {rank}。"),
         "miracle" => format!("赢了，4 分钟后胜率最低到 {}，绝境翻盘。", pc(b.pmin)),
         "turned" => format!("赢了，胜率曾跌到 {}，裸经验第 {rank} 硬扛回来。", pc(b.pmin)),
         // user, 2026-12-16: "才区区-46%"
@@ -196,7 +222,7 @@ pub fn reason(b: &Brief) -> String {
         "draw" => "平局。".into(),
         _ => String::new(),
     };
-    if !matches!(b.v.as_str(), "underdog_carry" | "underdog_feast" | "top_bully" | "underdog_tried" | "top_fail" | "underdog_jail" | "draw" | "")
+    if !matches!(b.v.as_str(), "underdog_carry" | "underdog_feast" | "top_bully" | "underdog_tried" | "top_fail" | "underdog_jail" | "support" | "draw" | "")
         && let Some(prefix) = ctx
     {
         text = format!("{prefix}，{text}");

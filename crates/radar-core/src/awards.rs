@@ -1,21 +1,26 @@
 //! The podium of a finished battle: the MVP of each side, and the awards whose threshold somebody reached (user,
-//! 2026-12-22: "锦旗没达到一定阈值就不发"; the thresholds are his "选 中档"). Everything comes from the settlement the log
-//! kept (`research::read`); a log without it has no podium. Lesta's has the experience, the sinkings and the fate of
+//! 2026-12-22: "锦旗没达到一定阈值就不发"; the thresholds are his "选 中档"). A log without a settlement
+//! (`research::read`) has no podium. 幕后功臣 also needs the ship's expected damage. Lesta's has the experience, the sinkings and the fate of
 //! everybody but the other figures of the recorder alone: the MVPs, and the awards of `LESTA` (user, 2026-12-25:
 //! "莱服加mvp和那三种奖").
+use crate::expected::ExpectedMap;
 use crate::review::{Did, Frame};
+use crate::support;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+mod ab02;
+pub use ab02::{Fact, Summary};
+
 /// At most this many pennants a battle, one a player, the rarer award first (user, 2026-12-23: "放宽到 6 面").
 const MOST: usize = 6;
 /// The awards by how seldom each is given, the rarest first.
-const RAREST: [&str; 17] = ["miss", "star", "burst", "underdog", "top_fail", "fires", "spotter", "flak", "steal", "sudden", "turn", "barely", "burnt", "secondary", "tank", "torpedoed", "best"];
+const RAREST: [&str; 18] = ["sail", "miss", "star", "burst", "underdog", "top_fail", "fires", "spotter", "flak", "steal", "sudden", "turn", "barely", "burnt", "secondary", "tank", "torpedoed", "best"];
 /// Those of a Lesta battle: what they go by is in its log for everybody, as far as the client saw it.
 const LESTA: [&str; 3] = ["burst", "barely", "best"];
 /// Awards that do not divide by or compare against `hp_max_result`.
-const NO_HP: [&str; 11] = ["miss", "star", "underdog", "top_fail", "fires", "spotter", "flak", "turn", "secondary", "torpedoed", "best"];
+const NO_HP: [&str; 14] = ["sail", "tank", "sudden", "miss", "star", "underdog", "top_fail", "fires", "spotter", "flak", "turn", "secondary", "torpedoed", "best"];
 /// Hits of one player on one ship within this many milliseconds are one blow.
 const BLOW: i64 = 1500;
 
@@ -45,14 +50,16 @@ pub struct Mvp {
 
 /// One award and who got it. `figures` by kind, the first the one it goes by:
 /// best [dealt over due, base experience, damage where all of it is known],
-/// tank [potential damage, damage taken, blocked per health lost],
+/// tank [potential damage, cumulative damage received, their ratio],
 /// fires [fires, their damage], burnt [fire damage taken, of his health],
 /// barely [lowest health, health left where it is known], torpedoed [hits taken, their damage],
 /// burst [share of the target's health, damage, 1 = it sank],
 /// steal [sunk, his mean share of their health], turn [the winners' lowest chance, dealt after it], flak [planes],
-/// sudden [seconds afloat, damage], miss [hit rate, shots, hits], secondary [damage, of all he dealt],
+/// sail [distance km, base experience, team rank], sudden [seconds afloat, damage], miss [hit rate, shots, hits], secondary [damage, of all he dealt],
 /// star [enemies who hit him, damage taken], spotter [spotting damage, damage],
-/// underdog [dealt over due, base experience, damage], top_fail [dealt over due, damage, base experience].
+/// underdog [dealt over due, base experience, damage], top_fail [dealt over due, damage, base experience],
+/// behind [base experience, team rank, damage, ship expectation], ddspot and dd [sum of destroyer health shares, damage],
+/// defend [capture points removed], cap [capture points].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Award {
     pub kind: &'static str,
@@ -75,6 +82,11 @@ pub struct Awards {
     pub peak: Option<f64>,
     /// Only the awards of `LESTA` were in the running.
     pub partial: bool,
+    /// The settlement may reach the open review before the recorder's /recent row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub personal_support: bool,
+    /// Independent of the award list. Each item has a corresponding settlement value.
+    pub summary: Option<Summary>,
 }
 
 /// A player's figures.
@@ -98,6 +110,9 @@ struct Man {
     /// `ratio` was computed without exact damage (Lesta with `!did.exact`).
     ratio_unsure: bool,
     kills: f64,
+    distance: f64,
+    cap: f64,
+    defend: f64,
     taken: f64,
     potential: f64,
     spotting: Option<f64>,
@@ -148,12 +163,9 @@ fn award(kind: &'static str, men: &[Man], runner: impl Fn(&Man) -> Option<Runner
 
 /// The awards of `kinds`, the rarest first.
 fn given(men: &[Man], low: Option<f64>, kinds: &[&str]) -> Vec<Award> {
-    // full health lost is not needed to have blocked something: a tenth at least, so that nobody divides by nothing
-    let blocked = |m: &Man| m.potential / m.taken.max(m.hp * 0.1);
     let guns = |m: &Man| !m.carrier;
     let mut all: Vec<Award> = [
         award("best", men, |m| m.ratio.map(|r| (r, r >= 2.0, [r, m.xp].into_iter().chain((!m.unsure).then_some(m.damage)).collect()))),
-        award("tank", men, |m| (m.alive && m.potential >= 1e6).then(|| (blocked(m), blocked(m) >= 30.0, vec![m.potential, m.taken, blocked(m)]))).map(|a| Award { next: None, ..a }),
         award("fires", men, |m| Some((m.fires + m.fire * 1e-9, m.fires >= 12.0, vec![m.fires, m.fire]))),
         award("burnt", men, |m| Some((m.burnt, m.burnt >= 0.5 * m.hp, vec![m.burnt, m.burnt / m.hp]))),
         award("barely", men, |m| m.lowest.filter(|l| m.alive && *l < 0.05).map(|l| (-l, true, [l].into_iter().chain(m.left).collect()))),
@@ -166,8 +178,6 @@ fn given(men: &[Man], low: Option<f64>, kinds: &[&str]) -> Vec<Award> {
         .map(|a| Award { next: None, ..a }),
         low.filter(|l| *l < 0.3).and_then(|l| award("turn", men, |m| (m.won && m.after > 0.0).then(|| (m.after, true, vec![l, m.after])))).map(|a| Award { next: None, ..a }),
         award("flak", men, |m| guns(m).then(|| (m.planes, m.planes >= 25.0, vec![m.planes]))),
-        award("sudden", men, |m| (!m.alive && m.life < 210.0 && m.damage < 0.1 * m.hp).then(|| (-m.life, true, vec![m.life, m.damage]))),
-        award("miss", men, |m| (guns(m) && m.shots >= 100.0 && m.hits <= 0.12 * m.shots).then(|| (-m.hits / m.shots, true, vec![m.hits / m.shots, m.shots, m.hits]))),
         award("secondary", men, |m| Some((m.secondary, m.secondary >= 2e4 && m.secondary >= 0.4 * m.damage, vec![m.secondary, m.secondary / m.damage.max(1.0)]))),
         award("star", men, |m| Some((m.by + m.taken * 1e-9, m.by >= 9.0, vec![m.by, m.taken]))),
         award("spotter", men, |m| m.spotting.map(|s| (s, s >= 1.5e5, vec![s, m.damage]))),
@@ -186,10 +196,57 @@ fn given(men: &[Man], low: Option<f64>, kinds: &[&str]) -> Vec<Award> {
     .flatten()
     .collect();
     all.retain(|a| kinds.contains(&a.kind));
+    for kind in ["sail", "tank", "miss", "sudden"] {
+        if kinds.contains(&kind) {
+            all.extend(ab02::contenders(kind, men));
+        }
+    }
     all.sort_by_key(|a| RAREST.iter().position(|k| *k == a.kind));
+    let mut podium = Vec::new();
     let mut had = HashSet::new();
-    all.retain(|a| had.len() < MOST && had.insert(a.account));
-    all
+    // Don't choose among exact ties by seat order when the shelf cannot hold the entire tie.
+    for tied in all.chunk_by(|a, b| a.kind == b.kind) {
+        let need = tied.iter().filter(|a| !had.contains(&a.account)).count();
+        if podium.len() + need <= MOST {
+            podium.extend(tied.iter().filter(|a| had.insert(a.account)).cloned());
+        }
+    }
+    podium
+}
+
+/// Fill open slots only. Pick the outright winner before checking for another medal, never the runner-up.
+fn add_support(given: &mut Vec<Award>, men: &[Man], contributions: &HashMap<i64, support::Support>, expected: &ExpectedMap) {
+    for kind in ["behind", "ddspot", "defend", "cap", "dd"] {
+        if given.len() == MOST {
+            break;
+        }
+        let contenders = men.iter().filter_map(|m| {
+            let s = contributions.get(&m.account)?;
+            let figures = match kind {
+                "behind" if m.team_rank <= 3 && s.notable() => {
+                    let mean = expected.get(&s.ship.to_string())?.damage;
+                    if !mean.is_finite() || mean <= m.damage {
+                        return None;
+                    }
+                    vec![m.xp, m.team_rank as f64, m.damage, mean]
+                }
+                "ddspot" if s.ddspot >= support::DDSPOT => vec![s.ddspot, s.dd_spotting],
+                "defend" if s.defend >= support::DEFEND => vec![s.defend],
+                "cap" if s.cap >= support::CAP => vec![s.cap],
+                "dd" if s.dd >= support::DD => vec![s.dd, s.dd_damage],
+                _ => return None,
+            };
+            Some((m, s.order, figures))
+        });
+        let winner = contenders.max_by(|(a, i, x), (b, j, y)| {
+            x[0].total_cmp(&y[0]).then(a.xp.total_cmp(&b.xp)).then(j.cmp(i))
+        });
+        if let Some((m, _, figures)) = winner {
+            if !given.iter().any(|g| g.account == m.account) {
+                given.push(Award { kind, account: m.account, ally: m.ally, figures, next: None });
+            }
+        }
+    }
 }
 
 fn mvps(men: &[Man], drawn: bool) -> Vec<Mvp> {
@@ -226,17 +283,26 @@ fn mood(won: Option<bool>, curve: &[(f64, f64)], left: [usize; 2]) -> Option<&'s
 /// The podium of the battle `log` is of; None when the log has no settlement, and of a clan battle, whose whole side
 /// gets the same experience.
 pub fn of(log: &[u8]) -> Option<Awards> {
+    with_expected(log, &ExpectedMap::new())
+}
+
+/// A missing expectation skips only this ship's candidacy for 幕后功臣.
+pub fn with_expected(log: &[u8], expected: &ExpectedMap) -> Option<Awards> {
     let mut lines = log.split(|b| *b == b'\n');
     let head: Value = serde_json::from_slice(lines.next()?).ok()?;
     if head["battle"]["mode"] == "clan" {
         return None;
     }
     let r = crate::research::read(log)?;
-    let lesta = match r["quality"]["schema_layout"].as_str()?.split_once('-')?.0 {
-        "wg" => false,
-        "lesta" => true,
-        _ => return None,
-    };
+    if !crate::research::verify_settlement(&head, &r) {
+        return None;
+    }
+    let layout_str = r["quality"]["schema_layout"].as_str()?;
+    let (lesta, major, _, _) = crate::research::parse_schema_layout(layout_str)?;
+    // 14.x WG results have no potential damage: not enough to judge by
+    if !lesta && major < 15 {
+        return None;
+    }
     let mut kinds: &[&str] = if lesta { &LESTA } else { &RAREST };
     // Lesta's are the recorder's alone, and nothing `LESTA` goes by
     let none = Vec::new();
@@ -282,16 +348,13 @@ pub fn of(log: &[u8]) -> Option<Awards> {
     let mut seen_accounts = HashSet::new();
     let mut seats = HashMap::new();
     let mut men = Vec::new();
-    for p in r["results"]["players"].as_array()? {
+    let players = r["results"]["players"].as_array()?;
+    for p in players {
         let account = p["account_id"].as_i64()?;
         if account <= 0 || !seen_accounts.insert(account) {
             continue;
         }
         let Some(&(ally, carrier, tier)) = cast.get(&account) else { continue };
-        if !lesta {
-            // 14.x results have no potential damage: not enough to judge by
-            p["agro_art"].as_f64()?;
-        }
         let hp = p["hp_max_result"].as_f64().filter(|hp| hp.is_finite() && *hp >= 1.0);
         if hp.is_none() {
             // missing or invalid health column: drop every award that divides by or compares against ship HP
@@ -322,8 +385,11 @@ pub fn of(log: &[u8]) -> Option<Awards> {
             unsure: lesta && own_damage.is_none() && !live_exact,
             ratio_unsure: lesta && !live_exact,
             kills: num(&p["kills"]),
+            distance: num(&p["distance"]),
+            cap: num(&p["cp_capture_points"]),
+            defend: num(&p["cp_dropped_points"]),
             taken: num(&p["received_damage"]),
-            potential: ["agro_art", "agro_tpd", "agro_air", "agro_dbomb"].iter().map(|k| num(&p[*k])).sum(),
+            potential: crate::research::wg_potential_from_label(Some(layout_str), p).complete().unwrap_or(0.0),
             spotting: (!lesta || recorder == Some(account)).then(|| p["spotting"].as_f64().filter(|s| s.is_finite() && *s >= 0.0)).flatten(),
             fires: num(&p["fires"]),
             shots: sum(&p["shots_main"]),
@@ -429,13 +495,44 @@ pub fn of(log: &[u8]) -> Option<Awards> {
             }
         }
     }
+    let complete = men.len() == players.len() && men.len() == cast.len()
+        && ["allies", "enemies"].iter().map(|side| head["battle"][side]["players"].as_array().map_or(0, Vec::len)).sum::<usize>() == men.len()
+        && men.iter().all(|m| m.won == (Some(m.ally) == won) || winner < 0);
+    let kills_checked = r["quality"]["interaction_check"]["kills"] == true;
+    let eligible: Vec<_> = kinds.iter().copied().filter(|k| !matches!(*k, "sail" | "tank" | "miss" | "sudden")
+        || (complete && ab02::complete(k, players, kills_checked))).collect();
+    let mut given = given(&men, low, &eligible);
+    let summary = (winner == -1 || won.is_some()).then(|| {
+        let reversal = won.filter(|_| complete).map_or(0, |w| ab02::reversal(&frames, &men, w));
+        let facts = recorder.and_then(|id| {
+            if self_bad || self_id.is_some_and(|own| own != id) || won.is_none() {
+                return None;
+            }
+            let me = men.iter().find(|m| m.account == id && m.ally)?;
+            let mut mine = players.iter().filter(|p| p["account_id"].as_i64() == Some(id));
+            let p = mine.next()?;
+            if mine.next().is_some() {
+                return None;
+            }
+            let rank = (complete && players.iter().all(|x| x["raw_exp"].as_f64().is_some_and(|v| v >= 0.0))).then_some(me.team_rank);
+            Some(ab02::facts(p, rank, r["quality"]["interaction_check"]["kills"] != false))
+        }).unwrap_or_default();
+        Summary { won, reversal, facts }
+    });
+    let contributions = support::contributions(&head, &r);
+    let personal_support = crate::history::battle_owner(&head["battle"]).0.and_then(|id| contributions.get(&id)).is_some_and(support::Support::notable);
+    if !contributions.is_empty() {
+        add_support(&mut given, &men, &contributions, expected);
+    }
     let afloat = |ally: bool| men.iter().filter(|m| m.ally == ally && m.alive).count();
     Some(Awards {
         mvp: mvps(&men, winner < 0),
-        given: given(&men, low, kinds),
+        given,
         mood: if winner < 0 { Some("draw") } else { won.and_then(|w| mood(Some(w), &curve, [afloat(true), afloat(false)])) },
         peak: curve.iter().map(|c| c.1).max_by(f64::total_cmp),
         partial: lesta,
+        personal_support,
+        summary,
     })
 }
 
@@ -459,7 +556,7 @@ mod tests {
         // just short of it, then just there
         let cases: [Case; 16] = [
             ("best", |m| m.ratio = Some(1.99), |m| m.ratio = Some(2.0)),
-            ("tank", |m| m.potential = 890_000.0, |m| (m.potential, m.taken) = (1e6, 33_000.0)),
+            ("tank", |m| m.potential = 1_499_999.0, |m| (m.potential, m.taken) = (1_500_000.0, 37_500.0)),
             ("fires", |m| m.fires = 11.0, |m| m.fires = 12.0),
             ("burnt", |m| m.burnt = 24_999.0, |m| m.burnt = 25_000.0),
             ("barely", |m| m.lowest = Some(0.05), |m| m.lowest = Some(0.049)),
@@ -467,8 +564,8 @@ mod tests {
             ("burst", |m| m.blow = Some((0.69, 1.0, true)), |m| m.blow = Some((0.7, 1.0, false))),
             ("steal", |m| (m.kills, m.shares) = (2.0, vec![0.1, 0.22]), |m| (m.kills, m.shares) = (2.0, vec![0.1, 0.19])),
             ("flak", |m| m.planes = 24.0, |m| m.planes = 25.0),
-            ("sudden", |m| (m.alive, m.life, m.damage) = (false, 210.0, 0.0), |m| (m.alive, m.life, m.damage) = (false, 209.0, 4_999.0)),
-            ("miss", |m| m.hits = 13.0, |m| m.hits = 12.0),
+            ("sudden", |m| (m.alive, m.life, m.damage, m.team_rank, m.spotting) = (false, 300.0, 10_000.0, 10, Some(0.0)), |m| m.damage = 9_999.0),
+            ("miss", |m| (m.shots, m.hits) = (199.0, 1.0), |m| m.shots = 200.0),
             ("secondary", |m| m.secondary = 19_999.0, |m| m.secondary = 20_000.0),
             ("star", |m| m.by = 8.0, |m| m.by = 9.0),
             ("spotter", |m| m.spotting = Some(149_999.0), |m| m.spotting = Some(150_000.0)),
@@ -535,6 +632,38 @@ mod tests {
     }
 
     #[test]
+    fn ab02_ties_do_not_depend_on_roster_order_and_protected_players_do_not_yield_their_title() {
+        let mut m = men();
+        for p in &mut m[..2] { (p.shots, p.hits) = (200.0, 10.0); }
+        assert_eq!(kinds(&m, None), [("miss", 1), ("miss", 2)]);
+        (m[1].shots, m[1].hits) = (400.0, 20.0);
+        assert_eq!(kinds(&m, None), [("miss", 2)]);
+        m[0].potential = 1_500_000.0;
+        m[0].taken = 37_500.0;
+        m[2].potential = 2_000_000.0;
+        m[2].taken = 50_000.0;
+        assert_eq!(kinds(&m, None), [("miss", 2), ("tank", 3)]);
+        (m[3].distance, m[3].team_rank, m[4].distance, m[4].team_rank) = (76.0, 3, 70.0, 4);
+        assert!(!kinds(&m, None).iter().any(|(k, _)| *k == "sail"));
+        for p in &mut m[5..7] {
+            (p.alive, p.life, p.damage, p.team_rank, p.spotting) = (false, 300.0, 9_999.0, 10, Some(9_999.0));
+        }
+        m[6].damage = 8_000.0;
+        let sudden = |m: &[Man]| kinds(m, None).into_iter().find(|(k, _)| *k == "sudden").map(|(_, id)| id);
+        assert_eq!(sudden(&m), Some(7));
+        m[5].team_rank = 9;
+        let exempt: [fn(&mut Man); 8] = [
+            |p| p.spotting = Some(10_000.0), |p| p.cap = 1.0, |p| p.defend = 1.0, |p| p.kills = 1.0,
+            |p| p.team_rank = 9, |p| p.life = 0.0, |p| p.life = 301.0, |p| p.damage = 10_000.0,
+        ];
+        for protect in exempt {
+            let mut p = Man { alive: false, life: 300.0, damage: 9_999.0, team_rank: 10, spotting: Some(0.0), ..Default::default() };
+            protect(&mut p);
+            assert_eq!(sudden(&[p]), None);
+        }
+    }
+
+    #[test]
     fn six_pennants_at_most_one_a_player_the_rarer_first() {
         let mut m = men();
         (m[0].ratio, m[0].fires, m[1].fires, m[2].torpedoes, m[3].by, m[4].burnt) = (Some(3.0), 20.0, 13.0, 9.0, 10.0, 40_000.0);
@@ -595,7 +724,7 @@ mod tests {
         let player = |(n, xp, kills): (i64, f64, i64)| {
             let mut p = json!({ "account_id": n, "seat_id": n * 10, "team_id": i64::from(n > 2), "alive": n < 3, "life_sec": 700.0, "kills": kills, "raw_exp": xp, "hp_max_result": 50_000 });
             if !lesta || n == 1 {
-                let all = json!({ "damage": 60_000, "spotting": 160_000, "shots_main": [200, 0, 0], "hits_main": [10, 0, 0] });
+                let all = json!({ "damage": 60_000, "spotting": 160_000, "shots_main": [200, 0, 0], "hits_main": [if n == 1 { 10 } else { 40 }, 0, 0] });
                 p.as_object_mut().unwrap().extend(all.as_object().unwrap().clone());
             }
             if !lesta {
@@ -614,6 +743,171 @@ mod tests {
         let end = json!({ "clock": 700.0, "live": { "settled": true, "players": [live(1, 60_000.0, true, 1.0), live(2, 50_000.0, !lesta, 1.4), live(3, 40_000.0, true, 1.0), live(4, 90_000.0, !lesta, 2.1)] },
             "research_labels": labels.to_string() });
         [head, json!({ "clock": 60.0, "live": { "sec": 60, "p": 0.6, "players": [] } }), end].map(|l| l.to_string()).join("\n").into_bytes()
+    }
+
+    /// The losing side has all five achievements. 6 precedes 5 in the roster but not the settlement.
+    fn support_head() -> Value {
+        let seat = |n: i64| json!({ "account_id": n.to_string(), "ship": {
+            "id": n.to_string(), "kind": if n == 7 || n == 8 { "Destroyer" } else { "Cruiser" }, "tier": 10 } });
+        let allies = [1, 2, 3, 4, 6, 5].map(seat);
+        let enemies = [7, 8, 9, 10, 11, 12].map(seat);
+        let players: Vec<_> = (1..=12).map(|n| json!({
+            "account_id": n, "ship_id": n, "team_id": i64::from(n > 6), "alive": true, "life_sec": 700,
+            "hp_max_result": if n == 7 { 20_000 } else { 25_000 }, "agro_art": 0,
+            "damage": match n { 1 => 22_500, 2 => 10_000, _ => 0 }, "spotting": if n == 3 { 10_000 } else { 0 },
+            "raw_exp": match n { 1 => 1_500, 2 => 1_000, 3 => 1_200, _ => 900 },
+            "cp_capture_points": match n { 2 => 60, 5 | 6 => 120, _ => 0 },
+            "cp_dropped_points": match n { 2 => 40, 4 => 80, _ => 0 }
+        })).collect();
+        json!({
+            "battle": { "mode": "pvp", "allies": { "players": allies }, "enemies": { "players": enemies } },
+            "research": { "battle_meta": { "schema_version": 1 }, "quality": {}, "labels": {
+                "battle_meta": {}, "schema_layout": "wg-15.11-550",
+                "results": { "result_source": "commonList", "winner_team": 1, "players": players },
+                "interaction_check": { "attacker": true, "victim": true, "kills": true },
+                "interactions": [
+                    { "source_account": 1, "target_account": 7, "damage_total": 10_000, "spotting": 0 },
+                    { "source_account": 1, "target_account": 8, "damage_total": 12_500, "spotting": 0 },
+                    { "source_account": 2, "target_account": 9, "damage_total": 10_000, "spotting": 0 },
+                    { "source_account": 3, "target_account": 7, "damage_total": 0, "spotting": 10_000 }
+                ] } }
+        })
+    }
+
+    fn support_log(head: &Value) -> Vec<u8> {
+        let last = json!({ "live": { "settled": true, "players": [] } });
+        format!("{head}\n{last}").into_bytes()
+    }
+
+    #[test]
+    fn ab02_awards_compare_the_whole_field_before_applying_protection() {
+        let podium = |h: &Value| of(&support_log(h)).unwrap().given.into_iter()
+            .filter(|a| ["tank", "miss", "sail", "sudden"].contains(&a.kind))
+            .map(|a| (a.kind, a.account)).collect::<Vec<_>>();
+        let mut h = support_head();
+        fn rows(h: &mut Value) -> &mut Value { h.pointer_mut("/research/labels/results/players").unwrap() }
+        for p in rows(&mut h).as_array_mut().unwrap() {
+            p["distance"] = json!(40);
+            p["shots_main"] = json!([0, 0, 0]);
+            p["hits_main"] = json!([0, 0, 0]);
+            p["received_damage"] = json!(10000);
+            for key in ["kills", "agro_air", "agro_dbomb", "agro_tpd"] {
+                p[key] = json!(0);
+            }
+        }
+        let ps = rows(&mut h);
+        ps[6]["alive"] = json!(false);
+        ps[6]["agro_art"] = json!(1_500_000);
+        ps[6]["received_damage"] = json!(37_500);
+        ps[7]["shots_main"] = json!([200, 0, 0]);
+        ps[7]["hits_main"] = json!([19, 0, 0]);
+        ps[8]["distance"] = json!(70.0);
+        ps[8]["raw_exp"] = json!(699);
+        assert_eq!(podium(&h), [("sail", 9), ("miss", 8), ("tank", 7)]);
+        let ps = rows(&mut h);
+        ps[7]["hits_main"] = json!([20, 0, 0]);
+        ps[6]["received_damage"] = json!(0);
+        ps[9]["distance"] = json!(71);
+        ps[9]["raw_exp"] = json!(700);
+        assert!(podium(&h).is_empty());
+        rows(&mut h)[9]["distance"] = Value::Null;
+        assert!(podium(&h).is_empty());
+    }
+
+    #[test]
+    fn ab02_summary_uses_the_recorder_not_the_award_winner() {
+        let mut h = support_head();
+        h["battle"]["allies"]["players"][1]["is_self"] = true.into();
+        let summary = |h: &Value| of(&support_log(h)).unwrap().summary.unwrap();
+        assert_eq!(summary(&h), Summary { won: Some(false), reversal: 0, facts: vec![Fact::Rank(3), Fact::Cap(60.0), Fact::Defend(40.0)] });
+        h["battle"]["allies"]["players"][0]["is_self"] = true.into();
+        assert!(summary(&h).facts.is_empty());
+        h["research"]["labels"]["results"]["winner_team"] = (-1).into();
+        assert_eq!(summary(&h), Summary { won: None, reversal: 0, facts: Vec::new() });
+    }
+
+    #[test]
+    fn support_medals_use_the_medium_thresholds_even_on_a_loss() {
+        let log = support_log(&support_head());
+        let table = |damage| HashMap::from([("2".to_string(), crate::expected::Expected { damage, frags: 1.0, win_rate: 50.0 })]);
+        let given = with_expected(&log, &table(10_001.0)).unwrap().given;
+        assert_eq!(given.iter().map(|g| (g.kind, g.account, g.figures.clone())).collect::<Vec<_>>(), [
+            ("behind", 2, vec![1_000.0, 3.0, 10_000.0, 10_001.0]),
+            ("ddspot", 3, vec![0.5, 10_000.0]),
+            ("defend", 4, vec![80.0]),
+            ("cap", 6, vec![120.0]),
+            ("dd", 1, vec![1.0, 22_500.0]),
+        ]);
+        assert!(given.iter().all(|g| g.next.is_none()));
+        assert_eq!(of(&log).unwrap().given, &given[1..]);
+        assert_eq!(with_expected(&log, &table(10_000.0)).unwrap().given, &given[1..]);
+    }
+
+    #[test]
+    fn support_medals_require_verified_random_battle_results_and_do_not_round_up() {
+        let awards = |head: &Value| of(&support_log(head)).unwrap().given;
+        let mut head = support_head();
+        head["battle"]["mode"] = json!("ranked");
+        assert!(awards(&head).is_empty());
+        head["battle"]["mode"] = json!("pvp");
+        head["research"]["labels"]["interaction_check"]["victim"] = json!(false);
+        assert!(awards(&head).is_empty());
+        let mut head = support_head();
+        let labels = &mut head["research"]["labels"];
+        labels["interactions"][0]["damage_total"] = json!(9_999);
+        labels["interactions"][3]["spotting"] = json!(9_999);
+        let players = &mut labels["results"]["players"];
+        players[0]["damage"] = json!(22_499);
+        players[2]["spotting"] = json!(9_999);
+        players[3]["cp_dropped_points"] = json!(79);
+        players[4]["cp_capture_points"] = json!(119);
+        players[5]["cp_capture_points"] = json!(119);
+        assert!(awards(&head).is_empty());
+    }
+
+    #[test]
+    fn support_medals_compare_cumulative_shares_without_order_noise() {
+        let mut head = support_head();
+        head["battle"]["enemies"]["players"][2]["ship"]["kind"] = json!("Destroyer");
+        let labels = &mut head["research"]["labels"];
+        labels["results"]["players"][0]["damage"] = json!(20_000);
+        labels["results"]["players"][7]["hp_max_result"] = json!(20_000);
+        labels["results"]["players"][8]["hp_max_result"] = json!(20_000);
+        labels["interactions"][0]["damage_total"] = json!(4_000);
+        labels["interactions"][1]["damage_total"] = json!(14_000);
+        labels["interactions"].as_array_mut().unwrap().push(json!({"source_account":1, "target_account":9, "damage_total":2000, "spotting":0}));
+        let hunter = |h: &Value| of(&support_log(h)).unwrap().given.into_iter().find(|a| a.kind == "dd").map(|a| a.figures);
+        assert_eq!(hunter(&head), Some(vec![1.0, 20_000.0]));
+        head["research"]["labels"]["interactions"].as_array_mut().unwrap().reverse();
+        assert_eq!(hunter(&head), Some(vec![1.0, 20_000.0]));
+    }
+
+    #[test]
+    fn support_medals_break_ties_by_xp_but_never_displace_or_fall_through() {
+        let medals = |head: &Value| of(&support_log(head)).unwrap().given.into_iter().map(|a| (a.kind, a.account)).collect::<Vec<_>>();
+        let mut head = support_head();
+        head["research"]["labels"]["results"]["players"][4]["raw_exp"] = json!(901);
+        assert_eq!(medals(&head), [("ddspot", 3), ("defend", 4), ("cap", 5), ("dd", 1)]);
+        head["research"]["labels"]["results"]["players"][4]["fires"] = json!(12);
+        // 5 already got a medal, so the capture medal must not fall to 6.
+        assert_eq!(medals(&head), [("fires", 5), ("ddspot", 3), ("defend", 4), ("dd", 1)]);
+        head["battle"]["allies"]["players"][1]["is_self"] = json!(true);
+        let players = &mut head["research"]["labels"]["results"]["players"];
+        players[6]["planes_killed"] = json!([25]);
+        for p in players.as_array_mut().unwrap() {
+            p["shots_main"] = json!([0, 0, 0]);
+            p["hits_main"] = json!([0, 0, 0]);
+            p["received_damage"] = json!(25_000);
+            for key in ["agro_tpd", "agro_air", "agro_dbomb"] { p[key] = json!(0); }
+        }
+        players[7]["shots_main"] = json!([200, 0, 0]);
+        players[7]["hits_main"] = json!([10, 0, 0]);
+        players[8]["agro_art"] = json!(1_500_000);
+        players[9]["alive"] = json!(false);
+        players[9]["life_sec"] = json!(100);
+        assert!(of(&support_log(&head)).unwrap().personal_support);
+        // A six-player side cannot have anyone outside its top nine.
+        assert_eq!(medals(&head), [("miss", 8), ("fires", 5), ("flak", 7), ("tank", 9), ("ddspot", 3), ("defend", 4)]);
     }
 
     #[test]
@@ -705,14 +999,14 @@ mod tests {
             assert_eq!(a.mvp.len(), 2, "bad={bad}");
             assert_eq!(a.given.iter().map(|g| g.kind).collect::<Vec<_>>(), ["best"], "bad={bad}");
 
-            // WG also drops all six HP-dependent awards instead of silently clamping hp to 1.0
+            // WG also drops the HP-dependent awards instead of silently clamping hp to 1.0.
             let wg = edit_log("wg-15.11-550", "pvp", |_, seen, _, labels| {
                 labels["results"]["players"][2]["hp_max_result"] = bad.clone();
                 seen["combat_events"]["damage"] = json!([[300, 300_000, 1, 20, 30, 1]]);
             });
             let w = of(&wg).unwrap();
             assert_eq!(w.mvp.len(), 2, "wg bad={bad}");
-            assert!(!w.given.iter().any(|g| ["tank", "burnt", "barely", "burst", "steal", "sudden"].contains(&g.kind)), "wg bad={bad}: {:?}", w.given);
+            assert!(!w.given.iter().any(|g| ["burnt", "barely", "burst", "steal"].contains(&g.kind)), "wg bad={bad}: {:?}", w.given);
             assert!(w.given.iter().any(|g| g.kind == "miss"), "wg bad={bad}: {:?}", w.given);
         }
         // an unmapped player (not in cast) with bad hp_max_result does not degrade Lesta health awards
@@ -917,5 +1211,79 @@ mod tests {
             let a = of(&std::fs::read(f.path()).unwrap());
             println!("AWARDS {}", serde_json::json!({ "f": f.file_name().to_string_lossy(), "a": a }));
         }
+    }
+
+    #[test]
+    fn postmatch_potential_control_matches_wg_1746177_and_1695600_and_isolates_missing_field() {
+        // 1) Controlled WG settlement preserving recorder's 4 agro values => 1746177 & 1695600 on tank award.
+        for expected in [1_746_177_i64, 1_695_600_i64] {
+            let bytes = edit_log("wg-15.11-550", "pvp", |_, _, _, labels| {
+                labels["interactions"] = json!([]);
+                let ps = labels["results"]["players"].as_array_mut().unwrap();
+                for p in ps {
+                    for k in ["kills", "fires", "spotting", "damage", "cp_capture_points", "cp_dropped_points"] {
+                        p[k] = json!(0);
+                    }
+                    p["planes_killed"] = json!([0, 0]);
+                    p["shots_main"] = json!([0, 0, 0]);
+                    p["hits_main"] = json!([0, 0, 0]);
+                    p["life_sec"] = json!(600);
+                    if p["account_id"] == 1 {
+                        p["alive"] = json!(true);
+                        p["received_damage"] = json!(10_000);
+                        p["agro_art"] = json!(expected - 166_527);
+                        p["agro_tpd"] = json!(141_573);
+                        p["agro_air"] = json!(24_954);
+                        p["agro_dbomb"] = json!(0);
+                    } else {
+                        p["received_damage"] = json!(10_000);
+                        for k in ["agro_art", "agro_tpd", "agro_air", "agro_dbomb"] {
+                            p[k] = json!(0);
+                        }
+                    }
+                }
+            });
+            let a = of(&bytes).unwrap();
+            let tank = a.given.iter().find(|g| g.kind == "tank").expect("tank award must be granted");
+            assert_eq!((tank.account, tank.figures[0].round() as i64), (1, expected));
+        }
+
+        // 2) Missing 1 of 4 agro_* fields: blocks `tank` award without dropping MVP or independent awards (`spotter`, `fires`).
+        let partial = edit_log("wg-15.11-550", "pvp", |_, _, _, labels| {
+            let ps = labels["results"]["players"].as_array_mut().unwrap();
+            for p in ps.iter_mut() {
+                p["received_damage"] = json!(10_000);
+                p["agro_art"] = json!(0);
+                p["agro_tpd"] = json!(0);
+                p["agro_air"] = json!(0);
+                p["agro_dbomb"] = json!(0);
+            }
+            ps[0]["agro_art"] = json!(3_456_789);
+            ps[0]["agro_dbomb"] = Value::Null;
+            ps[2]["spotting"] = json!(180_000);
+        });
+        let a_partial = of(&partial).expect("missing potential on 1 field must NOT discard entire podium");
+        assert!(!a_partial.mvp.is_empty());
+        assert!(a_partial.given.iter().any(|g| g.kind == "spotter"));
+        assert!(!a_partial.given.iter().any(|g| g.kind == "tank"), "partial potential must not win tank: {:?}", a_partial.given);
+
+        // 3) Invalid agro value also blocks `tank` without dropping podium.
+        let invalid = edit_log("wg-15.11-550", "pvp", |_, _, _, labels| {
+            let ps = labels["results"]["players"].as_array_mut().unwrap();
+            for p in ps.iter_mut() {
+                p["received_damage"] = json!(10_000);
+                p["agro_art"] = json!(0);
+                p["agro_tpd"] = json!(0);
+                p["agro_air"] = json!(0);
+                p["agro_dbomb"] = json!(0);
+            }
+            ps[0]["agro_art"] = json!(-100);
+        });
+        let a_inv = of(&invalid).expect("invalid agro must not discard entire podium");
+        assert!(!a_inv.given.iter().any(|g| g.kind == "tank"));
+
+        // 4) Unsupported version (`wg-14.5-485`, `wg-15.12-550`) rejected.
+        assert_eq!(of(&log("wg-14.5-485", "pvp")), None);
+        assert_eq!(of(&log("wg-15.12-550", "pvp")), None);
     }
 }
