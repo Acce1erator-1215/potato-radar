@@ -1179,11 +1179,15 @@ fn log_file(log_dir: &Path, id: &str) -> PathBuf {
 
 /// The log at `file` (`log_file`) as `serve` wrote it, also when only the packed one is left. While both are there
 /// the .jsonl is the whole one: the packed file replaces it only once it is known to hold the same.
-pub(crate) fn read_file(file: &Path) -> Option<Vec<u8>> {
-    std::fs::read(file).ok().or_else(|| {
-        let packed = file.with_extension("pack");
-        log_pack::unpack(&std::fs::read(&packed).ok()?).map_err(|e| eprintln!("{}: {e:#}", packed.display())).ok()
-    })
+/// An unreadable file should be tried again. A readable but invalid pack can wait for a new revision.
+pub(crate) fn read_file(file: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let packed = file.with_extension("pack");
+            Ok(log_pack::unpack(&std::fs::read(&packed)?).map_err(|e| eprintln!("{}: {e:#}", packed.display())).ok())
+        }
+        read => read.map(Some),
+    }
 }
 
 /// Every line of a log that is JSON, last first.
