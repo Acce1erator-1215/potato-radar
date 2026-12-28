@@ -392,11 +392,15 @@ impl Store {
         let mut known: HashSet<String> = self.rows.iter().map(|r| r.id.clone()).collect();
         let new: Vec<Row> = rows.into_iter().filter(|r| crate::history::is_id(&r.id) && known.insert(r.id.clone())).collect();
         let ids: Vec<String> = new.iter().map(|r| r.id.clone()).collect();
-        // as `sync` counts them: rows a failed save leaves in memory are written by the next one
-        self.unsaved += new.len();
-        self.rows.extend(new);
-        if self.unsaved > 0 {
-            self.save()?;
+        if !new.is_empty() || self.unsaved > 0 {
+            self.rows.extend(new);
+            // Failed imports can be retried from the zip. Do not let a later, unrelated replay sync
+            // silently publish those rows. Keep any unsaved rows from the sync itself.
+            if let Err(e) = self.save() {
+                let added: HashSet<_> = ids.iter().map(String::as_str).collect();
+                self.rows.retain(|r| !added.contains(r.id.as_str()));
+                return Err(e);
+            }
             self.unsaved = 0;
         }
         Ok(ids)
@@ -597,6 +601,28 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         assert_eq!(sync().unwrap(), 1);
         assert_eq!(Store::open(path).rows().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_backup_merge_keeps_only_the_replay_rows_for_retry() {
+        let dir = temp("merge-retry");
+        let path = dir.join("recent.jsonl");
+        let mut store = Store::open(path.clone());
+        std::fs::write(dir.join("20261212_031000_x.wowsreplay"), "done").unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let read = |_: &Path| Ok((arena("15,11,0,1"), Some(packet(1, 0, vec![player(1, 0, 0, true, 700.0)]))));
+        assert!(store.sync_with(std::slice::from_ref(&dir), &dir, &read).is_err());
+        let pending = store.rows()[0].clone();
+        let mut imported = pending.clone();
+        imported.id = "20261211_010000".into(); // sorts before the pending row
+        assert!(store.merge(vec![pending.clone(), imported.clone()]).is_err());
+        assert_eq!(store.rows(), std::slice::from_ref(&pending));
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(store.sync_with(&[], &dir, &read).unwrap(), 1);
+        assert_eq!(Store::open(path.clone()).rows(), &[pending]);
+        assert_eq!(store.merge(vec![imported]).unwrap(), ["20261211_010000"]);
+        assert_eq!(Store::open(path).rows(), store.rows());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

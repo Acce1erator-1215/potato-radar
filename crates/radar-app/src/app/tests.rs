@@ -612,6 +612,8 @@ fn the_backup_rows_word_what_the_server_said() {
     assert_eq!(note(true, json!({ "battles": 0, "other": true })), "对局都已有，补上了其余记录");
     assert_eq!(note(true, json!({ "battles": 0, "other": false })), "没有新东西，什么都没动");
     assert_eq!(note(true, json!({ "error": "不是海猴通鉴的备份" })), "没导入成：不是海猴通鉴的备份");
+    let partial = "已导入部分记录，可重新导入补齐（近期战绩没存上）";
+    assert_eq!(note(true, json!({ "partial": true, "battles": 1, "error": partial })), partial);
     assert_eq!(backup_note(false, None), "没导出成：后台没有回应");
     // what the thread brings back lands on its row; a click in the tests opens no dialog and asks nothing
     let mut r = radar(1000.0);

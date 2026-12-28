@@ -570,6 +570,9 @@ pub(super) fn backup_note(import: bool, answer: Option<serde_json::Value>) -> St
     let did = if import { "导入" } else { "导出" };
     let Some(v) = answer else { return format!("没{did}成：后台没有回应") };
     if let Some(why) = v["error"].as_str() {
+        if import && v["partial"] == true {
+            return why.to_owned();
+        }
         return format!("没{did}成：{why}");
     }
     let battles = v["battles"].as_u64().unwrap_or(0);

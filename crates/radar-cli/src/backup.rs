@@ -36,6 +36,48 @@ pub(crate) struct Backup {
     busy: Mutex<()>,
 }
 
+/// Count only completed writes. If a disk error occurs after publication starts, a retry merges
+/// what is left. Replacing files with old copies could undo edits made meanwhile by the game or UI.
+#[derive(Default)]
+struct Imported {
+    battles: BTreeSet<String>,
+    logs: usize,
+    rows: usize,
+    results: usize,
+    seen: usize,
+    notes: usize,
+    notes_changed: bool,
+    personal: usize,
+    ui: bool,
+}
+
+impl Imported {
+    fn other(&self) -> bool {
+        self.results + self.seen + self.personal > 0 || self.notes_changed || self.ui
+    }
+
+    fn report(&self) -> Value {
+        json!({ "battles": self.battles.len(), "logs": self.logs, "rows": self.rows, "results": self.results,
+                "seen": self.seen, "notes": self.notes, "personal": self.personal, "ui": self.ui, "other": self.other() })
+    }
+}
+
+/// A checked zip entry, kept beside the destination until every required entry has passed its CRC.
+/// Keep only paths in memory, and remove the temporary names on early returns too.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = radar_core::own::remove_file(&self.0);
+    }
+}
+
+impl Staged {
+    fn read(&self) -> Result<Vec<u8>> {
+        read_own(&self.0).context("导入临时文件读不了")
+    }
+}
+
 /// Whether a `hard_link` error means the filesystem does not support hard links.
 /// On Windows FAT32/exFAT/network shares `CreateHardLinkW` yields `ERROR_INVALID_FUNCTION` (1)
 /// or `ERROR_NOT_SUPPORTED` (50), both mapped to `ErrorKind::Uncategorized` by Rust std.
@@ -63,9 +105,16 @@ impl Backup {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return json!({ "error": "上一次还没做完" }).to_string(),
         };
-        let done = if import { self.import(zip) } else { self.export(zip, at) };
+        let mut added = Imported::default();
+        let done = if import { self.import(zip, &mut added).map(|()| added.report()) } else { self.export(zip, at) };
         done.unwrap_or_else(|e| {
             eprintln!("{}没成 {}: {e:#}", if import { "导入" } else { "导出" }, zip.display());
+            if !added.battles.is_empty() || added.other() {
+                let mut report = added.report();
+                report["partial"] = json!(true);
+                report["error"] = json!(format!("已导入部分记录，可重新导入补齐（{e}）"));
+                return report;
+            }
             json!({ "error": e.to_string() }) // the outermost reason, which is worded for the user
         })
         .to_string()
@@ -133,9 +182,8 @@ impl Backup {
         Ok(json!({ "battles": battles.len(), "files": files, "bytes": std::fs::metadata(zip)?.len() }))
     }
 
-    /// it is, so taking the same zip in twice changes nothing the second time. `{battles, logs, rows, results, seen,
-    /// notes, personal, ui, other}`: how much came in, `battles` being the battles new to 历史 or 战绩.
-    fn import(&self, zip: &Path) -> Result<Value> {
+    /// Taking the same zip in twice changes nothing the second time. `battles` counts those new to 历史 or 战绩.
+    fn import(&self, zip: &Path, added: &mut Imported) -> Result<()> {
         let mut zip = std::fs::File::open(zip).context("打不开这个文件").and_then(|f| Archive::open(f).context("不是 zip 文件"))?;
         let names = zip.names();
         let known = |n: &str| [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].contains(&n) || account(n).is_some() || is_log(n);
@@ -147,7 +195,6 @@ impl Backup {
             bail!("不是海猴通鉴的备份");
         }
         let mut read = |name: &str| zip.read(name).with_context(|| format!("备份里的 {name} 坏了"));
-        let mut battles = BTreeSet::new();
 
         // An id is a local timestamp. A different recording account rules out the whole
         // battle, including observations and openings that carry no owner.
@@ -195,7 +242,7 @@ impl Backup {
 
         // If both sides already have logs and their rows agreed, don't decompress them again.
         // Otherwise a log can be the only evidence of who recorded a battle.
-        let mut logs = 0;
+        let mut logs = Vec::new();
         for name in names.iter().filter(|n| is_log(n)) {
             let Some(id) = battle(name) else { continue };
             if conflicts.contains(&id) || checked.contains(id.as_str()) {
@@ -227,60 +274,81 @@ impl Backup {
             if exists {
                 continue;
             }
-            match self.write_new(name, &bytes) {
-                Ok(()) => {
-                    battles.insert(id);
-                    logs += 1;
-                }
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AlreadyExists) => {}
-                Err(e) => return Err(e),
-            }
+            logs.push((name, id, self.stage(name, &bytes)?));
         }
 
-        let results = if result_rows.is_empty() { 0 } else { self.merge_results(result_rows, &conflicts)? };
-
-        let mut rows = 0;
-        if names.iter().any(|n| n == RECENT) {
-            theirs.retain(|r| !conflicts.contains(&r.id));
-            let added = self.recent.merge(theirs).context("近期战绩没存上")?;
-            rows = added.len();
-            battles.extend(added);
-        }
-
-        let seen = if names.iter().any(|n| n == SEEN) { self.merge_seen(&read(SEEN)?, &conflicts)? } else { 0 };
-        let (notes, notes_changed) = if names.iter().any(|n| n == NOTES) { self.merge_notes(&read(NOTES)?)? } else { (0, false) };
-
-        // the openings 个人修正 holds the results against; those of another model are left out (`recorder::add`)
-        let openings = if names.iter().any(|n| n == recorder::FILE) {
-            let mut new = recorder::parse(&read(recorder::FILE)?);
-            new.retain(|o| !conflicts.contains(&o.id));
-            recorder::add(&self.data.join(recorder::FILE), new).context("个人修正没存上")?
-        } else { 0 };
-        let adapters: Vec<&String> = names.iter().filter(|n| account(n).is_some()).collect();
-        let mut swap = || adapters.iter().map(|name| self.merge_personal(name, &read(name)?)).sum::<Result<usize>>();
-        let personal = match &self.learner {
-            Some(learner) if !adapters.is_empty() => learner.swapping(swap),
-            _ => swap(),
-        }? + usize::from(openings > 0);
-
-        // 设置 is this machine's (the game folder, the window): only a machine without any takes the backup's
-        let mut ui = false;
-        for file in [UI, LAYOUT] {
-            if names.iter().any(|n| n == file) {
-                let path = self.data.join(file);
-                if radar_core::own::absent(&path) {
-                    match self.write_new(file, &read(file)?) {
-                        Ok(()) => ui = true,
-                        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AlreadyExists) => {}
-                        Err(e) => return Err(e),
-                    }
-                } else if !radar_core::own::file(&path) {
+        // Check the remaining inputs and local destinations before publishing the first battle.
+        // Existing settings never take part, so even a broken copy in the zip need not be read.
+        let mut extra = HashMap::new();
+        for name in names.iter().map(String::as_str).filter(|n| known(n) && !is_log(n)) {
+            let path = self.data.join(name);
+            let settings = matches!(name, UI | LAYOUT);
+            if !radar_core::own::absent(&path) {
+                if !radar_core::own::file(&path) {
                     bail!("{} 不是普通文件", path.display());
                 }
+                if settings {
+                    continue;
+                }
+                if name != NOTES {
+                    check_merge(&path, matches!(name, SEEN | recorder::FILE)).with_context(|| format!("本机的 {name} 无法合并"))?;
+                }
+            }
+            if !matches!(name, RECENT | RESULTS) {
+                extra.insert(name, self.stage(name, &read(name)?)?);
             }
         }
-        let other = results + seen + notes + personal > 0 || notes_changed || ui;
-        Ok(json!({ "battles": battles.len(), "logs": logs, "rows": rows, "results": results, "seen": seen, "notes": notes, "personal": personal, "ui": ui, "other": other }))
+
+        // Notes have their own cross-process lock. Merge first so a locked or unreadable local
+        // notebook leaves all the battles untouched, without holding the lock during other writes.
+        if let Some(file) = extra.get(NOTES) {
+            (added.notes, added.notes_changed) = self.merge_notes(&file.read()?)?;
+        }
+        for (name, id, file) in logs {
+            if !conflicts.contains(&id) && self.publish(name, file)? {
+                added.battles.insert(id);
+                added.logs += 1;
+            }
+        }
+        if !result_rows.is_empty() {
+            added.results = self.merge_results(result_rows, &conflicts)?;
+        }
+        if names.iter().any(|n| n == RECENT) {
+            theirs.retain(|r| !conflicts.contains(&r.id));
+            let ids = self.recent.merge(theirs).context("近期战绩没存上")?;
+            added.rows = ids.len();
+            added.battles.extend(ids);
+        }
+        if let Some(file) = extra.get(SEEN) {
+            added.seen = self.merge_seen(&file.read()?, &conflicts)?;
+        }
+
+        // the openings 个人修正 holds the results against; those of another model are left out (`recorder::add`)
+        if let Some(file) = extra.get(recorder::FILE) {
+            let mut new = recorder::parse(&file.read()?);
+            new.retain(|o| !conflicts.contains(&o.id));
+            let openings = recorder::add(&self.data.join(recorder::FILE), new).context("个人修正没存上")?;
+            added.personal += usize::from(openings > 0);
+        }
+        let adapters: Vec<&String> = names.iter().filter(|n| account(n).is_some()).collect();
+        let mut swap = || {
+            for name in &adapters {
+                added.personal += self.merge_personal(name, &extra[name.as_str()].read()?)?;
+            }
+            anyhow::Ok(())
+        };
+        match &self.learner {
+            Some(learner) if !adapters.is_empty() => learner.swapping(swap),
+            _ => swap(),
+        }?;
+
+        // 设置 is this machine's (the game folder, the window): only a machine without any takes the backup's
+        for file in [UI, LAYOUT] {
+            if let Some(staged) = extra.remove(file) {
+                added.ui |= self.publish(file, staged)?;
+            }
+        }
+        Ok(())
     }
 
     /// The backup's 玩家备注 merged into the ones here (`Notes::merge`). Returns how many people changed and whether
@@ -299,13 +367,31 @@ impl Backup {
         Ok((changed, wrote))
     }
 
-    /// A file that is not here yet, written whole elsewhere in the data folder and linked atomically: nothing reads
-    /// half of it and an existing file is never overwritten.
-    fn write_new(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        self.write_new_with(name, bytes, |a, b| std::fs::hard_link(a, b))
+    fn stage(&self, name: &str, bytes: &[u8]) -> Result<Staged> {
+        let to = self.data.join(name);
+        let parent = to.parent().unwrap_or(&self.data);
+        if !radar_core::own::under(&self.data, parent) {
+            bail!("{} 不是本程序自己的目录", parent.display());
+        }
+        std::fs::create_dir_all(&self.data).context("数据目录写不了")?;
+        let (path, mut file) = unique_tmp(&self.data, "backup-import").context("导入临时文件写不了")?;
+        let staged = Staged(path);
+        let saved = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        saved.with_context(|| format!("{name} 写不进数据目录"))?;
+        Ok(staged)
     }
 
-    fn write_new_with(&self, name: &str, bytes: &[u8], link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
+    /// Link the complete file without replacing a log or settings saved while the zip was being read.
+    fn publish(&self, name: &str, staged: Staged) -> Result<bool> {
+        match self.publish_with(name, staged, |a, b| std::fs::hard_link(a, b)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AlreadyExists) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn publish_with(&self, name: &str, staged: Staged, link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
         let to = self.data.join(name);
         let parent = to.parent().unwrap_or(&self.data);
         let not_own = || std::io::Error::new(ErrorKind::InvalidInput, format!("{} 不是本程序自己的目录", parent.display()));
@@ -317,27 +403,19 @@ impl Backup {
             if !radar_core::own::under(&self.data, parent) {
                 return Err(not_own());
             }
-            let (tmp, mut tmp_file) = unique_tmp(&self.data, "backup-import")?;
-            let step = (|| -> std::io::Result<()> {
-                tmp_file.write_all(bytes)?;
-                tmp_file.sync_all()?;
-                drop(tmp_file);
-                match link(&tmp, &to) {
-                    Ok(()) => Ok(()),
-                    Err(e) if hard_link_unsupported(&e) => {
-                        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
-                        if let Err(we) = f.write_all(bytes) {
-                            drop(f);
-                            let _ = radar_core::own::remove_file(&to);
-                            return Err(we);
-                        }
-                        Ok(())
+            match link(&staged.0, &to) {
+                Err(e) if hard_link_unsupported(&e) => {
+                    let mut source = std::fs::File::open(&staged.0)?;
+                    let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+                    if let Err(e) = std::io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all()) {
+                        drop(dest);
+                        let _ = radar_core::own::remove_file(&to);
+                        return Err(e);
                     }
-                    Err(e) => Err(e),
+                    Ok(())
                 }
-            })();
-            let _ = radar_core::own::remove_file(&tmp);
-            step
+                result => result,
+            }
         })();
         res.with_context(|| format!("{name} 写不进数据目录"))
     }
@@ -428,6 +506,20 @@ fn log_owner(name: &str, bytes: &[u8]) -> Option<i64> {
     };
     let head: Value = serde_json::from_slice(line).ok()?;
     radar_core::history::battle_owner(&head["battle"]).0
+}
+
+/// Open without creating, truncating or changing the file. On Windows a readable file can still
+/// have a handle that forbids replacement. Ask for the access a rename needs, not just a read.
+fn check_merge(path: &Path, append: bool) -> std::io::Result<()> {
+    let mut open = std::fs::File::options();
+    open.read(true).append(append);
+    #[cfg(windows)]
+    if !append {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        open.access_mode(windows_sys::Win32::Foundation::GENERIC_READ | DELETE);
+    }
+    open.open(path).map(drop)
 }
 
 fn read_own(p: &Path) -> std::io::Result<Vec<u8>> {
@@ -864,6 +956,117 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_required_entry_does_not_leave_earlier_logs_or_temp_files() {
+        let first = "live-log/20261222_100000.jsonl";
+        let (data, backup) = folder("late-crc", &[]);
+        let zip = data.join("bad.zip");
+        for bad in ["live-log/20261222_110000.jsonl", SEEN, NOTES, recorder::FILE, "personal-2900000001.json", LAYOUT] {
+            let mut out = Writer::new(Vec::new(), AT);
+            out.add(first, b"first").unwrap();
+            out.add(bad, b"second").unwrap();
+            out.add(RECENT, rows(&["20261222_100000"], 100.).as_bytes()).unwrap();
+            let mut bytes = out.finish().unwrap();
+            let pos = bytes.windows(6).position(|w| w == b"second").unwrap();
+            bytes[pos] ^= 1;
+            let mut check = Archive::open(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(check.read(first).unwrap(), b"first");
+            assert!(check.read(bad).unwrap_err().to_string().contains("CRC"));
+            std::fs::write(&zip, &bytes).unwrap();
+            let said = run(&backup, true, &zip);
+            assert!(said["error"].as_str().unwrap().contains(bad), "{said}");
+            assert!(said.get("partial").is_none());
+            assert!(backup.recent.rows().is_empty());
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1, "{bad} should leave only the zip");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_notebook_stops_before_importing_any_battles() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let log = "live-log/20261221_120000.jsonl";
+        let (from, donor) = folder("locked-note-source", &[
+            (RECENT, &rows(&["20261221_120000"], 23456.)),
+            (log, "{}\n"),
+            (RESULTS, r#"{"20261221_120000":{"result":"win","duration":600}}"#),
+            (NOTES, r#"{"people":{"123":{"name":"Synthetic","tags":["Team"]}}}"#),
+        ]);
+        let zip = from.join("ordinary.zip");
+        assert!(run(&donor, false, &zip)["error"].is_null());
+        let (data, backup) = folder("locked-note", &[(NOTES, "{}")]);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(data.join(NOTES)).unwrap();
+        let said = run(&backup, true, &zip);
+        drop(lock);
+        assert_eq!(said["error"], "本机的玩家备注读不了");
+        assert!(said.get("partial").is_none());
+        assert!(backup.recent.rows().is_empty());
+        assert!([log, RECENT, RESULTS].iter().all(|file| !data.join(file).exists()));
+        assert!(std::fs::read_dir(&data).unwrap().flatten().all(|e| matches!(e.file_name().to_str(), Some(NOTES | "notes.lock"))));
+        let retry = run(&backup, true, &zip);
+        for key in ["battles", "logs", "rows", "results", "notes"] {
+            assert_eq!(retry[key], 1, "{retry}");
+        }
+        std::fs::remove_dir_all(from).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_io_error_during_publication_reports_only_completed_writes_and_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        let (data, backup) = folder("locked-swap", &[(RECENT, &rows(&["20261221_120000"], 100.))]);
+        let zip = data.join("late.zip");
+        let log = "live-log/20261221_130000.jsonl";
+        let mut out = Writer::new(Vec::new(), AT);
+        out.add(log, b"{}\n").unwrap();
+        out.add(RESULTS, br#"{"20261221_130000":{"result":"win","duration":600}}"#).unwrap();
+        out.add(RECENT, rows(&["20261221_130000"], 300.).as_bytes()).unwrap();
+        std::fs::write(&zip, out.finish().unwrap()).unwrap();
+        // Permit reads and writes but not the final rename over recent.jsonl.
+        let before = backup.recent.rows();
+        let path = data.join(RECENT);
+        let lock_for_rename = || std::fs::File::options().read(true).share_mode(3).open(&path).unwrap();
+        let lock = lock_for_rename();
+        let said = run(&backup, true, &zip);
+        drop(lock);
+        assert!(said["error"].is_string() && said.get("partial").is_none(), "{said}");
+        assert!(!data.join(log).exists() && !data.join(RESULTS).exists());
+        assert_eq!(backup.recent.rows(), before);
+        assert_eq!(radar_core::recent::store::Store::open(path.clone()).rows(), before);
+
+        // Now take the same lock only after the first log has been published. /history's results
+        // lock holds the import between that write and the swap of recent.jsonl.
+        let said = std::thread::scope(|s| {
+            let held = backup.results.lock().unwrap();
+            let import = s.spawn(|| run(&backup, true, &zip));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !data.join(log).exists() {
+                assert!(Instant::now() < until && !import.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _lock = lock_for_rename();
+            drop(held);
+            import.join().unwrap()
+        });
+        assert_eq!(said["partial"], true, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("已导入部分"));
+        assert_eq!((said["logs"].as_u64(), said["rows"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(said["results"], 1);
+        assert_eq!(std::fs::read(data.join(log)).unwrap(), b"{}\n");
+        assert_eq!(backup.recent.rows(), before);
+        assert_eq!(radar_core::recent::store::Store::open(path.clone()).rows(), before);
+        let retry = run(&backup, true, &zip);
+        assert_eq!(retry["logs"], 0, "{retry}");
+        assert_eq!(retry["rows"], 1, "{retry}");
+        assert_eq!(backup.recent.rows().len(), 2);
+        assert_eq!(radar_core::recent::store::Store::open(path).rows(), backup.recent.rows());
+        assert_eq!(run(&backup, true, &zip)["battles"], 0);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn an_empty_folder_takes_everything_and_then_equals_the_source() {
         let (from, theirs) = folder("whole", &[
             (RECENT, &rows(&["20261201_000000", "20261202_000000"], 2.0)),
@@ -946,22 +1149,22 @@ mod tests {
     #[test]
     fn write_new_falls_back_on_windows_unsupported_hard_link_errors() {
         let (data, backup) = folder("write_new_fallback", &[]);
+        let write_new = |name, bytes: &[u8], code| {
+            backup.publish_with(name, backup.stage(name, bytes).unwrap(), |_, _| Err(std::io::Error::from_raw_os_error(code)))
+        };
         // ERROR_INVALID_FUNCTION (1, FAT32/exFAT) and ERROR_NOT_SUPPORTED (50, SMB/network)
-        backup
-            .write_new_with("live-log/20261215_000001.jsonl", b"first\n", |_, _| Err(std::io::Error::from_raw_os_error(1)))
+        write_new("live-log/20261215_000001.jsonl", b"first\n", 1)
             .expect("os error 1 should fall back to create_new");
         assert_eq!(std::fs::read_to_string(data.join("live-log/20261215_000001.jsonl")).unwrap(), "first\n");
         assert!(!data.join("backup-import.tmp").exists());
 
-        backup
-            .write_new_with("live-log/20261215_000002.jsonl", b"second\n", |_, _| Err(std::io::Error::from_raw_os_error(50)))
+        write_new("live-log/20261215_000002.jsonl", b"second\n", 50)
             .expect("os error 50 should fall back to create_new");
         assert_eq!(std::fs::read_to_string(data.join("live-log/20261215_000002.jsonl")).unwrap(), "second\n");
         assert!(!data.join("backup-import.tmp").exists());
 
         // Existing file must never be overwritten even on fallback
-        let err = backup
-            .write_new_with("live-log/20261215_000001.jsonl", b"overwrite\n", |_, _| Err(std::io::Error::from_raw_os_error(1)))
+        let err = write_new("live-log/20261215_000001.jsonl", b"overwrite\n", 1)
             .unwrap_err();
         assert_eq!(err.downcast_ref::<std::io::Error>().map(|io| io.kind()), Some(ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read_to_string(data.join("live-log/20261215_000001.jsonl")).unwrap(), "first\n");
