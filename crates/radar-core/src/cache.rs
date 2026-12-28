@@ -4,11 +4,12 @@
 use crate::fetch::{CacheHint, ClanInfo, Options, Plan, RawPlayer, Recent, Status};
 use crate::game::Region;
 use crate::plan_a::Mode;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Replace the old cache only after its complete successor has been written.
@@ -380,29 +381,62 @@ struct SevenEntry {
     recent: Option<Recent>,
 }
 
-/// One read-modify-write of `recent7.json` at a time: rows opened together ask from threads of their own.
-static SEVEN_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Cache misses in start order, only while the requests overlap. A weak reference also lets
+/// us forget an abandoned request on the next miss, without keeping any player data alive.
+type Pending = Mutex<Vec<Weak<(PathBuf, String)>>>;
+static SEVEN_FILE: Pending = Mutex::new(Vec::new());
+static SHIP_MODES_FILE: Pending = Mutex::new(Vec::new());
+
+fn cached_answer<T: Serialize + DeserializeOwned>(
+    pending: &Pending,
+    path: &Path,
+    key: String,
+    lifetime: u64,
+    saved_at: impl Fn(&T) -> u64,
+    ask: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let request = Arc::new((path.to_owned(), key));
+    let (path, key) = request.as_ref();
+    let ticket = Arc::downgrade(&request);
+    let held = || pending.lock().unwrap_or_else(|e| e.into_inner());
+    // A transient read error must not turn an older request's read-modify-write into a
+    // replacement of the entire cache. Preserve the usual recovery for absent or invalid JSON.
+    let read_all = || match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<HashMap<String, T>>(&bytes).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e),
+    };
+    {
+        let mut active = held();
+        if let Some(entry) = read_all()?.remove(key).filter(|e| now().saturating_sub(saved_at(e)) < lifetime) {
+            return Ok(entry);
+        }
+        active.retain(|other| other.strong_count() != 0);
+        active.push(ticket.clone());
+    }
+    let answer = ask(); // Yuyuko can take a minute. Never hold the file lock over a request.
+    let mut active = held();
+    let mut all = read_all()?;
+    if let Some(i) = active.iter().position(|other| other.ptr_eq(&ticket)) {
+        active.remove(i);
+        let answer = answer?;
+        let at = now();
+        all.retain(|_, e| at.saturating_sub(saved_at(e)) < lifetime);
+        all.insert(key.clone(), answer);
+        replace(path, serde_json::to_vec(&all)?)?;
+        // Only a successful write supersedes earlier requests for this exact file and row.
+        active.extract_if(..i, |other| other.upgrade().is_none_or(|q| q == request)).for_each(drop);
+    }
+    // A newer query may already have saved its answer. Return that one to the window too.
+    all.remove(key).context("较新的缓存记录已不在")
+}
 
 /// A player's seven-day stats from `path` when asked for less than a day ago, otherwise from `ask`, whose answer is
 /// kept there; a failed `ask` keeps nothing, so the next opening asks again.
 pub fn seven_days(path: &Path, region: Region, id: &str, ask: impl FnOnce() -> Result<Option<Recent>>) -> Result<Option<Recent>> {
     let key = format!("{}:{id}", region.code());
-    let held = || SEVEN_FILE.lock().unwrap_or_else(|e| e.into_inner());
-    let read_all = || read::<HashMap<String, SevenEntry>>(Some(&path.to_path_buf()));
-    {
-        let _held = held();
-        if let Some(e) = read_all().remove(&key).filter(|e| now().saturating_sub(e.at) < SEVEN_DAYS_SECS) {
-            return Ok(e.recent);
-        }
-    }
-    let recent = ask()?; // the lock is not held over the request: Yuyuko takes up to a minute at times
-    let _held = held();
-    let mut all = read_all();
-    let at = now();
-    all.retain(|_, e| at.saturating_sub(e.at) < SEVEN_DAYS_SECS);
-    all.insert(key, SevenEntry { at, recent: recent.clone() });
-    replace(path, serde_json::to_vec(&all)?)?;
-    Ok(recent)
+    let fetch = || Ok(SevenEntry { recent: ask()?, at: now() });
+    Ok(cached_answer(&SEVEN_FILE, path, key, SEVEN_DAYS_SECS, |e| e.at, fetch)?.recent)
 }
 
 pub const SHIP_MODES_SECS: u64 = 3600;
@@ -413,8 +447,6 @@ struct ShipModesEntry {
     modes: crate::fetch::ShipModes,
 }
 
-static SHIP_MODES_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Per-ship division modes cached per `(region, account_id, ship_id)` in `ship_modes.json`.
 pub fn ship_modes(
     path: &Path,
@@ -424,22 +456,8 @@ pub fn ship_modes(
     ask: impl FnOnce() -> Result<crate::fetch::ShipModes>,
 ) -> Result<crate::fetch::ShipModes> {
     let key = format!("{}:{id}:{ship_id}", region.code());
-    let held = || SHIP_MODES_FILE.lock().unwrap_or_else(|e| e.into_inner());
-    let read_all = || read::<HashMap<String, ShipModesEntry>>(Some(&path.to_path_buf()));
-    {
-        let _held = held();
-        if let Some(e) = read_all().remove(&key).filter(|e| now().saturating_sub(e.at) < SHIP_MODES_SECS) {
-            return Ok(e.modes);
-        }
-    }
-    let modes = ask()?;
-    let _held = held();
-    let mut all = read_all();
-    let at = now();
-    all.retain(|_, e| at.saturating_sub(e.at) < SHIP_MODES_SECS);
-    all.insert(key, ShipModesEntry { at, modes: modes.clone() });
-    replace(path, serde_json::to_vec(&all)?)?;
-    Ok(modes)
+    let fetch = || Ok(ShipModesEntry { modes: ask()?, at: now() });
+    Ok(cached_answer(&SHIP_MODES_FILE, path, key, SHIP_MODES_SECS, |e| e.at, fetch)?.modes)
 }
 
 #[cfg(test)]
@@ -648,6 +666,85 @@ mod tests {
         players[1].karma = None;
         c.store(Region::Asia, &plan, &players, karma, true);
         assert_eq!(c.plan(Region::Asia, &names, karma, KEEP_SECS).need_extras, [false, true, false]);
+    }
+
+    #[test]
+    fn an_older_answer_returns_and_keeps_the_newer_seven_day_stats() {
+        let dir = std::env::temp_dir().join(format!("radar-seven-overlap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("recent7.json");
+        let other = dir.join("other.json");
+        let recent = |battles| Some(Recent { days: 7, battles, ..Default::default() });
+        let cached = |path: &Path, region, id| seven_days(path, region, id, || panic!("asked twice")).unwrap().map(|r| r.battles);
+        // Finish the second query inside the first. Neither a higher battle count nor a nonempty
+        // response is proof of freshness when the seven-day window moves.
+        for (id, first, last) in [("1", None, recent(12)), ("2", recent(9), recent(5)), ("3", recent(5), None)] {
+            let expected = last.as_ref().map(|r| r.battles);
+            let result = seven_days(&file, Region::Asia, id, || {
+                seven_days(&file, Region::Eu, id, || Ok(recent(7)))?;
+                seven_days(&other, Region::Asia, id, || Ok(recent(3)))?;
+                seven_days(&file, Region::Asia, id, || Ok(last))?;
+                Ok(first)
+            }).unwrap();
+            assert_eq!(cached(&file, Region::Eu, id), Some(7));
+            assert_eq!(cached(&other, Region::Asia, id), Some(3));
+            assert_eq!(cached(&file, Region::Asia, id), expected);
+            assert_eq!(result.map(|r| r.battles), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_newer_lookup_does_not_discard_the_older_success() {
+        let dir = std::env::temp_dir().join(format!("radar-seven-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("recent7.json");
+        let result = seven_days(&file, Region::Asia, "1", || {
+            assert!(seven_days(&file, Region::Asia, "1", || anyhow::bail!("timeout")).is_err());
+            Ok(Some(Recent { battles: 4, ..Default::default() }))
+        }).unwrap();
+        assert_eq!(result.unwrap().battles, 4);
+        assert_eq!(seven_days(&file, Region::Asia, "1", || panic!("asked twice")).unwrap().unwrap().battles, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_ship_modes_answer_cannot_replace_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("radar-modes-overlap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("ship_modes.json");
+        let modes = |battles| crate::fetch::ShipModes { solo: Combat { battles, ..Default::default() }, ..Default::default() };
+        let result = ship_modes(&file, Region::Asia, "1", "2", || {
+            ship_modes(&file, Region::Asia, "1", "3", || Ok(modes(7)))?;
+            ship_modes(&file, Region::Asia, "1", "2", || Ok(modes(12)))?;
+            Ok(modes(5))
+        }).unwrap();
+        let cached = |ship| ship_modes(&file, Region::Asia, "1", ship, || panic!("asked twice")).unwrap();
+        assert_eq!(cached("3"), modes(7));
+        assert_eq!(cached("2"), modes(12));
+        assert_eq!(result, modes(12));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_late_answer_cannot_erase_other_rows_during_a_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("radar-late-locked-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("recent7.json");
+        let mut held = None;
+        let late = seven_days(&path, Region::Asia, "1", || {
+            seven_days(&path, Region::Asia, "2", || Ok(Some(Recent { battles: 12, ..Default::default() })))?;
+            // The file can still be renamed, but a read to merge the two rows will fail.
+            held = Some(std::fs::File::options().read(true).share_mode(4).open(&path)?);
+            Ok(None)
+        });
+        drop(held);
+        assert!(late.is_err());
+        assert_eq!(seven_days(&path, Region::Asia, "2", || panic!("lost a newer row")).unwrap().unwrap().battles, 12);
+        assert!(seven_days(&path, Region::Asia, "1", || Ok(None)).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
