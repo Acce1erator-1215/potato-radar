@@ -525,6 +525,14 @@ fn review_with_log(
     Some(crate::review::review(&crate::review::Input { battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() }))
 }
 
+/// Count only polls that pass the two-second gate. Retry once on the next poll,
+/// then wait 2, 4, 8 and at most 16 polls between attempts on the same replay.
+struct AppendRetry {
+    replay: (u64, SystemTime),
+    interval: u8,
+    skip: u8,
+}
+
 /// Gives the battles in the log their final damage: the live feed misses every hit on a ship out of the client's sight, and
 /// the finished replay has the real numbers. A settled log ends with one more frame, `live.settled`, whose players all
 /// have them, with their experience and who is to blame by that.
@@ -539,6 +547,7 @@ pub struct Settler {
     tried: HashMap<String, (u64, SystemTime)>,
     /// A replay was found but I/O failed. Give it another poll before packing even a day-old log.
     retry: std::collections::HashSet<String>,
+    append_retries: HashMap<String, AppendRetry>,
     looked: Option<Instant>,
     /// The battle just played goes into this table as soon as its replay is read, whoever asks for /recent or not.
     seen: Option<std::sync::Arc<crate::seen::Table>>,
@@ -565,7 +574,7 @@ const STALE: Duration = Duration::from_secs(86_400);
 
 impl Settler {
     pub fn new(logs: PathBuf, replays: PathBuf, blame: Option<Blame>) -> Self {
-        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), retry: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default(), keep_unrecorded: false, gate: None, results: None }
+        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), retry: Default::default(), append_retries: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default(), keep_unrecorded: false, gate: None, results: None }
     }
 
     pub fn with_gate(mut self, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -624,7 +633,10 @@ impl Settler {
         // that has rolled out of the game folder no longer holds its log open.
         self.idle = false;
         self.retry.clear();
-        for id in log_ids(&self.logs).into_iter().take(NEWEST) {
+        let mut newest = log_ids(&self.logs);
+        newest.truncate(NEWEST);
+        self.append_retries.retain(|id, _| newest.contains(id));
+        for id in newest {
             if self.done.contains(&id) {
                 continue;
             }
@@ -638,13 +650,26 @@ impl Settler {
                 }
                 continue;
             }
-            let Some(file) = find_replay(std::slice::from_ref(&self.replays), &id) else { continue };
+            let Some(file) = find_replay(std::slice::from_ref(&self.replays), &id) else {
+                self.append_retries.remove(&id);
+                continue;
+            };
             let Some(now) = file.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?))) else {
                 self.retry.insert(id);
                 continue;
             };
             if self.tried.get(&id) == Some(&now) {
                 continue;
+            }
+            let mut interval = 1;
+            if let Some(mut retry) = self.append_retries.remove(&id).filter(|r| r.replay == now) {
+                if retry.skip > 0 {
+                    retry.skip -= 1;
+                    self.append_retries.insert(id.clone(), retry);
+                    self.retry.insert(id);
+                    continue;
+                }
+                interval = (2 * retry.interval).min(16);
             }
             let Some(log) = read_log_uncached(&self.logs, &id) else {
                 self.retry.insert(id);
@@ -717,6 +742,7 @@ impl Settler {
             let disk = crate::research::settled_line(&log, &line, &file, &arena, &results);
             let added = std::fs::OpenOptions::new().append(true).open(path).and_then(|mut f| f.write_all(format!("{gap}{}\n", disk.as_deref().unwrap_or(&line)).as_bytes()));
             if let Err(e) = added {
+                self.append_retries.insert(id.clone(), AppendRetry { replay: now, interval, skip: interval - 1 });
                 eprintln!("{id}: 结算伤害没写进留底: {e}");
                 self.retry.insert(id);
                 continue;
@@ -1937,6 +1963,35 @@ mod tests {
             assert_eq!(lines_back(&read_log(&dir, id).unwrap()).filter(|v| v["live"]["settled"] == true).count(), 1);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_persistently_locked_log_does_not_decode_the_replay_every_poll() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, write) = aged_logs("settle-busy");
+        let id = "20261218_020000";
+        write(id, "{\"battle\":{\"mode\":\"pvp\"}}\n{\"clock\":570.5,\"live\":{\"sec\":570,\"players\":[{\"account\":7,\"damage\":1000}]}}\n", STALE.as_secs() + 60);
+        std::fs::write(dir.join(format!("{id}_test.korablireplay")), finished_lesta_replay()).unwrap();
+        let path = log_file(&dir, id);
+        let lock = std::fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        let mut settler = Settler::new(dir.clone(), dir.clone(), None).with_defs(dir.join("defs"));
+        let decoded = std::cell::Cell::new(0);
+        let poll = |s: &mut Settler| {
+            s.looked = None;
+            s.poll_with(|_, _, _, _| decoded.set(decoded.get() + 1))
+        };
+        for _ in 0..12 {
+            assert!(poll(&mut settler).is_none());
+            assert!(settler.pack("").is_none());
+        }
+        drop(lock);
+        let attempts = decoded.get();
+        assert!(attempts <= 4, "decoded {attempts} times while writes were blocked");
+        assert!((0..=16).any(|_| poll(&mut settler).is_some()), "settlement must resume after unlock");
+        assert!(poll(&mut settler).is_none());
+        assert_eq!(lines_back(&std::fs::read(path).unwrap()).filter(|v| v["live"]["settled"] == true).count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
