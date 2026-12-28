@@ -1708,9 +1708,16 @@ pub fn round(answer: &Answer, players: &[RawPlayer], opts: Options) -> Round {
     let now = crate::feedback::unix_now();
     for h in answer.accounts.iter().filter(|h| h.fresh(STATS_FRESH) && accept_hit(h)) {
         let Some(&i) = at.get(&h.id) else { continue };
-        // Even a trusted hit within its TTL can predate the local row. Keep that row on the normal refresh path.
-        if !seen.insert(h.id) || players[i].evidence.local_age(now).is_some_and(|age| age < h.age) {
+        if !seen.insert(h.id) {
             continue;
+        }
+        // A shared snapshot saved locally can look a few seconds newer after rounding
+        // the two clocks. Never let this tolerance unhide a newer hidden row.
+        if let Some(age) = players[i].evidence.local_age(now) {
+            let older_by = h.age.saturating_sub(age);
+            if older_by > 5 || (older_by > 0 && players[i].status == Status::Hidden && !h.data.account.hidden) {
+                continue;
+            }
         }
         let mut r = hit_row(&players[i], h, opts, "relay");
         if opts.mode == Mode::Full {
@@ -4228,6 +4235,32 @@ mod tests {
             srv.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn consecutive_battles_accept_the_same_shared_stats_despite_rounding() {
+        use crate::cache::{PlayerCache, KEEP_SECS};
+        let opts = Options::default();
+        let region = Region::Asia;
+        let names = ["SamePlayer".to_string()];
+        let id = 2_000_000_123;
+        let c = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
+        let data = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) };
+        let mut answer = Answer { accounts: vec![Hit { id, age: 60, trusted: true, data }], ..Default::default() };
+        let mut cache = PlayerCache::load(None);
+        let mut first = cache.plan(region, &names, opts, KEEP_SECS);
+        first.players[0].account_id = Some(id.to_string());
+        let (_, shared, age) = round(&answer, &first.players, opts).fresh.pop().unwrap();
+        cache.store(region, &first, &[shared], opts, true);
+        cache.backdate(region, &names[0], age);
+
+        let second = cache.plan(region, &names, opts, KEEP_SECS);
+        let local = second.players[0].evidence.local_age(crate::feedback::unix_now()).unwrap();
+        // The same snapshot can look a couple of seconds younger after a round trip through the cache.
+        answer.accounts[0].age = local + 2;
+        assert_eq!(round(&answer, &second.players, opts).fresh.len(), 1);
+        answer.accounts[0].age = local + 60;
+        assert!(round(&answer, &second.players, opts).fresh.is_empty());
     }
 
     #[test]
