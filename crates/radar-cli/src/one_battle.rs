@@ -798,8 +798,9 @@ where
     let mut capture = Capture::new(&arena, region, "live", plan_a, personal, &catalog, &expected);
     capture.snapshot(&seats, capture::history(&players, &arena, &catalog), win.margin, None, 0, branch);
     let (log_file, mut log) = if record_to_disk {
-        match check_log_dir(data, &log_file).and_then(|()| write_log(&log_file, &battle, &seats, &[], &capture.data)) {
-            Ok(file) => (Some(log_file), Some(file)),
+        match start_live_log(data, &log_file, &battle, &seats, &capture.data) {
+            Ok(Some(file)) => (Some(log_file), Some(file)),
+            Ok(None) => (None, None),
             Err(e) => {
                 eprintln!("留底没写进去，本局只显示不留底: {e:#}");
                 (None, None)
@@ -1379,6 +1380,24 @@ fn check_log_dir(data: &Path, log_file: &Path) -> Result<()> {
         anyhow::ensure!(radar_core::own::dir(dir), "{} 不是本程序自己的目录", dir.display());
     }
     Ok(())
+}
+
+/// A leftover tempArenaInfo.json can be picked up again after a restart. A packed log is closed, and even
+/// creating a header beside it would hide it from history. Only an unfinished log may be reopened on reconnect.
+fn start_live_log(data: &Path, path: &Path, battle: &str, seats: &str, research: &serde_json::Value) -> Result<Option<std::fs::File>> {
+    check_log_dir(data, path)?;
+    if !radar_core::own::absent(&path.with_extension("pack")) {
+        return Ok(None);
+    }
+    if !radar_core::own::absent(path) {
+        let log = bounded_log(path)?;
+        if log.lines().rev().filter(|l| l.contains("\"settled\"")).any(|l| {
+            serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["live"]["settled"] == true)
+        }) {
+            return Ok(None);
+        }
+    }
+    write_log(path, battle, seats, &[], research).map(Some)
 }
 
 /// Where the log of this battle goes: into the history for one that is recorded (`arena::recorded`), else a scratch
@@ -2419,6 +2438,32 @@ mod tests {
         state.lock().unwrap().live.push("settled".into());
         assert_eq!(live_lines(&state, &raw, &Some("tail".into())), ["a", "b", "c", "d", "settled", "tail"]);
         assert_eq!(state.lock().unwrap().live, ["a", "b shown", "c", "d shown", "settled"]);
+    }
+
+    #[test]
+    fn stale_arena_cannot_restart_a_settled_or_packed_log() {
+        let data = std::env::temp_dir().join(format!("radar-restart-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let _clean = CleanDir(data.clone());
+        let logs = data.join("live-log");
+        let path = logs.join("20261219_120000.jsonl");
+        let begin = || start_live_log(&data, &path, "{}", "null", &serde_json::Value::Null).unwrap();
+        let mut first = begin().expect("new battle");
+        writeln!(first, r#"{{"live":{{"settled":false}}}}"#).unwrap();
+        drop(first);
+        let mut resumed = begin().expect("reconnect");
+        writeln!(resumed, r#"{{"live":{{"settled":true,"players":[{{"account":1,"damage":81700}}]}}}}"#).unwrap();
+        drop(resumed);
+        let original = std::fs::read(&path).unwrap();
+        assert!(begin().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let pack = path.with_extension("pack");
+        std::fs::write(&pack, radar_core::log_pack::pack(&original).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(begin().is_none());
+        assert!(!path.exists());
+        assert_eq!(history::players(&logs, "20261219_120000").unwrap()[0]["damage"], 81700);
     }
 
     #[test]
