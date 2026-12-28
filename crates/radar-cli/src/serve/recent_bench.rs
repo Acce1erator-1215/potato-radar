@@ -84,7 +84,7 @@ fn recent_case(n: usize, with_logs: bool, account: Option<i64>, iterations: u32)
     store.ready.store(true, Ordering::Release);
     let status = import::Status::default();
     store.recovery.revision.store(4_294_967_297, Ordering::Release);
-    let render = || recent(&store, &status, &[], dir, "2026-12-12T09:00:00", account).to_string();
+    let render = || recent_json(&store, &status, &[], dir, "2026-12-12T09:00:00", account).unwrap();
     measure(iterations, render);
     // Parse only after recording peak RSS. Hash the canonical response, not JSON field order.
     let parsed: serde_json::Value = serde_json::from_str(&render()).unwrap();

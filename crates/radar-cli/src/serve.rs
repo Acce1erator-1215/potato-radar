@@ -8,7 +8,7 @@ use radar_core::history::{self, Settler};
 use radar_core::recent::store::{self, Progress, Store};
 use radar_core::recent::{summary, Log, Row};
 use radar_core::{arena, expected, fetch, game, live, relay, seen, ships, upload};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -716,7 +716,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
             if base == "/recent" {
-                return Some(recent(&store, &importing, &replays, &data, &local_now(), account).to_string());
+                return recent_json(&store, &importing, &replays, &data, &local_now(), account).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -1117,12 +1117,61 @@ impl Recent {
     }
 }
 
+// Serialize straight to the HTTP body. Keeping the typed briefs avoids building (and
+// then copying) a JSON object with dozens of allocated keys for every recorded battle.
+#[derive(serde::Serialize)]
+struct RecentReply<'a> {
+    history_revision: u64,
+    summary: &'a summary::Summary,
+    summaries: BTreeMap<&'static str, &'a summary::Summary>,
+    battles: BTreeMap<&'a str, RecentBattle<'a>>,
+    ships: serde_json::Map<String, serde_json::Value>,
+    portrait: radar_core::recent::portrait::Portrait,
+    accounts: Vec<serde_json::Value>,
+    account: Option<i64>,
+    now: &'a str,
+    syncing: bool,
+    sync: Option<serde_json::Value>,
+    import: serde_json::Value,
+    import_last: serde_json::Value,
+    unread_before: Option<String>,
+}
+
+// Keep only references in the sorted index. Each brief can be dropped as soon as it
+// has been written, even if the account has thousands of battles.
+struct RecentBattle<'a> {
+    row: &'a Row,
+    verdict: &'static str,
+    expected: &'a expected::ExpectedMap,
+}
+
+impl serde::Serialize for RecentBattle<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Entry {
+            #[serde(flatten)]
+            brief: summary::Brief,
+            // In period cards Brief omits the default mode. The battle index always includes it.
+            #[serde(rename = "mode", skip_serializing_if = "Option::is_none")]
+            pvp_mode: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mistakes: Option<radar_core::recent::Mistakes>,
+        }
+        Entry {
+            brief: summary::brief(self.row, self.verdict, self.expected),
+            pvp_mode: (self.row.mode == "pvp").then_some("pvp"),
+            mistakes: self.row.log.mistakes.filter(|_| self.row.mode == "clan"),
+        }
+        .serialize(serializer)
+    }
+}
+
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the random summary, per-mode `summaries` (`pvp`, `ranked`, `clan`), battles of all three modes with
 /// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Of the
 /// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
 /// rows without an account belong to the one last played.
-fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Result<String> {
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
@@ -1173,51 +1222,36 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     };
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
     let summary = summary::summary(&rows, now, &expected);
-    let mut summaries = serde_json::Map::new();
-    let mut verdicts: HashMap<&str, &'static str> = HashMap::new();
-    if rows.iter().any(|r| r.mode == "pvp") {
-        for (id, &v) in &summary.verdicts {
-            verdicts.insert(id.as_str(), v);
-        }
-        summaries.insert("pvp".into(), serde_json::json!(&summary));
-    }
     let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summary::summary_of(&rows, now, &expected, "ranked"));
-    if let Some(s) = &ranked {
-        for (id, &v) in &s.verdicts {
-            verdicts.insert(id.as_str(), v);
-        }
-        summaries.insert("ranked".into(), serde_json::json!(s));
-    }
     let clan = rows.iter().any(|r| r.mode == "clan").then(|| summary::summary_of(&rows, now, &expected, "clan"));
-    if let Some(s) = &clan {
-        for (id, &v) in &s.verdicts {
-            verdicts.insert(id.as_str(), v);
+    let pvp = rows.iter().any(|r| r.mode == "pvp").then_some(&summary);
+    let mut summaries = BTreeMap::new();
+    let mut verdicts = HashMap::new();
+    for (mode, card) in [("pvp", pvp), ("ranked", ranked.as_ref()), ("clan", clan.as_ref())] {
+        if let Some(card) = card {
+            verdicts.extend(card.verdicts.iter().map(|(id, &v)| (id.as_str(), v)));
+            summaries.insert(mode, card);
         }
-        summaries.insert("clan".into(), serde_json::json!(s));
     }
-    let battles: serde_json::Map<String, serde_json::Value> = rows
-        .iter()
-        .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked" | "clan"))
-        .map(|r| {
-            let mut v = serde_json::json!(summary::brief(r, verdicts.get(r.id.as_str()).copied().unwrap_or(""), &expected));
-            v["mode"] = serde_json::json!(r.mode);
-            if let Some(m) = r.log.mistakes.filter(|_| r.mode == "clan") {
-                v["mistakes"] = serde_json::json!(m);
-            }
-            (r.id.clone(), v)
-        })
-        .collect();
-    // each row's ship in its realm's table, by the client version it was played on (an id can be two ships)
+    let battles = rows.iter().filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked" | "clan")).map(|row| {
+        let verdict = verdicts.get(row.id.as_str()).copied().unwrap_or("");
+        (row.id.as_str(), RecentBattle { row, verdict, expected: &expected })
+    }).collect();
+
+    // Resolve each ship only once, keeping distinct keys for WG and Lesta.
     let tables = [false, true].map(|lesta| ships::Catalog::load_for(Some(data.join("ships-extra.json")), lesta));
-    let ships: serde_json::Map<String, serde_json::Value> = rows
-        .iter()
-        .map(|r| (r, &tables[radar_core::live::lesta::is_client(&r.version) as usize]))
-        .filter(|(r, catalog)| catalog.tier(&r.ship).is_some())
-        .map(|(r, catalog)| {
+    let mut ships = serde_json::Map::new();
+    for r in &rows {
+        let key = r.ship_key();
+        if ships.contains_key(key.as_ref()) {
+            continue;
+        }
+        let catalog = &tables[radar_core::live::lesta::is_client(&r.version) as usize];
+        if catalog.tier(&r.ship).is_some() {
             let s = catalog.get(&r.ship);
-            (r.ship_key().into_owned(), serde_json::json!({ "name": s.name, "tier": s.tier, "kind": s.kind, "nation": s.nation, "lesta": s.lesta }))
-        })
-        .collect();
+            ships.insert(key.into_owned(), serde_json::json!({ "name": s.name, "tier": s.tier, "kind": s.kind, "nation": s.nation, "lesta": s.lesta }));
+        }
+    }
     let (p, n) = (&recent.progress, Ordering::Relaxed);
     let sync = syncing.then(|| serde_json::json!({ "done": p.done.load(n), "total": p.total.load(n) }));
     let portrait = radar_core::recent::portrait::portrait(&rows);
@@ -1228,7 +1262,12 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    serde_json::json!({ "history_revision": recent.recovery.revision.load(Ordering::Acquire), "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) })
+    serde_json::to_string(&RecentReply {
+        history_revision: recent.recovery.revision.load(Ordering::Acquire),
+        summary: &summary, summaries, battles, ships, portrait, accounts: accounts_json,
+        account: selected, now, syncing, sync, import: importing.json(p),
+        import_last: importing.last_json(), unread_before: store::unread_prompt(data),
+    })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -1536,6 +1575,11 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(10)).expect("waited for the sync");
         assert_eq!(syncing.held().lock().unwrap().as_deref(), Some("20261123_100000"));
+    }
+
+    fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+        let body = recent_json(recent, importing, replays, data, now, account).unwrap();
+        serde_json::from_str(&body).unwrap()
     }
 
     /// /recent over a temp data folder holding `files`, after the startup sync, with the store's lock held or not.
