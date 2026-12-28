@@ -1355,6 +1355,9 @@ pub(crate) fn replay_stamp(date_time: &str) -> String {
     parse_replay_stamp(date_time).unwrap_or_else(|| local_now().replace(['-', ':'], "").replace('T', "_"))
 }
 
+#[cfg(all(test, windows))]
+mod recent_bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,6 +1565,28 @@ mod tests {
     }
 
     #[test]
+    fn recent_keeps_the_current_history_revision_even_during_sync() {
+        let data = std::env::temp_dir().join(format!("radar-recent-revision-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let store = Recent::open(Store::open(data.join("recent.jsonl")));
+        let get = || recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
+        assert_eq!(get()["history_revision"].as_u64(), Some(0));
+        store.ready.store(true, Ordering::Release);
+        let revision = u64::from(u32::MAX) + 2;
+        store.recovery.revision.store(revision, Ordering::Release);
+        let lock = store.store.lock().unwrap();
+        let busy = get();
+        assert_eq!(busy["syncing"], true);
+        assert_eq!(busy["history_revision"].as_u64(), Some(revision));
+        drop(lock);
+        store.recovery.revision.fetch_add(1, Ordering::Release);
+        let ready = get();
+        assert_eq!(ready["syncing"], false);
+        assert_eq!(ready["history_revision"].as_u64(), Some(revision + 1));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn recent_does_not_wait_for_a_running_sync() {
         let (rows, expected) = fixture_rows();
         let start = Instant::now();
@@ -1706,6 +1731,12 @@ mod tests {
             row("20261211_234000", "ranked", made.clone()),
         ];
         let got = recent_in("mistakes", &[("recent.jsonl", rows.concat()), ("expected.json", expected)], false);
+        assert_eq!(got["summary"], got["summaries"]["pvp"]);
+        for (id, mode) in [("20261211_230000", "clan"), ("20261211_233000", "pvp"), ("20261211_234000", "ranked")] {
+            assert_eq!(got["battles"][id]["mode"], mode);
+            let card = &got["summaries"][mode]["periods"]["today"]["rows"][0];
+            assert_eq!(card.get("mode").and_then(|v| v.as_str()), (mode != "pvp").then_some(mode));
+        }
         let of = |id: &str| got["battles"][id].get("mistakes").cloned();
         // the three counts and nothing else; not known is left out, as an older backend leaves it
         assert_eq!((of("20261211_230000"), of("20261211_231000"), of("20261211_232000")), (Some(made), Some(none), None));
