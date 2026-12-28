@@ -510,6 +510,8 @@ pub struct Settler {
     /// Logs with nothing left to do, and replays already tried as they were (size, written): some never get results.
     done: std::collections::HashSet<String>,
     tried: HashMap<String, (u64, SystemTime)>,
+    /// A replay was found but I/O failed. Give it another poll before packing even a day-old log.
+    retry: std::collections::HashSet<String>,
     looked: Option<Instant>,
     /// The battle just played goes into this table as soon as its replay is read, whoever asks for /recent or not.
     seen: Option<std::sync::Arc<crate::seen::Table>>,
@@ -536,7 +538,7 @@ const STALE: Duration = Duration::from_secs(86_400);
 
 impl Settler {
     pub fn new(logs: PathBuf, replays: PathBuf, blame: Option<Blame>) -> Self {
-        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default(), keep_unrecorded: false, gate: None, results: None }
+        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), retry: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default(), keep_unrecorded: false, gate: None, results: None }
     }
 
     pub fn with_gate(mut self, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -591,26 +593,55 @@ impl Settler {
             return None;
         }
         self.looked = Some(Instant::now());
+        // Only a complete, idle poll authorizes packing. Rebuild its exceptions so a replay
+        // that has rolled out of the game folder no longer holds its log open.
+        self.idle = false;
+        self.retry.clear();
         for id in log_ids(&self.logs).into_iter().take(NEWEST) {
             if self.done.contains(&id) {
                 continue;
             }
             // a packed log is closed: a line added now would start a .jsonl with nothing else in it
-            if !crate::own::file(&log_file(&self.logs, &id)) {
-                self.done.insert(id);
+            let path = log_file(&self.logs, &id);
+            if !crate::own::file(&path) {
+                if crate::own::absent(&path) {
+                    self.done.insert(id);
+                } else {
+                    self.retry.insert(id);
+                }
                 continue;
             }
             let Some(file) = find_replay(std::slice::from_ref(&self.replays), &id) else { continue };
-            let Some(now) = file.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?))) else { continue };
-            if self.tried.insert(id.clone(), now) == Some(now) {
+            let Some(now) = file.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?))) else {
+                self.retry.insert(id);
+                continue;
+            };
+            if self.tried.get(&id) == Some(&now) {
                 continue;
             }
-            let Some(log) = read_log_uncached(&self.logs, &id) else { continue };
+            let Some(log) = read_log_uncached(&self.logs, &id) else {
+                self.retry.insert(id);
+                continue;
+            };
             let Some(last) = unsettled(&log) else {
                 self.done.insert(id);
                 continue;
             };
-            let Some((arena, stream, mut results)) = replay::read(&file).ok().and_then(|(arena, stream)| replay::results(&stream).map(|r| (arena, stream, r))) else { continue };
+            let (arena, stream) = match replay::read(&file) {
+                Ok(pair) => pair,
+                Err(e) if transient_anyhow_io(&e) => {
+                    self.retry.insert(id);
+                    continue;
+                }
+                Err(_) => {
+                    self.tried.insert(id, now);
+                    continue;
+                }
+            };
+            let Some(mut results) = replay::results(&stream) else {
+                self.tried.insert(id, now);
+                continue;
+            };
             let recorded = crate::arena::recorded_json(&arena);
             if let Some(defs) = self.defs.as_deref().filter(|_| recorded || crate::arena::random_json(&arena)) {
                 add_sighted(defs, &arena, &stream, &mut results);
@@ -623,22 +654,24 @@ impl Settler {
                 if self.keep_unrecorded {
                     self.done.insert(id);
                 } else {
-                    match crate::own::remove_file(&log_file(&self.logs, &id)) {
+                    match crate::own::remove_file(&path) {
                         Ok(()) => {
                             invalidate_log_cache(&self.logs, &id);
                             eprintln!("{id}: 结算说这局是{}，不记", unrecorded_label(&arena));
                         }
-                        Err(e) => eprintln!("{id}: 不该记的局没删掉: {e}"),
+                        Err(e) => {
+                            eprintln!("{id}: 不该记的局没删掉: {e}");
+                            self.retry.insert(id);
+                        }
                     }
-                    // the battle's own loop may write the log again while it still looks players up: looked at once more
-                    self.tried.remove(&id);
                 }
                 continue;
             }
-            let battle = first_battle(&self.logs, &id).unwrap_or_default();
+            let battle = first_battle_of(&log).unwrap_or_default();
             let clan = battle["mode"] == "clan";
             let Some(mut line) = settle(last, &battle, &arena, &results, self.blame.as_ref()) else {
                 eprintln!("{id}: 结算里找不到伤害或经验，留着现在的数");
+                self.tried.insert(id, now);
                 continue;
             };
             // read when a battle is settled, not at the start: the first battle after an install downloads the expected values
@@ -655,9 +688,10 @@ impl Settler {
             let gap = if log.ends_with(b"\n") { "" } else { "\n" };
             // Labels stay on disk. Never publish them as part of the served frame.
             let disk = crate::research::settled_line(&log, &line, &file, &arena, &results);
-            let added = std::fs::OpenOptions::new().append(true).open(log_file(&self.logs, &id)).and_then(|mut f| f.write_all(format!("{gap}{}\n", disk.as_deref().unwrap_or(&line)).as_bytes()));
+            let added = std::fs::OpenOptions::new().append(true).open(path).and_then(|mut f| f.write_all(format!("{gap}{}\n", disk.as_deref().unwrap_or(&line)).as_bytes()));
             if let Err(e) = added {
                 eprintln!("{id}: 结算伤害没写进留底: {e}");
+                self.retry.insert(id);
                 continue;
             }
             invalidate_log_cache(&self.logs, &id);
@@ -685,7 +719,7 @@ impl Settler {
         }
         let now = Instant::now();
         for (n, id) in log_ids(&self.logs).into_iter().enumerate() {
-            if id == current || self.later.get(&id).is_some_and(|t| *t > now) {
+            if id == current || self.retry.contains(&id) || self.later.get(&id).is_some_and(|t| *t > now) {
                 continue;
             }
             let file = log_file(&self.logs, &id);
@@ -1848,6 +1882,75 @@ mod tests {
         out.extend_from_slice(&8u32.to_le_bytes());
         out.extend_from_slice(&EMPTY_STREAM);
         out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settlement_retries_sharing_violations_before_packing_stale_logs() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let id = "20261218_020000";
+        let log = "{\"battle\":{\"mode\":\"pvp\"}}\n{\"clock\":570.5,\"live\":{\"sec\":570,\"players\":[{\"account\":7,\"damage\":1000}]}}\n";
+        for (name, lock_replay, share) in [("replay-read", true, 0), ("log-read", false, 0), ("log-append", false, 1)] {
+            let (dir, write) = aged_logs(name);
+            let file = log_file(&dir, id);
+            let replay = dir.join(format!("{id}_test.korablireplay"));
+            write(id, log, STALE.as_secs() + 60);
+            std::fs::write(&replay, finished_lesta_replay()).unwrap();
+            let mut settler = Settler::new(dir.clone(), dir.clone(), None);
+            let lock = std::fs::File::options().read(true).share_mode(share).open(if lock_replay { &replay } else { &file }).unwrap();
+            assert!(settler.poll().is_none());
+            drop(lock);
+            assert_eq!(settler.pack(""), None, "{name}: allow another poll before packing");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), log);
+            // A failed append can have left half a line. The retry must reread the tail.
+            if share == 1 {
+                std::fs::File::options().append(true).open(&file).unwrap().write_all(b"{\"clock\":571.5").unwrap();
+            }
+            settler.looked = None;
+            assert_eq!(settler.poll().map(|(i, _)| i), Some(id.to_string()), "{name}");
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now() - STALE).unwrap();
+            settler.looked = None;
+            assert!(settler.poll().is_none());
+            assert_eq!(settler.pack("").as_deref(), Some(id));
+            assert_eq!(lines_back(&read_log(&dir, id).unwrap()).filter(|v| v["live"]["settled"] == true).count(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn settlement_remembers_replays_without_results_and_allows_packing() {
+        let (dir, write) = aged_logs("settle-no-results");
+        let id = "20261218_020000";
+        write(id, "{\"battle\":{}}\n{\"clock\":1,\"live\":{\"players\":[{\"account\":1}]}}\n", STALE.as_secs() + 60);
+        std::fs::write(dir.join(format!("{id}_test.korablireplay")), replay::training_room(false)).unwrap();
+        let mut settler = Settler::new(dir.clone(), dir.clone(), None);
+        assert!(settler.poll().is_none());
+        assert!(settler.tried.contains_key(id));
+        assert_eq!(settler.pack("").as_deref(), Some(id));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settlement_lock_does_not_block_other_logs_or_outlive_the_replay() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, write) = aged_logs("settle-rotated");
+        let (id, other) = ("20261218_020000", "20261218_010000");
+        for i in [id, other] {
+            write(i, "{\"battle\":{}}\n{\"clock\":1,\"live\":{\"players\":[{\"account\":7}]}}\n", STALE.as_secs() + 60);
+        }
+        let replay = dir.join(format!("{id}_test.korablireplay"));
+        std::fs::write(&replay, finished_lesta_replay()).unwrap();
+        let mut settler = Settler::new(dir.clone(), dir.clone(), None);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(&replay).unwrap();
+        assert!(settler.poll().is_none());
+        assert_eq!(settler.pack("").as_deref(), Some(other));
+        drop(lock);
+        std::fs::remove_file(replay).unwrap();
+        settler.looked = None;
+        assert!(settler.poll().is_none());
+        assert_eq!(settler.pack("").as_deref(), Some(id));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
