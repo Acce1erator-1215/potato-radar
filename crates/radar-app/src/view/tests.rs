@@ -3689,7 +3689,11 @@ fn review2_settings_import_row_unread_text_overlaps_label() {
         down: false,
     };
     let refused = Got { answer: recent::Answer { import_last: Some(recent::ImportLast { refused: true, ..Default::default() }), ..got.answer.clone() }, down: false };
-    for (g, full_zh) in [(&importing, "正在导入（123 / 1 024）"), (&done_got, "补了 12 局，3 局没查到 · 再补 ›"), (&refused, "没导入，数据目录写不了 · 再试 ›")] {
+    let interrupted = Got { answer: recent::Answer { import_last: Some(recent::ImportLast { interrupted: true, ..Default::default() }), ..got.answer.clone() }, down: false };
+    for (g, full_zh) in [
+        (&importing, "正在导入（123 / 1 024）"), (&done_got, "补了 12 局，3 局没查到 · 再补 ›"),
+        (&refused, "没导入，数据目录写不了 · 再试 ›"), (&interrupted, "导入中断，进度已保留 · 继续 ›"),
+    ] {
         crate::lang::set(Lang::Ja);
         let full_ja = crate::lang::t(full_zh);
         crate::lang::set(Lang::Zh);

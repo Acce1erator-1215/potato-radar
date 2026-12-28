@@ -64,6 +64,8 @@ enum Ended {
     Ran([usize; 3]),
     /// It never ran: its start could not be written (`go`, `start`).
     Refused,
+    /// The start is on disk, but this run could not finish.
+    Interrupted,
 }
 
 impl Status {
@@ -82,11 +84,12 @@ impl Status {
     }
 
     /// `import_last` of /recent: `{filled, skipped, left}` of the last run since the start, `{refused}` when it could not
-    /// begin, else null.
+    /// begin, `{interrupted}` if it will resume, else null.
     pub(crate) fn last_json(&self) -> Value {
         match *self.last.lock().unwrap() {
             Some(Ended::Ran([filled, skipped, left])) => json!({ "filled": filled, "skipped": skipped, "left": left }),
             Some(Ended::Refused) => json!({ "refused": true }),
+            Some(Ended::Interrupted) => json!({ "interrupted": true }),
             None => Value::Null,
         }
     }
@@ -293,7 +296,10 @@ pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Ser
             // every battle has its log, or never will: the next click starts a new month
             Ok(0) => drop(radar_core::own::remove_file(&marker)),
             Ok(left) => eprintln!("导入录像：{left} 局的战绩没查到，下次启动或再点一次接着补"),
-            Err(e) => eprintln!("导入录像中断: {e:#}"),
+            Err(e) => {
+                *status.last.lock().unwrap() = Some(Ended::Interrupted);
+                eprintln!("导入录像中断: {e:#}");
+            }
         }
         if let Some(l) = &learner {
             l.kick();
@@ -338,7 +344,8 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     let since_id = (since > 0).then(|| history::format_battle_time(since)).flatten();
     {
         let (recent, replays, logs) = (recent.clone(), cfg.replays.clone(), logs.clone());
-        tokio::task::spawn_blocking(move || recent.sync_now_since(&replays, &logs, since_id.as_deref())).await?;
+        // On failure the snapshot may still be empty. Keep import.json for the next run.
+        tokio::task::spawn_blocking(move || recent.sync_now_since(&replays, &logs, since_id.as_deref())).await??;
     }
     let mut files = Vec::new();
     for dir in &cfg.replays {
@@ -1970,6 +1977,39 @@ mod tests {
         eprintln!("l02-10 benchmark ({} replays): sequential={seq_secs:.2}s, parallel={par_secs:.2}s, speedup={:.2}x", seq_logs.len(), seq_secs / par_secs.max(0.001));
         let _ = std::fs::remove_dir_all(&seq_data);
         let _ = std::fs::remove_dir_all(&par_data);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_unreadable_recent_store_keeps_the_import_start_for_a_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (cfg, _, ids) = folder("locked-recent");
+        let path = cfg.data.join("recent.jsonl");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let start = |recent, status| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(tx); // no more clicks, only a pending import can run
+            run(cfg.clone(), recent, Arc::new(Mutex::new(Served::default())), status, rx,
+                read("all_current".into()), filler(usize::MAX, seen.clone()), None)
+        };
+
+        let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let recent = Arc::new(Recent::open(store::Store::open(path.clone())));
+        let status = Arc::new(Status::default());
+        *status.last.lock().unwrap() = Some(Ended::Ran([2, 0, 0]));
+        let since = go(&cfg.data, &status, &recent).unwrap();
+        start(recent, status.clone()).await;
+        assert!(!status.busy() && seen.lock().unwrap().is_empty());
+        assert_eq!(marked(&cfg.data).unwrap(), Some(since));
+        assert_eq!(status.last_json(), json!({ "interrupted": true }));
+
+        drop(held);
+        let next = Arc::new(Status::default());
+        start(Arc::new(Recent::open(store::Store::open(path))), next.clone()).await;
+        assert_eq!(seen.lock().unwrap().len(), ids.len());
+        assert_eq!(next.last_json(), json!({ "filled": ids.len(), "skipped": 0, "left": 0 }));
+        assert!(!resumes(&cfg.data));
+        std::fs::remove_dir_all(&cfg.data).unwrap();
     }
 
     #[tokio::test]
