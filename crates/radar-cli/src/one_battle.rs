@@ -1390,8 +1390,10 @@ fn start_live_log(data: &Path, path: &Path, battle: &str, seats: &str, research:
         return Ok(None);
     }
     if !radar_core::own::absent(path) {
-        let log = bounded_log(path)?;
-        if log.lines().rev().filter(|l| l.contains("\"settled\"")).any(|l| {
+        // A crash can cut the last line mid-character. Earlier complete lines still decide whether the log is closed.
+        let log = bounded_log_bytes(path)?;
+        let lines = log.rsplit(|&b| b == b'\n').filter_map(|line| std::str::from_utf8(line).ok());
+        if lines.filter(|l| l.contains("\"settled\"")).any(|l| {
             serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["live"]["settled"] == true)
         }) {
             return Ok(None);
@@ -2223,10 +2225,14 @@ pub(crate) fn write_log(path: &Path, battle: &str, seats: &str, live: &[String],
 }
 
 fn bounded_log(path: &Path) -> Result<String> {
+    Ok(String::from_utf8(bounded_log_bytes(path)?)?)
+}
+
+fn bounded_log_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     anyhow::ensure!(radar_core::own::file(path), "日志路径变了");
-    let mut original = String::new();
-    std::fs::File::open(path)?.take((64 << 20) + 1).read_to_string(&mut original)?;
+    let mut original = Vec::new();
+    std::fs::File::open(path)?.take((64 << 20) + 1).read_to_end(&mut original)?;
     anyhow::ensure!(original.len() <= 64 << 20, "日志太大");
     Ok(original)
 }
@@ -2464,6 +2470,25 @@ mod tests {
         assert!(begin().is_none());
         assert!(!path.exists());
         assert_eq!(history::players(&logs, "20261219_120000").unwrap()[0]["damage"], 81700);
+    }
+
+    #[test]
+    fn reconnect_after_a_torn_utf8_tail_still_respects_a_complete_settlement() {
+        let data = std::env::temp_dir().join(format!("radar-torn-tail-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let _clean = CleanDir(data.clone());
+        let path = data.join("live-log/20261219_120000.jsonl");
+        let begin = || start_live_log(&data, &path, "{}", "null", &serde_json::Value::Null).unwrap();
+        let torn = b"{\"live\":{\"name\":\"\xe6\xb5";
+        begin().unwrap().write_all(torn).unwrap();
+
+        let mut resumed = begin().expect("unfinished battle should resume");
+        resumed.write_all(b"{\"live\":{\"settled\":true}}\n").unwrap();
+        resumed.write_all(torn).unwrap();
+        drop(resumed);
+        let settled = std::fs::read(&path).unwrap();
+        assert!(begin().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), settled);
     }
 
     #[test]
