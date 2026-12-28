@@ -1705,9 +1705,11 @@ pub fn round(answer: &Answer, players: &[RawPlayer], opts: Options) -> Round {
     }
     let mut out = Round::default();
     let mut seen = std::collections::HashSet::new();
+    let now = crate::feedback::unix_now();
     for h in answer.accounts.iter().filter(|h| h.fresh(STATS_FRESH) && accept_hit(h)) {
         let Some(&i) = at.get(&h.id) else { continue };
-        if !seen.insert(h.id) {
+        // Even a trusted hit within its TTL can predate the local row. Keep that row on the normal refresh path.
+        if !seen.insert(h.id) || players[i].evidence.local_age(now).is_some_and(|age| age < h.age) {
             continue;
         }
         let mut r = hit_row(&players[i], h, opts, "relay");

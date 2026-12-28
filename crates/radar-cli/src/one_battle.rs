@@ -6857,6 +6857,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn newer_local_rows_survive_fresh_relay_hits_and_still_refresh() {
+        use serde_json::{json, Value};
+        let data = std::env::temp_dir().join(format!("potato-radar-relay-age-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let _clean = CleanDir(data.clone());
+        let file = data.join("tempArenaInfo.json");
+        let log_dir = data.join("live-log");
+        let region = game::Region::Asia;
+        let opts = fetch::Options { mode: plan_a::Mode::NoApi, ..Default::default() };
+        let roster = [
+            (1, 2_000_004_001, "RelayNewer"), (2, 2_000_004_002, "LocalNewer"),
+            (3, 2_000_004_003, "StillHidden"), (4, 2_000_004_004, "NowHidden"),
+        ];
+        let vehicles: Vec<_> = roster.iter().map(|&(id, _, name)| {
+            json!({"id":id, "name":name, "relation":if id == 1 { 0 } else { 2 }, "shipId":3248404240_u64})
+        }).collect();
+        std::fs::write(&file, json!({"clientVersionFromXml":"15,11,0,1", "vehicles":vehicles, "matchGroup":"pvp", "dateTime":"19.12.2026 12:00:00"}).to_string()).unwrap();
+        write_test_roster_files(&data, &roster);
+        std::fs::write(data.join("expected.json"), r#"{"data":{"3248404240":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
+
+        // Same account in each pair: 101 battles at age 60s vs 100 at 600s. Both qualify as fresh.
+        let combat = |battles| fetch::Combat { battles, wins: 50, damage: 5_000_000, frags: 80, survived: 40 };
+        let names = roster.map(|(_, _, name)| name.to_string());
+        let mut cache = cache::PlayerCache::load(Some(data.join("players.json")));
+        let plan = cache.plan(region, &names, opts, 0);
+        let rows = roster.map(|(i, id, name)| {
+            let mut p = fetch::RawPlayer::new(name);
+            p.account_id = Some(id.to_string());
+            p.status = if i == 3 { fetch::Status::Hidden } else { fetch::Status::Ready };
+            if i != 3 {
+                p.overall = combat(if i == 1 { 100 } else { 101 });
+                p.solo = p.overall;
+                p.ships.insert("3248404240".into(), p.overall);
+            }
+            p
+        });
+        cache.store(region, &plan, &rows, opts, true);
+        let hits = roster.map(|(i, id, name)| {
+            cache.backdate(region, name, if i == 1 || i == 4 { 600 } else { 60 });
+            if i == 4 {
+                let zero = fetch::Combat::default();
+                return json!({"id":id, "age":60, "trusted":true, "data":{"account":{"hidden":true,"pvp":zero,"solo":zero}, "ships":{}}});
+            }
+            let c = combat(if i == 1 { 101 } else { 100 });
+            json!({"id":id, "age":if i == 1 { 60 } else { 600 }, "trusted":true,
+                "data":{"account":{"hidden":false,"pvp":c,"solo":c}, "ships":{"3248404240":c}}})
+        });
+        cache.save().unwrap();
+        let reply = json!({"accounts":hits, "clans_of":[], "ladders":[], "ticket":null, "tasks":[]});
+        let (addr, server) = stand_in_relay(vec![("/v1/lookup", "200 OK", reply.to_string())]).await;
+        std::fs::write(data.join(relay::PLACE_FILE), json!({"urls":[format!("http://{addr}")], "ca":"", "issued":1, "public":false}).to_string()).unwrap();
+        std::fs::write(data.join("relay-key.txt"), "1.secret\n").unwrap();
+        let relay = Arc::new(Relay::new_plain_for_test(&data).unwrap());
+        let mut clients = fetch::Clients::new().unwrap();
+        clients.wg.answer = Some(Arc::new(|_| (Duration::ZERO, None)));
+        let state = Arc::new(Mutex::new(Served::default()));
+        let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
+        let mut refresh_mask = Vec::new();
+        one_battle_with(
+            &file, arena::read_arena(&file).unwrap(), region, RegionSource::Detected, &data, opts, false, None, Some(&relay), None,
+            &[], &state, &log_dir, &mut settle, || true, clients,
+            |_, _, plan, _, tx, refresh| {
+                if refresh { refresh_mask = plan.need_stats.clone(); }
+                async move {
+                    for (i, p) in plan.players.iter().enumerate().filter(|(i, _)| plan.need_stats[*i]) {
+                        drop(tx.send((i, fetch::Update::Stats(fetch::RawPlayer::new(&p.name)), refresh)));
+                    }
+                }
+            },
+        ).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+
+        let ui: Value = serde_json::from_str(state.lock().unwrap().battle.as_deref().unwrap()).unwrap();
+        let log = std::fs::read_to_string(log_dir.join("20261219_120000.jsonl")).unwrap();
+        let head: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        for view in [&ui, &head["battle"]] {
+            assert_eq!(view["allies"]["players"][0]["overall"]["battles"], 101);
+            assert_eq!(enemy(view, "LocalNewer")["overall"]["battles"], 101);
+            assert_eq!(enemy(view, "StillHidden")["status"], "hidden");
+            assert_eq!(enemy(view, "NowHidden")["status"], "hidden");
+        }
+        assert_eq!(refresh_mask, [false, true, true, false]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_fresh_recomputes_opening_extras_plan() {
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("potato-radar-m3-extras-{}", std::process::id()));
@@ -6879,6 +6964,7 @@ mod tests {
         let seed_plan = cache.plan(game::Region::Asia, &["HasKarma".into()], fetch::Options::default(), cache::KEEP_SECS);
         let seed_row = fetch::RawPlayer { account_id: Some("2000004002".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("HasKarma") };
         cache.store(game::Region::Asia, &seed_plan, &[seed_row], fetch::Options::default(), true);
+        cache.backdate(game::Region::Asia, "HasKarma", 60); // let the 30s relay hit supply the missing karma
         cache.save().unwrap();
 
         let no_karma_stats = serde_json::json!({
