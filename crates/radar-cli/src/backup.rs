@@ -213,7 +213,13 @@ impl Backup {
                     continue;
                 }
             }
-            let bytes = read(name)?;
+            // A duplicate log is only opened to compare owners. If this optional copy
+            // is damaged, keep the local log and still import the rest of the backup.
+            let bytes = match read(name) {
+                Ok(bytes) => bytes,
+                Err(_) if exists => continue,
+                Err(e) => return Err(e),
+            };
             if local.is_some_and(|a| log_owner(name, &bytes).is_some_and(|b| a != b)) {
                 conflicts.insert(id);
                 continue;
@@ -829,6 +835,31 @@ mod tests {
         assert_eq!(said["results"], 2);
         assert_eq!(backup.recent.rows().len(), 2);
         assert_eq!(serde_json::from_slice::<Map<String, Value>>(&std::fs::read(data.join(RESULTS)).unwrap()).unwrap(), results);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_bad_crc_on_a_duplicate_log_does_not_abort_the_other_imports() {
+        let bad = "live-log/20261201_100000.jsonl";
+        let good = "live-log/20261201_110000.jsonl";
+        let mine = r#"{"battle":{"allies":{"players":[{"is_self":true,"account_id":"2000000001"}]}}}"#;
+        let (data, backup) = folder("duplicate-crc", &[(bad, mine)]);
+        let mut out = Writer::new(Vec::new(), AT);
+        out.add(bad, b"x").unwrap();
+        out.add(good, b"{}\n").unwrap();
+        let mut bytes = out.finish().unwrap();
+        bytes[30 + bad.len()] ^= 1; // first stored payload, after local header and name
+        let mut check = Archive::open(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(check.read(bad).unwrap_err().to_string().contains("CRC"));
+        let zip = data.join("duplicate.zip");
+        std::fs::write(&zip, &bytes).unwrap();
+        let said = run(&backup, true, &zip);
+        assert_eq!(said["logs"], 1, "{said}");
+        assert_eq!(std::fs::read_to_string(data.join(bad)).unwrap(), mine);
+        assert_eq!(std::fs::read(data.join(good)).unwrap(), b"{}\n");
+        let (fresh, empty) = folder("missing-crc", &[]);
+        assert!(run(&empty, true, &zip)["error"].is_string(), "a required log must still pass CRC");
+        std::fs::remove_dir_all(fresh).unwrap();
         std::fs::remove_dir_all(data).unwrap();
     }
 
