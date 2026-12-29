@@ -3450,6 +3450,61 @@ fn nav_theme_switch_shares_the_setting_and_survives_overflow() {
 }
 
 #[test]
+fn dark_style_round_trips_without_changing_the_theme_switch() {
+    use view::DarkStyle;
+    for old in [r#"{"prefs":{"dark":true}}"#, r#"{"prefs":{"dark":true,"dark_style":"Future"}}"#] {
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert!(saved.prefs.dark);
+        assert_eq!(saved.prefs.dark_style, DarkStyle::Original);
+    }
+    let mut r = radar(720.0);
+    r.go(Tab::Settings);
+    r.settle();
+    let import = r.at(Hit::Import).unwrap();
+    r.press(Hit::Toggle(Toggle::Dark));
+    assert_eq!(r.at(Hit::Import), Some(import));
+    for style in [DarkStyle::Graphite, DarkStyle::Fog, DarkStyle::Original] {
+        r.press(Hit::DarkStyle(style));
+        assert!(r.view.prefs.dark && r.saved.prefs.dark);
+        assert_eq!(r.saved.prefs.dark_style, style);
+        r.press(Hit::NavTheme);
+        assert!(r.at(Hit::DarkStyle(style)).is_none());
+        let restored: Saved = serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap();
+        assert!(!restored.prefs.dark);
+        assert_eq!(restored.prefs.dark_style, style);
+        r.press(Hit::Toggle(Toggle::Dark));
+        assert!(r.view.prefs.dark);
+        assert_eq!(r.view.prefs.dark_style, style);
+    }
+}
+
+#[test]
+fn dark_choices_fit_beside_the_switch_in_every_language() {
+    use view::DarkStyle;
+    let mut r = radar(720.0);
+    r.go(Tab::Settings);
+    r.view.prefs.dark = true;
+    for (lang, _) in Lang::ALL {
+        r.view.prefs.lang = lang;
+        for size in [(480.0, 720.0), (640.0, 540.0), (1060.0, 720.0)] {
+            r.view.size = size;
+            r.bump_scene();
+            r.settle();
+            let switch = r.at(Hit::Toggle(Toggle::Dark)).unwrap();
+            let mut x = switch.x;
+            for style in [DarkStyle::Fog, DarkStyle::Graphite, DarkStyle::Original] {
+                let hit = Hit::DarkStyle(style);
+                let rect = r.at(hit).unwrap();
+                assert!(rect.right() <= x && rect.y == switch.y && rect.h == 48.0, "{lang:?} {size:?} {rect:?}");
+                assert_eq!(r.hit(rect.x + rect.w / 2.0, rect.y + 24.0), Some(hit));
+                x = rect.x;
+            }
+            assert_eq!(r.hit(x - 10.0, switch.y + 24.0), Some(Hit::Toggle(Toggle::Dark)));
+        }
+    }
+}
+
+#[test]
 fn h1_overflow_menu_click_does_not_pass_through() {
     let (_, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());

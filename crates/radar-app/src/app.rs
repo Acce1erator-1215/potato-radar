@@ -2393,6 +2393,10 @@ impl Radar {
                 self.view.prefs.maps = which;
                 self.save();
             }
+            Hit::DarkStyle(style) => {
+                self.view.prefs.dark_style = style;
+                self.save();
+            }
             Hit::Lang(which) => {
                 self.view.prefs.lang = which;
                 crate::lang::set(which);

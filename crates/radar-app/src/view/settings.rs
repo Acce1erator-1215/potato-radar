@@ -49,7 +49,11 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         choices(pen, row, shown.into_iter().map(|(which, text)| (Hit::Maps(which), text, on(which))), v.hover);
     }
     let row = next(pen);
-    toggle(pen, row, Toggle::Dark, "深色模式", v.prefs.dark, "set_dark");
+    if v.prefs.dark {
+        dark_choices(pen, row, v);
+    } else {
+        toggle(pen, row, Toggle::Dark, "深色模式", false, "set_dark");
+    }
     let row = next(pen);
     toggle(pen, row, Toggle::Karma, "显示人品", v.prefs.karma, "set_karma");
     let row = next(pen);
@@ -309,18 +313,39 @@ fn slot(pen: &mut Pen, top: f32, i: usize) -> f32 {
 
 /// Choices at the right of a row, as they are written: the one in use dark and underlined.
 fn choices(pen: &mut Pen, row: f32, list: impl DoubleEndedIterator<Item = (Hit, impl AsRef<str>, bool)>, hover: Option<Hit>) {
-    let mut x = pen.pane.1 - 16.0;
+    choices_at(pen, row, pen.pane.1 - 16.0, 16.0, list, hover);
+}
+
+/// Return the left edge of the first hit target, so a switch can share the row.
+fn choices_at(pen: &mut Pen, row: f32, mut x: f32, size: f32, list: impl DoubleEndedIterator<Item = (Hit, impl AsRef<str>, bool)>, hover: Option<Hit>) -> f32 {
     for (hit, text, on) in list.rev() {
         let text = text.as_ref();
-        let ink = choice(16.0, on, hover == Some(hit));
+        let ink = choice(size, on, hover == Some(hit));
         let w = pen.wide(text, ink);
-        pen.put(text, x, row + 12.0 + base(24.0, 16.0), Align::Right, ink);
+        pen.put(text, x, row + 12.0 + base(24.0, size), Align::Right, ink);
         if on {
             pen.fill(x - w, row + 37.0, w, 2.0, 0.0, INK);
         }
         pen.hit(Rect::new(x - w - 8.0, row, w + 16.0, 48.0), hit);
         x -= w + 16.0;
     }
+    x + 8.0
+}
+
+/// Keep the checkbox where it was and the replay import row in view, even in a short window.
+fn dark_choices(pen: &mut Pen, row: f32, v: &View) {
+    let (left, right) = pen.pane;
+    let styles = [(DarkStyle::Original, "深海蓝"), (DarkStyle::Graphite, "石墨黑"), (DarkStyle::Fog, "雾黑")];
+    let size = if right - left < 400.0 { 14.0 } else { 16.0 };
+    let items = styles.into_iter().map(|(style, name)| (Hit::DarkStyle(style), crate::lang::t(name), style == v.prefs.dark_style));
+    let start = choices_at(pen, row, right - 52.0, size, items, v.hover);
+    pen.tip(Rect::new(start, row, right - 44.0 - start, 48.0), "set_dark_style");
+    for rect in [Rect::new(right - 44.0, row, 44.0, 48.0), Rect::new(left, row, start - left, 48.0)] {
+        pen.hit(rect, Hit::Toggle(Toggle::Dark));
+        pen.tip(rect, "set_dark");
+    }
+    pen.ell("深色模式", left + 16.0, row + 10.5 + base(27.0, 18.0), start - left - 24.0, Align::Left, (18.0, 400, INK));
+    pen.check(Rect::new(right - 36.0, row + 14.0, 20.0, 20.0), 2.0, true);
 }
 
 /// A row's name on the left.

@@ -13,6 +13,10 @@
 "只看这名玩家本轮交火的可见交换，50 分表示相当。超过 20 秒未接触就收起，重新接战时按对手和间隔判断是否续算。": ["Visible exchanges in this player's current fight only. An even fight scores 50. Hidden after 20 seconds without contact. The opponents and time gap determine whether the fight resumes.", "このプレイヤーの現在の交戦で観測できた交換のみ。50 は互角。接触が 20 秒を超えて途絶えると非表示。再接触時は相手と間隔で継続を判定します。", "只看這名玩家本輪交火的可見交換，50 分表示相當。超過 20 秒未接觸就收起，重新接戰時按對手和間隔判斷是否續算。"],
 "开战前，比较原阵容与用同等级同舰种平均战绩替换此人后的本队胜率。正数表示原阵容更高，单位为百分点（pp）。各人的差值不能相加。": ["Opening win chance for this player's team minus the estimate with an average same-tier, same-class replacement, in percentage points (pp). Do not add individual differences.", "開戦前の所属チームの勝率から、この人を同 Tier・同艦種の平均的なプレイヤーに替えたときの推定値を引いた差（パーセントポイント、pp）。各人の値は合算できません。", "開戰前，比較原陣容與用同等級同艦種平均戰績替換此人後的本隊勝率。正數表示原陣容更高，單位為百分點（pp）。各人的差值不能相加。"],
 "深色模式": ["Dark mode", "ダークモード", "深色模式"],
+"深海蓝": ["Deep Sea", "深海ブルー", "深海藍"],
+"石墨黑": ["Graphite", "黒鉛", "石墨黑"],
+"雾黑": ["Fog", "ミスト", "霧黑"],
+"选择主窗口的深色配色。切回浅色后仍会记住选择。": ["Choose a dark palette for the main window. Switching to light mode keeps this choice.", "メイン画面のダークモードの配色を選びます。ライトモードに戻しても設定は保持されます。", "選擇主視窗的深色配色。切回淺色後仍會記住選擇。"],
 "浅色模式": ["Light mode", "ライトモード", "淺色模式"],
 "切换主窗口和新打开的界面设置页的配色。": ["Switch colors for the main window and newly opened layout pages.", "メイン画面と次に開くレイアウト設定画面の配色を切り替えます。", "切換主視窗和新開啟的介面設定頁的配色。"],
 "本船 {} 场": [

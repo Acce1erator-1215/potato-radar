@@ -27,6 +27,12 @@ pub(super) struct Pen<'a> {
     pub(super) maps: Maps,
     pub(super) turn: f32,
     pub(super) spinning: bool,
+    /// Hover follows the held thumb until the pointer is released.
+    active_thumb: Option<Hit>,
+    /// Player ratings have their own light palette. Keep the original draws
+    /// together so that the fill and its contrasting text travel as a pair.
+    pub(super) light_ratings: bool,
+    ratings: Vec<std::ops::Range<usize>>,
     pub(super) list: Option<Bar>,
     pub(super) rows: Option<Bar>,
     pub(super) ships: Option<Bar>,
@@ -80,6 +86,9 @@ impl<'a> Pen<'a> {
             maps: v.prefs.maps,
             turn: v.turn,
             spinning: false,
+            active_thumb: v.hover.filter(|_| v.prefs.neutral_dark()),
+            light_ratings: v.prefs.neutral_dark(),
+            ratings: Vec::new(),
             list: None,
             rows: None,
             ships: None,
@@ -88,6 +97,22 @@ impl<'a> Pen<'a> {
             said: Vec::new(),
         }
     }
+    /// Record only actual rating blocks, never other uses of the same RGB
+    /// (for example the wind chart and supporter buttons).
+    pub(super) fn rating_from(&mut self, first: usize) {
+        if self.light_ratings && first < self.items.len() {
+            self.ratings.push(first..self.items.len());
+        }
+    }
+
+    pub(super) fn darken(&mut self, mut first: usize, style: DarkStyle) {
+        for span in self.ratings.drain(..) {
+            dark::apply(&mut self.items[first..span.start], style);
+            first = span.end;
+        }
+        dark::apply(&mut self.items[first..], style);
+    }
+
     /// What of `r` can be pointed at.
     pub(super) fn seen(&self, r: Rect) -> Option<Rect> {
         let (x, y) = (r.x.max(self.clip.x), r.y.max(self.clip.y));
@@ -206,7 +231,9 @@ impl<'a> Pen<'a> {
             let (lx, vx) = if i % 2 == 0 { (left, v0) } else { (l1, v1) };
             let mut at = lx;
             if swatch {
+                let swatch = self.items.len();
                 self.fill(lx, line - 11.0, 10.0, 10.0, 2.0, Color::hex(recent::LEVEL_COLORS[i.min(7)], 1.0));
+                self.rating_from(swatch);
                 at += 16.0;
             }
             self.text(k, at, line, Align::Left, label);
@@ -223,6 +250,7 @@ impl<'a> Pen<'a> {
     /// A scrollbar's thumb: the right pane's is a shade darker than those of 战绩 and 历史, as in the prototypes.
     pub(super) fn bar(&mut self, bar: &Bar, at: &Scroll, hit: Hit, color: Color) {
         let Some(t) = at.thumb(bar.track()) else { return };
+        let color = if self.active_thumb == Some(hit) && color == parts::THUMB { dark::ACTIVE_THUMB } else { color };
         self.fill(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0, 3.0, color);
         self.hit(t, hit);
     }

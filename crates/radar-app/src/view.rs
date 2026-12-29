@@ -718,11 +718,22 @@ impl Layout {
     }
 }
 
+/// Turning dark mode off keeps this choice for the next time it is turned on.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DarkStyle {
+    Graphite,
+    Fog,
+    #[default]
+    #[serde(other)]
+    Original,
+}
+
 /// The settings: Chinese ship names, and what an opened player shows.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(default)]
 pub struct Prefs {
     pub dark: bool,
+    pub dark_style: DarkStyle,
     pub zh: bool,
     pub karma: bool,
     pub yuyuko: bool,
@@ -776,6 +787,10 @@ pub struct Prefs {
     pub streamer: bool,
 }
 impl Prefs {
+    fn neutral_dark(&self) -> bool {
+        self.dark && self.dark_style != DarkStyle::Original
+    }
+
     /// The six beside each player: once the battle runs, those picked for it (user, 2026-12-17: "不能开打前和开打后显示
     /// 不同的信息吗"), or those for before it when none were.
     pub fn shown(&self, live: bool) -> [Option<Fig>; Fig::MOST] {
@@ -799,6 +814,7 @@ impl Default for Prefs {
         // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"; 2026-12-16: "下版本发版默认把个人修正勾上吧"
         Self {
             dark: false,
+            dark_style: DarkStyle::Original,
             zh: true,
             karma: true,
             yuyuko: true,
@@ -944,6 +960,7 @@ pub enum Hit {
     Figs,
     /// One of the three names a map goes by, in 设置.
     Maps(Maps),
+    DarkStyle(DarkStyle),
     /// One of the three languages, in 设置.
     Lang(Lang),
     /// The project's page on GitHub, and its Privacy Policy page (Store edition), in 设置.
@@ -1328,19 +1345,22 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     }
     // the tab bar stays where it is
     let (_, overflow, more_rect, nav_bar) = nav(&mut pen, m, d, v);
-    // underneath: the ground and the left column (or compact top summary bar)
+    // Finish the body before moving its items behind the overlays. Rating
+    // spans refer to the current draw list, and the sidebar has its own palette.
+    if v.prefs.dark {
+        pen.darken(0, v.prefs.dark_style);
+    }
     let mut items = std::mem::take(&mut pen.items);
     pen.section("ground");
-    pen.fill(pane_left, 0.0, w - pane_left, h, 0.0, if v.prefs.dark { dark::CANVAS } else { GROUND });
+    pen.fill(pane_left, 0.0, w - pane_left, h, 0.0, if v.prefs.dark { dark::canvas(v.prefs.dark_style) } else { GROUND });
     let side_bar = if compact {
         side::compact_bar(&mut pen, m, w, NAV, v);
         None
     } else {
         side::standing(&mut pen, m, d, h, v, v.fx)
     };
-    // The summary already interpolates in its own palette. Recolour only the rest.
-    let content_start = pen.items.len();
     pen.items.append(&mut items);
+    let overlays = pen.items.len();
     if v.nav_menu && !overflow.is_empty() && let Some(anchor) = more_rect {
         nav_menu(&mut pen, anchor, &overflow, v);
     }
@@ -1362,7 +1382,7 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
     if v.prefs.dark {
-        dark::apply(&mut pen.items[content_start..]);
+        pen.darken(overlays, v.prefs.dark_style);
     }
     let wanted = PAGE_H + strip;
     let has_bar = pane.is_some();
@@ -1583,6 +1603,9 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
             pen.tip(rect, "set_dark");
         } else {
             pen.text(text, rx, top + 7.25 + base(22.5, link_sz), Align::Right, ink);
+            if on && v.prefs.neutral_dark() {
+                pen.fill(rect.x, top + 35.0, rect.w, 2.0, 0.0, INK);
+            }
         }
         pen.hit(rect, *hit);
         rx -= w + right_gap;
@@ -1667,13 +1690,14 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
     for (i, (hit, text)) in items.iter().enumerate() {
         let ry = y + 4.0 + i as f32 * item_h;
         let r = Rect::new(x + 4.0, ry, w - 8.0, item_h);
-        if v.hover == Some(*hit) || *hit == Hit::Tab(v.tab) {
-            pen.fill(r.x, r.y, r.w, r.h, 5.0, HOVER);
+        let on = *hit == Hit::Tab(v.tab);
+        if v.hover == Some(*hit) || on {
+            pen.fill(r.x, r.y, r.w, r.h, 5.0, if on && v.prefs.neutral_dark() { dark::SELECTED } else { HOVER });
         }
         if *hit == Hit::NavTheme {
             theme_icon(pen, v, x + w - 23.0, ry + item_h / 2.0);
         }
-        pen.text(text, x + 14.0, ry + base(item_h, 14.0), Align::Left, choice(14.0, *hit == Hit::Tab(v.tab), v.hover == Some(*hit)));
+        pen.text(text, x + 14.0, ry + base(item_h, 14.0), Align::Left, choice(14.0, on, v.hover == Some(*hit)));
         pen.hit(r, *hit);
     }
     // Backdrop hit after menu items (so menu items win first), and both prepended ahead of underlying page hits.

@@ -69,6 +69,12 @@ const LEGEND: Color = Color::hex(PULL_COLORS[7], 1.0);
 /// Below this many battles on the ship, its win rate and average damage stay ungraded (the ranked presentation has its own sample rule).
 const SHIP_MIN_BATTLES: f64 = 20.0;
 
+/// Only the foregrounds used by graded figures. Identical RGBs on other
+/// surfaces still go through the dark theme (notably the two wind colours).
+pub(super) fn rating_ink(rgb: u32) -> bool {
+    LT.contains(&rgb) || BT.contains(&rgb) || PULL_T.contains(&rgb) || PULL_COLORS.contains(&rgb)
+}
+
 fn lt(l: Option<usize>) -> Color {
     l.map_or(SOFT, |l| Color::hex(LT[l], 1.0))
 }
@@ -400,7 +406,9 @@ fn division(pen: &mut Pen, d: &Division, c: Column, top: f32, mut row: impl FnMu
         }
         y = row(pen, i, x, w, y);
     }
+    let stripe = pen.items.len();
     pen.fill(if c.mirror { c.x + c.w - STRIPE } else { c.x }, top, STRIPE, y - top, 2.0, color);
+    pen.rating_from(stripe);
     y + 4.0
 }
 
@@ -549,6 +557,7 @@ pub(super) fn pill(pen: &mut Pen, text: &str, band: u8, faint: bool, at: Rect, l
         return pen.text(text, middle, line, Align::Center, (15.0, 600, if faint { INK } else { WHITE }));
     };
     let color = Color::hex(hex, 1.0);
+    let block = pen.items.len();
     pen.fill(at.x, at.y, at.w, at.h, 4.0, if faint { Color { a: 0.16, ..color } } else { color });
     let ink = match band {
         _ if faint => color,
@@ -556,6 +565,9 @@ pub(super) fn pill(pen: &mut Pen, text: &str, band: u8, faint: bool, at: Rect, l
         _ => WHITE,
     };
     pen.text(text, middle, line, Align::Center, (15.0, 600, ink));
+    if !faint {
+        pen.rating_from(block);
+    }
 }
 
 /// Whether the damage block of a `dead` player is `SUNK`: only while the battle runs, once it is over the block goes by
@@ -739,8 +751,12 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     let extra = 16.0 * reason_lines.len() as f32;
     let h = if short { SHORT } else { ROW + extra };
     let cell = Rect::new(c.x, top, c.w, h);
-    if v.hover == Some(Hit::Player(c.enemy, i)) || v.open == Some((c.enemy, i)) {
-        pen.fill(cell.x, cell.y, cell.w, cell.h, 5.0, HOVER);
+    let open = v.open == Some((c.enemy, i));
+    let hovered = v.hover == Some(Hit::Player(c.enemy, i));
+    // The self marker remains visible even when its detail panel is open.
+    if (hovered || open) && !(p.is_self && v.prefs.neutral_dark()) {
+        let fill = if open && v.prefs.neutral_dark() { dark::SELECTED } else { HOVER };
+        pen.fill(cell.x, cell.y, cell.w, cell.h, 5.0, fill);
     } else if p.is_self {
         pen.fill(cell.x, cell.y, cell.w, cell.h, 6.0, ME);
         pen.item(Kind::Border { rect: cell, radius: 6.0, color: Color { a: 0.45, ..US }, width: 1.5 });
@@ -759,6 +775,7 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     let center = c.place(PULL_W / 2.0);
     let slot = Rect::new(center - 20.0, top + 3.0, 40.0, h - 6.0);
     let value = pull(m, p).filter(|x| x.is_finite() && p.status == "ready" && p.overall.is_some());
+    let contribution = pen.items.len();
     let (text, ink) = if let Some(points) = value {
         let band = level(Some(points), &PULL).unwrap_or(3);
         let faded = greyed(m, dead);
@@ -768,6 +785,9 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
         ("–".to_string(), LABEL)
     };
     pen.text(&text, center, top + base(h, 15.0), Align::Center, (15.0, 700, ink));
+    if value.is_some() && !greyed(m, dead) {
+        pen.rating_from(contribution);
+    }
     pen.tip(slot, "roster_contribution");
     let c = Column { x: if c.mirror { c.x } else { c.x + PULL_W }, w: c.w - PULL_W, ..c };
 
@@ -777,8 +797,17 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     let ground = ground(m, p);
     let dark = |ink: u32| if dead { SUNK_NAME } else { Color::hex(ink, 1.0) };
     let r = Rect::new(if c.mirror { c.place(reach) } else { c.place(2.0) }, top + 3.0, NAME_BLOCK, h - extra - 6.0);
+    let name_block = pen.items.len();
     if let Some((color, _, display)) = ground {
-        pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(color, if dead { 0.16 } else if v.prefs.dark { 0.75 } else { 0.4 }));
+        // A translucent grade over charcoal is much darker than the light
+        // version. Composite against the same row the light renderer uses.
+        let fill = if pen.light_ratings && !dead {
+            let base = if hovered || open { HOVER } else if p.is_self { ME } else { WHITE };
+            side::blend(base, Color::hex(color, 1.0), 0.4)
+        } else {
+            Color::hex(color, if dead { 0.16 } else if v.prefs.dark { 0.75 } else { 0.4 })
+        };
+        pen.fill(r.x, r.y, r.w, r.h, 6.0, fill);
         // anywhere on the block but a mark, which has its own (user, 2026-12-22: "把指针移到名字染色那附近的时候显示实力分")
         if let Some(display) = display {
             let said = format!("实力分 {}，底色按它分档。刻度和 PR 一样，但不是 PR：看账号和这艘船的历史战绩，不看击杀。", int(Some(display)));
@@ -870,6 +899,10 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
         for m in later {
             at = put(pen, at, if compact_reason { top + 16. } else { y + 21.0 }, m);
         }
+    }
+
+    if ground.is_some() && !dead {
+        pen.rating_from(name_block);
     }
 
     // the six figures: the ship's over the account's
@@ -1455,7 +1488,7 @@ fn detail(pen: &mut Pen, m: &Model, b: &Battle, p: &Player, row: Option<&Row>, v
     // 5. 小本本 under all of it, for anyone with an account
     let noting = notes.zip(p.account_id.as_deref());
     let (figures, height) = (height, height + noting.map_or(0.0, |(n, a)| 12.0 + notebook::panel_height(pen, n, a, width - 24.0, v.note_all)));
-    pen.fill(left, top, width, height, 5.0, HOVER);
+    pen.fill(left, top, width, height, 5.0, if v.prefs.neutral_dark() { dark::EXPANDED } else { HOVER });
     if let Some((notes, account)) = noting {
         let y = top + figures - 10.0 + 12.0;
         pen.fill(left + 12.0, y - 6.0, width - 24.0, 1.0, 0.0, DIVIDER);

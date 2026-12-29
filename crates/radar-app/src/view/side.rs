@@ -1010,18 +1010,18 @@ struct SummaryColors {
 }
 
 impl SummaryColors {
-    fn new(side: Side, fx: Fx, dark_mode: bool) -> Self {
+    fn new(side: Side, fx: Fx, prefs: &Prefs) -> Self {
         let t = anim::ease_at(&anim::SIDE_COLOR, fx.side, anim::SIDE_COLOR_D);
         let from = Color::hex(fx.side_from, 1.0);
-        if !dark_mode {
+        if !prefs.dark {
             return Self { ground: blend(from, ground(side), t), accent: WHITE, text: WHITE };
         }
-        let (bg, accent) = dark::battle(side);
+        let (bg, accent) = dark::battle(side, prefs.dark_style);
         let previous = if from == US { Side::Ally } else if from == THEM { Side::Enemy } else { Side::Even };
         if t >= 1.0 || fx.side_from == 0 || previous == side {
             return Self { ground: bg, accent, text: dark::SIDE_TEXT };
         }
-        let (old_bg, old_accent) = dark::battle(previous);
+        let (old_bg, old_accent) = dark::battle(previous, prefs.dark_style);
         Self { ground: blend(old_bg, bg, t), accent: blend(old_accent, accent, t), text: dark::SIDE_TEXT }
     }
 
@@ -1051,7 +1051,7 @@ pub(super) fn compact_h(m: &Model) -> f32 {
 pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
     let bar_h = compact_h(m);
     if let Some(b) = m.battle.as_ref().filter(|b| b.allies_only()) {
-        allies_summary(pen, m, b, w, y, bar_h, true);
+        allies_summary(pen, m, b, w, y, bar_h, v);
         return;
     }
     let all = m.battle.as_ref().map_or(0, |b| b.everyone().count());
@@ -1062,8 +1062,8 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
         _ if loading => ("查水表中", Side::Even),
         _ => now(m),
     };
-    let colors = SummaryColors::new(side, v.fx, v.prefs.dark);
-    let pill = |s| if v.prefs.dark { dark::battle(s).1 } else { pill(s) };
+    let colors = SummaryColors::new(side, v.fx, &v.prefs);
+    let pill = |s| if v.prefs.dark { dark::battle(s, v.prefs.dark_style).1 } else { pill(s) };
     pen.section("side-ground");
     pen.fill(0.0, y, w, bar_h, 0.0, colors.ground);
     pen.section("side");
@@ -1240,9 +1240,11 @@ pub(super) fn blend(from: Color, to: Color, t: f32) -> Color {
 }
 
 /// Operations and Co-op keep the map, elapsed time and unknown-ship notice.
-fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, compact: bool) {
+fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, v: &View) {
+    let compact = is_compact(v.size);
+    let bg = if v.prefs.neutral_dark() { dark::battle(Side::Even, v.prefs.dark_style).0 } else { ground(Side::Even) };
     pen.section("side-ground");
-    pen.fill(0.0, y, w, h, 0.0, ground(Side::Even));
+    pen.fill(0.0, y, w, h, 0.0, bg);
     pen.section("side");
     let (x, top) = (18.0, y + if compact { 0.0 } else { 18.0 });
     let clock = m.frame.as_ref().and_then(|f| f.sec).map(mmss).unwrap_or_default();
@@ -1265,7 +1267,7 @@ fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, 
 pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &View, fx: Fx) -> Option<Bar> {
     let (x, right) = (20.0, SIDE - 20.0);
     if let Some(b) = m.battle.as_ref().filter(|b| b.allies_only()) {
-        allies_summary(pen, m, b, SIDE, 0.0, bottom, false);
+        allies_summary(pen, m, b, SIDE, 0.0, bottom, v);
         letter::foot(pen, v, right, bottom - 20.0);
         return None;
     }
@@ -1279,10 +1281,10 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
         _ if loading => ("查水表中", Side::Even),
         _ => now(m),
     };
-    let colors = SummaryColors::new(side, fx, v.prefs.dark);
+    let colors = SummaryColors::new(side, fx, &v.prefs);
     let headline = |size| (size, 600, colors.accent);
     let plain = |size| (size, 400, colors.text);
-    let pill = |s| if v.prefs.dark { dark::battle(s).1 } else { pill(s) };
+    let pill = |s| if v.prefs.dark { dark::battle(s, v.prefs.dark_style).1 } else { pill(s) };
     pen.section("side-ground");
     pen.fill(0.0, 0.0, SIDE, bottom, 0.0, colors.ground);
     pen.section("side");
@@ -1781,6 +1783,61 @@ fn draw_curve(pen: &mut Pen, curve: &[(f64, f64)], end: f64, r: Rect, swings: &[
 mod tests {
     use super::*;
     use crate::view::tests::{Flat, fixture, play};
+
+    #[test]
+    fn graphite_and_fog_match_on_wide_and_compact_battle_summaries() {
+        let mut loading = fixture();
+        loading.win.margin = None;
+        loading.allies.players[0].pending.push("stats".into());
+        let waiting = Model::default();
+        let loading = Model { battle: Some(loading), ..Default::default() };
+        let mut m = Model { battle: Some(fixture()), ..Default::default() };
+        for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            for width in [480.0, 1060.0] {
+                let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+                let v = View { tab: Tab::Roster, size: (width, PAGE_H), prefs, ..Default::default() };
+                let check = |model: &Model, expected| {
+                    let page = super::super::page(model, &Lists::default(), &v, &Flat);
+                    assert!(page.scene.items.iter().any(|i| i.id.0 == "side-ground" &&
+                        matches!(i.kind, Kind::Fill { color, .. } if color == Color::hex(expected, 1.0))),
+                        "{dark_style:?} at {width}, expected {expected:#x}");
+                };
+                check(&waiting, 0x303030);
+                check(&loading, 0x303030);
+                for (mode, chance, bg) in [
+                    ("pvp", 0.63, 0x0c492a), ("pvp", 0.37, 0x7a1b26), ("pvp", 0.50, 0x303030),
+                    ("pve", 0.63, 0x303030), ("cooperative", 0.37, 0x303030),
+                ] {
+                    let battle = m.battle.as_mut().unwrap();
+                    battle.mode = mode.into();
+                    battle.win.margin = Some(chance);
+                    check(&m, bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vivid_summary_blends_selected_endpoints_without_recolouring_the_mini() {
+        let m = Model { battle: Some(fixture()), ..Default::default() };
+        let mut v = View { size: MINI, ..Default::default() };
+        let original = mini(&m, &v, &Flat);
+        for style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            v.prefs.dark_style = style;
+            v.prefs.dark = false;
+            assert_eq!(SummaryColors::new(Side::Enemy, Fx::default(), &v.prefs).ground, THEM);
+            v.prefs.dark = true;
+            assert_eq!(original.scene, mini(&m, &v, &Flat).scene);
+            let at = |side| SummaryColors::new(Side::Enemy, Fx { side, side_from: 0x11603f, ..Default::default() }, &v.prefs);
+            let (start, end) = (at(0.0), at(anim::SIDE_COLOR_D));
+            assert_eq!((start.ground, start.accent), dark::battle(Side::Ally, style));
+            assert_eq!((end.ground, end.accent), dark::battle(Side::Enemy, style));
+            let half = anim::SIDE_COLOR_D * 0.5;
+            let t = anim::ease_at(&anim::SIDE_COLOR, half, anim::SIDE_COLOR_D);
+            assert_eq!(at(half).ground, blend(start.ground, end.ground, t));
+            assert_eq!(at(half).accent, blend(start.accent, end.accent, t));
+        }
+    }
 
     fn swing(to: f64, p0: f64, p1: f64) -> Swing {
         Swing { to, p0, p1, causes: vec![Cause { kind: "zone".into(), account: None, ally: None, zone: Some(0), owner: None, hp: None, seen: None }], score: vec![] }

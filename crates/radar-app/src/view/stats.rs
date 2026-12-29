@@ -214,7 +214,7 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
     let picked = keys.iter().position(|k| k.map(|k| Day::of(k)) == v.stats.day).unwrap_or(0) as f32;
     let at = v.fx.marker_from + (picked - v.fx.marker_from) * anim::ease_at(&anim::DAY_MARKER, v.fx.marker, anim::DAY_MARKER_D);
     pen.item(Kind::PushClip { rect: frame, radius: 8.0 });
-    pen.fill(left, top + 32.0 + 40.0 * at, frame.w, 40.0, 0.0, MARK);
+    pen.fill(left, top + 32.0 + 40.0 * at, frame.w, 40.0, 0.0, if v.prefs.neutral_dark() { dark::SELECTED } else { MARK });
     pen.fill(left, top + 32.0 + 40.0 * at, 3.0, 40.0, 0.0, INK);
     pen.item(Kind::PopClip);
     let head = (15.0, 500, MUTE);
@@ -246,7 +246,7 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
         let hit = Hit::Day(key.map(|k| Day::of(k)));
         let on = hit == Hit::Day(v.stats.day);
         if v.hover == Some(hit) && !on {
-            pen.fill(left, y, frame.w, 40.0, 0.0, SOFT);
+            pen.fill(left, y, frame.w, 40.0, 0.0, if v.prefs.neutral_dark() { HOVER } else { SOFT });
         }
         pen.hairline(left, y, frame.w);
         let card = key.map_or(week, |k| &summary.days[k]);
@@ -262,7 +262,7 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
         } else {
             None
         };
-        let ink = (size, 600, if on { MUTE } else { INK });
+        let ink = (size, 600, if on && !v.prefs.neutral_dark() { MUTE } else { INK });
         mid(pen, &r.win, col[3].1, c, Align::Right, ink);
         mid(pen, &r.damage, col[4].1, c, Align::Right, ink);
         if !clan {
@@ -296,6 +296,7 @@ fn summary_block(pen: &mut Pen, a: &Answer, card: &Card, one_day: bool, clan: bo
     let mut top = y + 14.0;
     if !clan {
         let b = recent::banner(g.pr, narrow);
+        let banner = pen.items.len();
         pen.fill(left, top, right - left, 49.0, 6.0, hex(b.color));
         let line = top + 34.0;
         let white = |size, weight| (size, weight, WHITE);
@@ -307,6 +308,9 @@ fn summary_block(pen: &mut Pen, a: &Answer, card: &Card, one_day: bool, clan: bo
         let pw = pen.width(&pr, white(26.0, 700));
         pen.text(&pr, right - 14.0, line, Align::Right, white(26.0, 700));
         pen.text("PR: ", right - 14.0 - pw, line, Align::Right, white(16.0, 600));
+        if g.pr.is_some() {
+            pen.rating_from(banner);
+        }
         pen.tip(Rect::new(left, top, right - left, 49.0), "pr");
         top += 49.0 + 8.0;
     }
@@ -473,7 +477,11 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     let (left, right) = pen.pane;
     let card_at = pen.card(top);
     let (ox, wd) = (left + 16.0, right - left - 32.0);
-    let dark = hex(0x3d4650);
+    let section = pen.id;
+    if v.prefs.neutral_dark() {
+        pen.section("daily-plot");
+    }
+    let dark = SAY;
     let (against, for_) = (hex(recent::HEAD_WIND), hex(recent::TAIL_WIND));
     // the legend: a line and a dashed line, each before its words, then the two parts' swatches
     let oy = top + 10.0 + 19.0 + 4.0;
@@ -504,6 +512,10 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.lean.map(|l| l.spread))).collect::<Vec<_>>());
     let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
     let quiet = (15.0, 500, MUTE);
+    let rate = (15.0, 600, INK);
+    let step = if n > 1 { x(1) - x(0) } else { wd - l - r };
+    let spread_width = pen.width("100%", quiet) + 10.0;
+    let rate_width = pen.width("100.00%", rate);
     for p in [lo, 0.5, hi] {
         let dash = (p == 0.5).then_some((4.0, 4.0));
         pen.item(Kind::Line { points: vec![(ox + l, y(p)), (ox + wd - r, y(p))], width: 1.0, color: if p == 0.5 { DEAD } else { LINE }, dash });
@@ -540,8 +552,28 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
             let (cx, cy) = (x(i), y(l.spread));
             pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
             pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
-            // beside the dot, clear of its column
-            pen.text(&recent::spread_text(&l), cx + 10.0, cy + 5.0, Align::Left, quiet);
+            // Keep the secondary figure off both lines. At a crossing the point's
+            // tooltip still gives both values, even when there is no room for text.
+            if !v.prefs.neutral_dark() || (step >= spread_width + rate_width * 0.5 + 4.0 && cx + spread_width <= ox + wd) {
+                let label = if v.prefs.neutral_dark() {
+                    let win = y(c.total.win / 100.0);
+                    let end = days.get(i + 1).map_or(win, |(_, next)| {
+                        win + (y(next.total.win / 100.0) - win) * (spread_width / step)
+                    });
+                    if cy > win.max(end) + 10.0 && cy + 18.0 <= oy + hh - b {
+                        Some(cy + 18.0)
+                    } else if cy < win.min(end) - 10.0 {
+                        Some(cy - 6.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(cy + 5.0)
+                };
+                if let Some(at) = label {
+                    pen.text(&recent::spread_text(&l), cx + 10.0, at, Align::Left, quiet);
+                }
+            }
             pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
         }
         let (cx, cy) = (x(i), y(c.total.win / 100.0));
@@ -549,12 +581,27 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
         pen.fill(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0, hex(color));
         pen.item(Kind::Border { rect: Rect::new(cx - 7.75, cy - 7.75, 15.5, 15.5), radius: 7.75, color: WHITE, width: 1.5 });
         let below = wo_up && cy + 23.0 <= oy + hh - 38.0;
-        pen.text(&recent::p2(Some(c.total.win)), cx, cy + if below { 23.0 } else { -12.0 }, Align::Center, (15.0, 600, INK));
+        let value = recent::p2(Some(c.total.win));
+        // A bright bar runs directly below a losing day. Move its label
+        // beside the bar if the neighbouring dates leave enough room.
+        let mut x = cx;
+        if below && v.prefs.neutral_dark() {
+            let half = pen.width(&value, rate) * 0.5;
+            let gap = half + 9.0;
+            // Never shift the last label back towards its neighbour.
+            if gap + rate_width + 4.0 <= step && cx + gap + half <= ox + wd {
+                x += gap;
+            }
+        }
+        pen.text(&value, x, cy + if below { 23.0 } else { -12.0 }, Align::Center, rate);
         let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
         pen.hit(hit, Hit::Day(Some(Day::of(key))));
         pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
     }
     shade(&mut pen.items[dots..], anim::ease_at(&anim::PAGE_FADE, v.fx.grow - 0.26, 0.20), 0.0, 0.0);
+    if v.prefs.neutral_dark() {
+        pen.id = section;
+    }
     for (i, (key, c)) in days.iter().enumerate() {
         pen.text(key.get(5..).unwrap_or(key), x(i), oy + hh - 22.0, Align::Center, quiet);
         pen.text(&format!("{} 场", c.total.battles), x(i), oy + hh - 4.0, Align::Center, quiet);
@@ -618,7 +665,7 @@ fn region(pen: &mut Pen, which: Table, top: f32, rows: usize, content: f32, v: &
         let y = top + content;
         let row = Rect::new(left, y, right - left - BAR, 34.0);
         if v.hover == Some(Hit::Fold(which)) {
-            pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
+            pen.fill(row.x, row.y, row.w, row.h, 0.0, if v.prefs.neutral_dark() { HOVER } else { SOFT });
         }
         pen.hairline(row.x, row.y, row.w);
         mid(pen, "收起 ▴", row.x + row.w / 2.0, y + 17.0, Align::Center, (15.0, 600, INK));
@@ -714,10 +761,12 @@ fn division(pen: &mut Pen, card: &Card, day: Option<&str>, clan: bool, v: &View,
     let start = x;
     pen.text(weak, x, line, Align::Left, quiet);
     x += pen.width(weak, quiet) + 3.0;
+    let swatches = pen.items.len();
     for c in recent::LEVEL_COLORS {
         pen.fill(x, line - 11.25 - 0.5, 12.0, 12.0, 2.0, hex(c));
         x += 15.0;
     }
+    pen.rating_from(swatches);
     pen.text(strong, x, line, Align::Left, quiet);
     pen.say(Rect::new(start, top - 32.5, scale_w, 25.5), "scale", Words::Table(recent::scale_tip(), true), true, NAV - 17.0);
 
@@ -952,5 +1001,62 @@ mod perf_tests {
         assert_eq!(clip_top.pane.unwrap().content, clip_bot.pane.unwrap().content);
         assert!(clip_top.scene.items.len() < tall_p.scene.items.len());
         assert!(clip_bot.scene.items.len() < tall_p.scene.items.len());
+    }
+
+    #[test]
+    fn neutral_dark_daily_legend_matches_bars_and_lines() {
+        for n in [2, 7] {
+            let mut summary = recent::Summary::default();
+            for i in 0..n {
+                let date = recent::local_date(1_735_689_600 + i * 86_400);
+                let total = Group { battles: 100, win: 52.0, ..Default::default() };
+                let lean = recent::Lean { spread: 0.5, punish: 1.0, carry: 1.0, ..Default::default() };
+                summary.days.insert(date, Card { total, lean: Some(lean), ..Default::default() });
+            }
+            for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+                let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+                let v = View { size: (1450., 720.), prefs, ..Default::default() };
+                let mut pen = Pen::new(&v, &Flat);
+                daily(&mut pen, &summary, &Card::default(), false, &v, 0.0);
+                dark::apply(&mut pen.items, dark_style);
+                // One swatch plus one coloured segment per day.
+                for rgb in [0xd58a50, 0x42b5c7] {
+                    assert_eq!(pen.items.iter().filter(|i| matches!(i.kind, Kind::Fill { color, .. }
+                        if color == hex(rgb))).count(), n as usize + 1);
+                }
+                for rgb in [0xeeeeee, 0x9da6af, 0x787878] {
+                    assert!(pen.items.iter().any(|i| matches!(&i.kind, Kind::Line { color, points, .. }
+                        if *color == hex(rgb) && points.len() == if rgb == 0x787878 { 2 } else { n as usize })));
+                }
+                assert_eq!(pen.tips.iter().filter(|(_, key)| *key == "daily_win").count(), n as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn dark_daily_labels_do_not_converge_on_the_last_two_days() {
+        let mut summary = recent::Summary::default();
+        for i in 0..7 {
+            let date = recent::local_date(1_735_689_600 + i * 86_400);
+            let total = Group { battles: 8, win: 37.5, ..Default::default() };
+            let lean = recent::Lean { spread: 0.5, punish: 1.0, carry: 1.0, ..Default::default() };
+            summary.days.insert(date, Card { total, lean: Some(lean), ..Default::default() });
+        }
+        for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+            for width in [1000., 1060., 1450.] {
+                let v = View { size: (width, 720.), prefs, ..Default::default() };
+                let mut pen = Pen::new(&v, &Flat);
+                daily(&mut pen, &summary, &Card::default(), false, &v, 0.);
+                let xs: Vec<_> = pen.items.iter().filter_map(|i| match &i.kind {
+                    Kind::Text { text, x, .. } if text == "37.50%" => Some(*x),
+                    _ => None,
+                }).collect();
+                let w = pen.width("37.50%", (15., 600, INK));
+                assert_eq!(xs.len(), 7);
+                assert!(xs.windows(2).all(|pair| pair[1] - pair[0] >= w));
+                assert!(xs[6] + w * 0.5 <= pen.pane.1);
+            }
+        }
     }
 }

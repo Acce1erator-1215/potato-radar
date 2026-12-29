@@ -434,7 +434,7 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
         if b.recovered {
             pen.fill(row.x, row.y, row.w, row.h, 0.0, RECOVERY);
         } else if v.hover == Some(hit) {
-            pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
+            pen.fill(row.x, row.y, row.w, row.h, 0.0, if v.prefs.neutral_dark() { HOVER } else { SOFT });
         }
         pen.hit(row, hit);
     }

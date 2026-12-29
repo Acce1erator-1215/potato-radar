@@ -1433,6 +1433,7 @@ fn every_region_has_its_tip() {
         }
         views.push((lists(&down, &history), View { tab: Tab::Stats, ..view() }));
         // 设置 scrolled to middle and bottom (incl. Update::Failed's manual link and Update::Waiting)
+        views.push((lists(&got, &history), View { tab: Tab::Settings, prefs: Prefs { dark: true, ..Default::default() }, ..view() }));
         views.push((lists(&got, &history), View { tab: Tab::Settings, pane: self::down(450.0), ..view() }));
         views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), pane: self::down(1e5), ..view() }));
         let wait_r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": [], "sig": ""})).unwrap();
@@ -8311,6 +8312,89 @@ fn dark_roster_separates_purple_and_neutral_names_from_solid_contributions() {
             let has = |w, ink| p.scene.items.iter().any(|i| i.id.0 == row && matches!(i.kind, Kind::Fill { rect, color, .. } if rect.w == w && color == ink));
             assert!(has(130.0, Color::hex(bg, opacity)), "name {row} dark={dark}");
             assert!(has(40.0, Color::hex(impact, 1.0)), "impact {row} dark={dark}");
+        }
+    }
+}
+
+#[test]
+fn neutral_dark_styles_keep_the_self_marker_and_grade_while_inspecting_a_player() {
+    let mut b = fixture();
+    let me = b.allies.players.iter().position(|p| p.is_self).unwrap();
+    b.allies.players[me].p13 = p13(5);
+    let m = Model { battle: Some(b), ..Default::default() };
+    let hit = Hit::Player(false, me);
+    let prefs = Prefs { dark: true, ..Default::default() };
+    for (hover, open) in [(None, None), (Some(hit), None), (None, Some((false, me))), (Some(hit), Some((false, me)))] {
+        let v = View { tab: Tab::Roster, size: (1450.0, 1100.0), hover, open, prefs, ..view() };
+        let original = page(&m, &v);
+        let row = original.hits.iter().find(|h| h.1 == hit).unwrap().0;
+        for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            let p = page(&m, &View { prefs: Prefs { dark_style, ..prefs }, ..v });
+            assert_eq!(p.hits, original.hits);
+            assert_eq!(p.tips, original.tips);
+            assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+                if rect == row && color == Color::hex(0x203443, 1.0))));
+            assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Border { rect, color, .. }
+                if rect == row && color == Color::hex(0x79b1d1, 1.0))));
+            let base = if hover.is_some() || open.is_some() { HOVER } else { Color::hex(0xeef5f1, 1.0) };
+            let purple = side::blend(base, Color::hex(0xce9cf9, 1.0), 0.4);
+            assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+                if row.contains(rect.x, rect.y) && color == purple)));
+        }
+    }
+}
+
+#[test]
+fn neutral_dark_styles_preserve_the_light_scale_and_contribution_ink() {
+    use radar_core::live::divisions::PlayerPull;
+    let mut b = fixture();
+    let player = &mut b.allies.players[1];
+    // Exercise the ordinary white row. The self highlight is covered separately.
+    player.is_self = false;
+    player.p13 = p13(6);
+    let account = player.account_id.as_ref().unwrap().parse().unwrap();
+    let m = Model { battle: Some(b), frame: Some(Live {
+        pulls: vec![PlayerPull { account, points: 9.5 }], ..Default::default()
+    }), ..Default::default() };
+    let got = answer();
+    let d = lists(&got, &[]);
+    for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+        let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+        let v = View { tab: Tab::Roster, size: (1450., 1200.), prefs, ..view() };
+        let p = page(&m, &v);
+        let row = || p.scene.items.iter().filter(|i| i.id.0 == "a1");
+        assert!(row().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+            if rect.w == 40. && color == Color::hex(0xce9cf9, 1.))));
+        assert!(row().any(|i| matches!(i.kind, Kind::Text { color, .. } if color == Color::hex(0x431575, 1.))));
+        let plate = side::blend(WHITE, Color::hex(0xa887ff, 1.), 0.4);
+        assert!(row().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. } if rect.w == 130. && color == plate)));
+        let stats = super::page(&Model::default(), &d, &View { tab: Tab::Stats, ..v }, &Flat);
+        let scale: Vec<_> = stats.scene.items.iter().filter_map(|i| match i.kind {
+            Kind::Fill { rect, color, .. } if rect.w == 12. && rect.h == 12. => Some(color),
+            _ => None,
+        }).collect();
+        let levels = recent::LEVEL_COLORS.map(|rgb| Color::hex(rgb, 1.));
+        assert!(scale.windows(levels.len()).any(|row| row == levels));
+    }
+}
+
+#[test]
+fn neutral_dark_history_underlines_the_tab_and_highlights_the_thumb_without_resizing_it() {
+    let got = answer();
+    let d = lists(&got, &[]);
+    for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+        let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+        let v = View { tab: Tab::History, size: (1450.0, 720.0), prefs, ..view() };
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        let tab = p.hits.iter().find(|h| h.1 == Hit::Tab(Tab::History)).unwrap().0;
+        assert!(p.scene.items.iter().any(|i| i.id.0 == "nav" && matches!(i.kind, Kind::Fill { rect, .. }
+            if rect.x == tab.x && rect.w == tab.w && rect.h == 2.0 && rect.y >= tab.bottom())));
+        let over = super::page(&Model::default(), &d, &View { hover: Some(Hit::ListBar), ..v }, &Flat);
+        assert_eq!(p.hits, over.hits);
+        let thumb = p.hits.iter().find(|h| h.1 == Hit::ListBar).unwrap().0;
+        for (frame, tone) in [(&p, 0x898989), (&over, 0xbebebe)] {
+            assert!(frame.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+                if thumb.contains(rect.x, rect.y) && color == Color::hex(tone, 1.0))));
         }
     }
 }
