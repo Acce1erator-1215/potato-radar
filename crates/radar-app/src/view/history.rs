@@ -177,7 +177,8 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // the title, the switch between accounts, that between modes: the last on a line of its own where they do not fit
     let title_x = pen.pane.0 + 2.0;
     let tw = pen.width("历史", (17.0, 600, INK));
-    let who_x = history_filter::toggle(pen, v, filters, title_x + tw + 14., y + 14.);
+    let who_x = title_x + tw + 14.0;
+    let controls_end = history_filter::toggle(pen, v, filters, y + 14.0);
     let who = d.recent.and_then(|g| account_label(&g.answer));
     let (title_top, title_bottom, top) = if segments.len() < 2 {
         let top = heading(pen, y, "历史", hist_tip, &[], None, 0.0);
@@ -185,7 +186,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     } else {
         let sw_x = who_x + who.as_ref().map_or(0.0, |w| account_width(pen, w) + 14.0);
         let sw_w = mode_switch_width(pen, &segments);
-        if sw_x + sw_w <= pen.pane.1 {
+        if sw_x + sw_w <= controls_end {
             let row_top = y + 10.0;
             let t_top = row_top + (SEG_TRACK_H - 26.5) / 2.0;
             let line = t_top + base(25.5, 17.0);
@@ -201,7 +202,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         }
     };
     if let Some(who) = who {
-        account_switch(pen, v, &who, who_x, title_top + 13.0, pen.pane.1 - who_x);
+        account_switch(pen, v, &who, who_x, title_top + 13.0, controls_end - who_x);
     }
     // a notice goes between the title and the card
     let below = d.recent.map_or(title_bottom, |got| notice(pen, got, title_bottom));

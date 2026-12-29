@@ -278,28 +278,38 @@ pub fn division(n: u8) -> u8 {
     if (1..=3).contains(&n) { n } else { 0 }
 }
 
-pub(super) fn toggle(pen: &mut Pen, v: &View, f: &Filters, x: f32, top: f32) -> f32 {
+pub(super) fn toggle(pen: &mut Pen, v: &View, f: &Filters, top: f32) -> f32 {
     let n = f.count();
     let suffix = if n == 0 { String::new() } else { format!(" ({n})") };
     let text = format!("{}{suffix} {}", t("筛选"), if f.expanded { "▴" } else { "▾" });
     let hit = Hit::HistoryFilter(Action::Toggle);
-    let ink = (15., 600, if n > 0 || f.expanded { LINK } else if v.hover == Some(hit) { INK } else { MUTE });
+    let ink = (15.0, 600, if v.hover == Some(hit) { LINK } else { INK });
     let width = pen.wide(&text, ink);
-    pen.put(&text, x, top + base(26.5, 15.), Align::Left, ink);
-    pen.hit(Rect::new(x - 3., top, width + 6., 26.5), hit);
-    x + width + 14.
+    let end = pen.pane.1 - 2.0;
+    pen.put(&text, end, top + base(25.5, 17.0), Align::Right, ink);
+    pen.hit(Rect::new(end - width, top, width, 25.5), hit);
+    end - width - 10.0
 }
 
 fn chip(pen: &mut Pen, v: &View, text: &str, rect: Rect, action: Action, active: bool) {
     let hit = Hit::HistoryFilter(action);
-    let ink = if active { (14., 600, WHITE) } else { (14., 500, INK) };
-    let color = if active { INK } else if v.hover == Some(hit) { HOVER } else { WHITE };
-    pen.fill(rect.x, rect.y, rect.w, rect.h, 6., color);
-    if !active {
-        pen.item(Kind::Border { rect, radius: 6., color: LINE, width: 1. });
-    }
-    let label = ellipsis(pen.measure, text, rect.w - 14., Style::face(Font::Ui), ink.0, ink.1);
-    pen.put(&label, rect.x + rect.w * 0.5, rect.y + base(rect.h, ink.0), Align::Center, ink);
+    let hover = v.hover == Some(hit);
+    let inline = matches!(action, Action::Menu(_) | Action::Return);
+    let ink = if inline {
+        let color = if hover { LINK } else if active || action == Action::Return { INK } else { MUTE };
+        (15.0, if active { 600 } else { 500 }, color)
+    } else {
+        let color = if active { INK } else if hover { HOVER } else { WHITE };
+        pen.fill(rect.x, rect.y, rect.w, rect.h, 6.0, color);
+        if !active {
+            pen.item(Kind::Border { rect, radius: 6.0, color: parts::RULE, width: 1.0 });
+        }
+        if active { (14.0, 600, WHITE) } else { (14.0, 500, INK) }
+    };
+    let pad = if inline { 4.0 } else { 14.0 };
+    let label = ellipsis(pen.measure, text, rect.w - pad, Style::face(Font::Ui), ink.0, ink.1);
+    let (x, align) = if inline { (rect.x + 2.0, Align::Left) } else { (rect.x + rect.w * 0.5, Align::Center) };
+    pen.put(&label, x, rect.y + base(rect.h, ink.0), align, ink);
     pen.hit(rect, hit);
     if label != text {
         pen.say(rect, "row", Words::Text(text.to_owned()), false, NAV);
@@ -315,10 +325,10 @@ pub(super) fn bar(
     let mut y = top;
     let mut x = left;
     let count_label = format!("{} / {}", count.0, count.1);
-    let count_ink = (15., 600, INK);
+    let count_ink = (15., 500, MUTE);
     if f.from_card {
         let label = t("← 单船数据");
-        let rect = Rect::new(x, y, pen.wide(&label, (14., 500, INK)) + 20., 28.);
+        let rect = Rect::new(x, y, pen.wide(&label, (15., 500, INK)) + 4., 28.);
         chip(pen, v, &label, rect, Action::Return, false);
         x += rect.w + 10.;
     }
@@ -341,13 +351,13 @@ pub(super) fn bar(
         if !active && !f.expanded { continue; }
         let open = f.menu == Some(field);
         let label = format!("{} {}", name, if open { "▴" } else { "▾" });
-        let w = (pen.wide(&label, (14., 600, INK)) + 20.).clamp(58., width.min(188.));
+        let w = (pen.wide(&label, (15., 600, INK)) + 4.).clamp(44., width.min(188.));
         if x + w > pen.pane.1 {
             y += 34.;
             x = left;
         }
         chip(pen, v, &label, Rect::new(x, y, w, 28.), Action::Menu(field), active || open);
-        x += w + 6.;
+        x += w + 12.;
     }
     let reset = t("清除");
     let reset_w = pen.wide(&reset, (14., 600, LINK)) + 12.;

@@ -815,7 +815,7 @@ fn split_rows(pen: &mut Pen, v: &View, ship: Id, groups: &[Split; 4], rect: Rect
         }
         pen.hairline(left, y, rect.w - 24.0);
         let ink = if g.battles == 0 { MUTE } else { INK };
-        cell(pen, 0, y, label, if g.battles == 0 { MUTE } else { LINK }, 600);
+        cell(pen, 0, y, label, ink, 600);
         cell(pen, 1, y, &g.battles.to_string(), ink, 600);
         if g.battles == 0 {
             for col in 2..6 {
@@ -948,8 +948,8 @@ fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: 
                 let name = recent::ship_name(&s.ship, &a.ships, pen.zh);
                 let mut x = spans[0].0;
                 if can_split {
-                    mid(pen, if open { "▾" } else { "▸" }, x, c, Align::Left, (14.0, 600, if open { LINK } else { MUTE }));
-                    x += 15.0;
+                    // Keep the original tier and ship columns in place, even on a compact screen.
+                    mid(pen, if open { "▾" } else { "▸" }, left + 6.0, c, Align::Center, (12.0, 600, if open { LINK } else { MUTE }));
                 }
                 if !narrow {
                     mid(pen, tier, x, c, Align::Left, quiet);
