@@ -13,6 +13,7 @@ pub struct Got {
 #[derive(Clone, Copy, Default)]
 pub struct Lists<'a> {
     pub history: Option<&'a [Past]>,
+    pub filters: Option<&'a history_filter::Filters>,
     pub recent: Option<&'a Got>,
     /// The recording player's name, for the day list. With several accounts it has the switch between them instead.
     pub me: Option<&'a str>,
@@ -594,13 +595,13 @@ fn lean_tiles(pen: &mut Pen, l: &recent::Lean, ox: f32, wd: f32, top: f32) -> f3
 /// (already scrolled). Folded, it scrolls on its own and shows half of the next row; `open` it is as tall as all of
 /// it with a 收起 row at the end. Returns its bottom.
 #[allow(clippy::too_many_arguments)]
-fn region(pen: &mut Pen, which: Table, top: f32, rows: usize, content: f32, v: &View, draw: &mut dyn FnMut(&mut Pen, f32)) -> f32 {
+fn region(pen: &mut Pen, which: Table, top: f32, rows: usize, content: f32, min_folded: f32, v: &View, draw: &mut dyn FnMut(&mut Pen, f32)) -> f32 {
     let (left, right) = pen.pane;
     let i = if which == Table::Rows { 0 } else { 1 };
     let long = recent::long(which, rows, low(v));
     let open = v.stats.open[i] && long;
     let full = content + if open { 34.0 } else { 0.0 };
-    let target = if long && !open { recent::folded(which, low(v)) as f32 } else { full };
+    let target = if long && !open { (recent::folded(which, low(v)) as f32).max(min_folded) } else { full };
     let (since, from) = v.fx.fold[i];
     let dur = if open { anim::DRAWER_OPEN_D } else { anim::DRAWER_CLOSE_D };
     let curve = if open { &anim::DRAWER_OPEN } else { &anim::DRAWER_CLOSE };
@@ -667,7 +668,7 @@ fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, mode: r
     let midnight = recent::midnight(&rows);
     let content = 36.0 * rows.len() as f32 + if midnight.is_some() { 24.0 } else { 0.0 };
     let (left, right) = pen.pane;
-    let bottom = region(pen, Table::Rows, top + 32.0, rows.len(), content, v, &mut |pen, mut y| {
+    let bottom = region(pen, Table::Rows, top + 32.0, rows.len(), content, 0.0, v, &mut |pen, mut y| {
         if pen.clip.h <= 0.0 {
             return;
         }
@@ -749,6 +750,89 @@ fn division(pen: &mut Pen, card: &Card, day: Option<&str>, clan: bool, v: &View,
     top + height
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Split {
+    battles: u32,
+    wins: u32,
+    draws: u32,
+    damage: f64,
+    survived: u32,
+}
+
+/// Card.rows already has the requested period, account and mode. Keep WG and Lesta ship keys distinct.
+/// Index zero is for older rows without a known division size, never guessed as solo.
+fn ship_splits(card: &Card, ship: Id) -> [Split; 4] {
+    let mut groups = [Split::default(); 4];
+    for b in card.rows.iter().filter(|b| b.ship == ship.as_str() && !b.unsettled && !b.recovered) {
+        let i = usize::from(history_filter::division(b.div));
+        let g = &mut groups[i];
+        let draw = b.is_draw();
+        g.battles += 1;
+        g.wins += u32::from(!draw && b.win == 1);
+        g.draws += u32::from(draw);
+        g.damage += b.damage;
+        g.survived += u32::from(b.alive);
+    }
+    groups
+}
+
+const SPLIT_ROW: f32 = 30.0;
+
+/// A header and one row for each division size, with an extra row for unknown sizes when present.
+fn split_rows(pen: &mut Pen, v: &View, ship: Id, groups: &[Split; 4], rect: Rect) {
+    let left = rect.x + 12.0;
+    let space = rect.w - 38.0; // both margins and a chevron for opening the matching battles
+    let size = if space >= 420.0 { 15.0 } else { 14.0 };
+    let edges = [0.0, 0.16, 0.25, 0.48, 0.65, 0.83, 1.0].map(|p| left + p * space);
+    let cell = |pen: &mut Pen, col: usize, y: f32, text: &str, color: Color, weight| {
+        let (x, end) = (edges[col], edges[col + 1]);
+        let (at, align) = if col == 0 { (x, Align::Left) } else { (end, Align::Right) };
+        let room = end - x - 4.0;
+        let font = (size * room / pen.width(text, (size, weight, color)).max(room)).max(10.0);
+        pen.ell(text, at, y + SPLIT_ROW / 2.0 - font * 0.75 + base(font * 1.5, font), room, align, (font, weight, color));
+    };
+    pen.fill(rect.x, rect.y, rect.w, rect.h, 0.0, SOFT);
+    for (i, label) in ["分排记录", "场", "胜 / 负 / 平", "胜率", "场均伤害", "存活率"].iter().enumerate() {
+        cell(pen, i, rect.y, label, MUTE, 500);
+    }
+    for (i, (div, label)) in [(1, "单排"), (2, "双排"), (3, "三排"), (0, "未知")].into_iter().enumerate() {
+        let g = groups[usize::from(div)];
+        if div == 0 && g.battles == 0 {
+            break;
+        }
+        let y = rect.y + SPLIT_ROW * (i + 1) as f32;
+        let row = Rect::new(rect.x, y, rect.w, SPLIT_ROW);
+        if pen.seen(row).is_none() {
+            continue;
+        }
+        let hit = Hit::SplitHistory(ship, div);
+        if g.battles > 0 {
+            if v.hover == Some(hit) {
+                pen.fill(row.x, row.y, row.w, row.h, 0.0, HOVER);
+            }
+            pen.hit(row, hit);
+            mid(pen, "›", row.right() - 8.0, y + SPLIT_ROW / 2.0, Align::Right, (16.0, 600, LINK));
+        }
+        pen.hairline(left, y, rect.w - 24.0);
+        let ink = if g.battles == 0 { MUTE } else { INK };
+        cell(pen, 0, y, label, if g.battles == 0 { MUTE } else { LINK }, 600);
+        cell(pen, 1, y, &g.battles.to_string(), ink, 600);
+        if g.battles == 0 {
+            for col in 2..6 {
+                cell(pen, col, y, "–", MUTE, 500);
+            }
+            continue;
+        }
+        let n = f64::from(g.battles);
+        let won = 100.0 * f64::from(g.wins) / n;
+        let color = hex(recent::color(recent::level(Some(won), &recent::WIN)));
+        cell(pen, 2, y, &format!("{} / {} / {}", g.wins, g.battles - g.wins - g.draws, g.draws), ink, 500);
+        cell(pen, 3, y, &recent::p2(Some(won)), color, 600);
+        cell(pen, 4, y, &recent::sp(Some(g.damage / n)), INK, 600);
+        cell(pen, 5, y, &recent::p2(Some(100.0 * f64::from(g.survived) / n)), INK, 600);
+    }
+}
+
 /// 单船数据: every ship, played well and played a lot first; a click on a head sorts by it.
 fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: bool, v: &View, y: f32) -> f32 {
     let w = cq(v);
@@ -811,9 +895,21 @@ fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: 
         pen.say(cell, "head", Words::Text(tip.into()), false, 0.0);
     }
     let (list, few_at) = recent::sort_ships(&card.ships, sort);
-    let content = 34.0 * n as f32 + if few_at.is_some() { 24.0 } else { 0.0 };
+    let split = v.stats.split.filter(|_| !clan).and_then(|id| {
+        let i = list.iter().position(|s| s.ship == id.as_str())?;
+        let groups = ship_splits(card, id);
+        let extra = SPLIT_ROW * if groups[0].battles > 0 { 5.0 } else { 4.0 };
+        // Sorting or closing the previous ship can put this row entirely outside the clip.
+        let offset = 34.0 * i as f32 + if few_at.is_some_and(|f| i >= f) { 24.0 } else { 0.0 };
+        pen.split_bounds = Some(Rect::new(left, top + 32.0 + offset, right - left - BAR, 34.0 + extra));
+        Some((id, groups))
+    });
+    let extra = pen.split_bounds.map_or(0.0, |r| r.h - 34.0);
+    let content = 34.0 * n as f32 + extra + if few_at.is_some() { 24.0 } else { 0.0 };
+    // Even a low window can show the parent ship and all four groups together.
+    let min_folded = if split.is_some() { 188.0 } else { 0.0 };
     let size = if wide(w) { 16.0 } else { 15.0 };
-    let bottom = region(pen, Table::Ships, top + 32.0, n, content, v, &mut |pen, mut y| {
+    let bottom = region(pen, Table::Ships, top + 32.0, n, content, min_folded, v, &mut |pen, mut y| {
         if pen.clip.h <= 0.0 {
             return;
         }
@@ -831,15 +927,30 @@ fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: 
                     break;
                 }
             }
+            let details = split.as_ref().filter(|(id, _)| id.as_str() == s.ship);
             if y + 34.0 >= vis_top {
+                let open = details.is_some();
                 let few = few_at.is_some_and(|f| i >= f);
                 let row = Rect::new(left, y, right - left - BAR, 34.0);
+                let ship = Id::of(&s.ship);
+                let can_split = !clan && !s.ship.is_empty() && ship.as_str() == s.ship;
+                if can_split {
+                    let hit = Hit::ShipSplit(ship);
+                    if open || v.hover == Some(hit) {
+                        pen.fill(row.x, row.y, row.w, row.h, 0.0, if open { MARK } else { SOFT });
+                    }
+                    pen.hit(row, hit);
+                }
                 pen.hairline(row.x, row.y, row.w);
                 let c = y + 17.0 + pen.hair / 2.0;
                 let info = a.ships.get(&s.ship);
                 let tier = info.map_or("", |i| recent::tier(i.tier));
                 let name = recent::ship_name(&s.ship, &a.ships, pen.zh);
                 let mut x = spans[0].0;
+                if can_split {
+                    mid(pen, if open { "▾" } else { "▸" }, x, c, Align::Left, (14.0, 600, if open { LINK } else { MUTE }));
+                    x += 15.0;
+                }
                 if !narrow {
                     mid(pen, tier, x, c, Align::Left, quiet);
                     x += pen.width(tier, quiet).max(24.0) + 4.0;
@@ -850,6 +961,12 @@ fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: 
                 pen.say(row, "group", Words::Table(recent::group_tip_for(&title, &s.g, clan), false), true, NAV - 17.0);
             }
             y += 34.0;
+            if let Some((id, groups)) = details {
+                if y + extra >= vis_top && y < vis_bot {
+                    split_rows(pen, v, *id, groups, Rect::new(left, y, right - left - BAR, extra));
+                }
+                y += extra;
+            }
         }
     });
     pen.grow(card_at, bottom - top);
@@ -907,6 +1024,79 @@ mod perf_tests {
         s.fit(100.0, 1e5);
         s.jump(at);
         s
+    }
+
+    #[test]
+    fn ship_splits_use_settled_rows_of_that_ship_including_draws_and_real_zeros() {
+        let row = |div: u8, win: u8, damage: f64| recent::Brief { ship: "3340711376".into(), div, win, damage, ..Default::default() };
+        let card = Card {
+            rows: vec![
+                recent::Brief { alive: true, ..row(1, 1, 80_000.) },
+                row(1, 0, 0.),
+                recent::Brief { draw: true, ..row(1, 0, 10_000.) },
+                recent::Brief { v: "draw".into(), ..row(2, 0, 27_000.) },
+                row(0, 1, 42_000.),
+                row(4, 0, 37_000.),
+                recent::Brief { unsettled: true, ..row(3, 0, 0.) },
+                recent::Brief { recovered: true, ..row(3, 1, 62_000.) },
+                recent::Brief { ship: "3340711376L".into(), ..row(3, 1, 93_000.) },
+            ],
+            ..Default::default()
+        };
+        let [unknown, solo, duo, trio] = ship_splits(&card, Id::of("3340711376"));
+        assert_eq!(solo, Split { battles: 3, wins: 1, draws: 1, survived: 1, damage: 90_000. });
+        assert_eq!((duo.battles, duo.wins, duo.draws), (1, 0, 1));
+        assert_eq!(trio.battles, 0);
+        assert_eq!((unknown.battles, unknown.wins), (2, 1));
+        assert_eq!(ship_splits(&card, Id::of("3340711376L"))[3].damage, 93_000.);
+    }
+
+    #[test]
+    fn split_rows_follow_a_sorted_ship_and_only_link_populated_groups() {
+        let mut card = Card::default();
+        for i in 0..10 {
+            card.ships.push(recent::ShipRow { ship: format!("{i}"), g: Group { battles: if i == 0 { 2 } else { 5 }, ..Default::default() } });
+        }
+        card.rows = vec![
+            recent::Brief { ship: "0".into(), div: 1, win: 1, damage: 123_456., alive: true, ..Default::default() },
+            recent::Brief { ship: "0".into(), draw: true, ..Default::default() },
+        ];
+        let id = Id::of("0");
+        let sort = Some((By::Win, true));
+        let stats = Stats { sort, split: Some(id), ships: scrolled(1e5), ..Default::default() };
+        for size in [(480., 400.), (640., 440.), (1060., 720.)] {
+            for (lang, _) in Lang::ALL {
+                let v = View { tab: Tab::Stats, size, stats, prefs: Prefs { lang, ..Default::default() }, ..Default::default() };
+                let mut pen = Pen::new(&v, &Flat);
+                ships_table(&mut pen, &Answer::default(), &card, None, false, &v, 0.);
+                let bar = pen.ships.unwrap();
+                let bounds = pen.split_bounds.unwrap();
+                assert_eq!((bounds.y - bar.area.y, bounds.h), (9. * 34. + 24., 184.));
+                assert!(bar.area.h >= bounds.h);
+                assert_eq!(bar.content, 340. + 24. + 150.);
+                let links: Vec<_> = pen.hits.iter().filter_map(|(r, hit)| match hit {
+                    Hit::SplitHistory(ship, div) => {
+                        assert_eq!(*ship, id);
+                        assert!(r.y >= bar.area.y && r.bottom() <= bar.area.bottom() && r.h == SPLIT_ROW);
+                        Some(*div)
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(links, [1, 0]);
+                assert!(pen.hits.iter().any(|(_, h)| *h == Hit::ShipSplit(id)));
+                let texts: Vec<_> = pen.items.iter().filter_map(|i| match &i.kind {
+                    Kind::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                }).collect();
+                for expected in ["1 / 0 / 0", "0 / 0 / 1", "123 456", "100.00%", "0.00%"] {
+                    assert!(texts.contains(&expected), "{size:?}, {lang:?}, {expected}: {texts:?}");
+                }
+                let mut clan = Pen::new(&v, &Flat);
+                ships_table(&mut clan, &Answer::default(), &card, None, true, &v, 0.);
+                assert!(!clan.hits.iter().any(|(_, h)| matches!(h, Hit::ShipSplit(_) | Hit::SplitHistory(..))));
+            }
+        }
+        crate::lang::set(Lang::Zh);
     }
 
     #[test]

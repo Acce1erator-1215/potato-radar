@@ -656,6 +656,8 @@ pub(super) enum News {
     Replaying(u8),
     /// The folder picked in 游戏目录.
     GameDir(std::path::PathBuf),
+    /// The local history picker, not a note or a request to the server.
+    HistoryQuery(u64, String),
     /// 近7天 and per-ship division modes of an account.
     Seven(u64, String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.

@@ -1,6 +1,7 @@
 //! The window's state: what the server has said, and what the user has done to the page. Drawing is in view.rs.
 mod client;
 mod dialog;
+mod history_filters;
 mod input;
 mod mini_win;
 mod summon;
@@ -9,6 +10,7 @@ mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
 use crate::recent::{self, Table};
 use crate::update::{self, Release};
+use crate::view::history_filter::{Action as FilterAction, Filters};
 use crate::view::{self, Ask, AuthorReplyView, Band, Bar, BookSec, Day, FeedbackStatus, FeedbackView, Fx, GameRow, Got, Hit, HotkeyBind, Id, Lang, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
 use radar_core::game::{self, Found, Source};
 use radar_core::contacts;
@@ -348,6 +350,7 @@ struct SceneKey {
     stats_shown: Option<Day>,
     stats_open: [bool; 2],
     stats_sort: Option<(recent::By, bool)>,
+    stats_split: Option<Id>,
     stats_pick: Option<Id>,
     stats_flash: Option<Id>,
     turn: Option<u32>,
@@ -468,6 +471,9 @@ pub struct Radar {
     recent: Option<Got>,
     /// Precomputed history rows by day for the current `history` / `recent`.
     hist_days: Vec<(String, Vec<view::Entry>)>,
+    filters: Filters,
+    filter_seq: u64,
+    split_return: Option<(view::Stats, Scroll)>,
     /// The past battle on show, by its id.
     opened: Option<(String, Model)>,
     /// 录像回放: the replayed battle, on show as `opened` with id `REPLAY` at its second; what its row in 设置 says,
@@ -647,6 +653,7 @@ pub struct Radar {
     tips: RefCell<Vec<(Rect, &'static str)>>,
     bars: Cell<[Option<Bar>; 6]>,
     heights: Cell<[f32; 3]>,
+    split_bounds: Cell<Option<Rect>>,
     spinning: Cell<bool>,
     bar_hint: Cell<bool>,
     nav_bar: Cell<Option<(f32, f32)>>,
@@ -755,8 +762,16 @@ impl Radar {
     }
 
     fn refresh_hist_days(&mut self) {
+        // History may temporarily show a different mode before the first /recent reply.
+        let mode = |r: &Self| view::active_mode(r.view.mode, &view::mode_segments(&r.lists()));
+        let previous = (self.filters.menu.is_some() || self.filters.count() != 0).then(|| mode(self));
         let d = Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), ..Lists::default() };
         self.hist_days = view::hist_rows(&d);
+        if previous.is_some_and(|old| old != mode(self)) {
+            self.reset_filters();
+        } else if self.filters.count() != 0 {
+            self.filters.apply(&mut self.hist_days, self.recent.as_ref().map(|g| &g.answer), self.view.mode);
+        }
         self.bump_scene();
     }
 
@@ -812,6 +827,7 @@ impl Radar {
             stats_shown: s.shown,
             stats_open: s.open,
             stats_sort: s.sort,
+            stats_split: s.split,
             stats_pick: s.pick,
             stats_flash: s.flash,
             turn: self.spinning.get().then(|| v.turn.to_bits()),
@@ -1053,6 +1069,9 @@ impl Radar {
             history_revision: None,
             recent: None,
             hist_days: Vec::new(),
+            filters: Filters::default(),
+            filter_seq: 0,
+            split_return: None,
             opened: None,
             playback: None,
             replay: String::new(),
@@ -1199,6 +1218,7 @@ impl Radar {
             tips: RefCell::default(),
             bars: Cell::default(),
             heights: Cell::default(),
+            split_bounds: Cell::default(),
             spinning: Cell::new(false),
             bar_hint: Cell::new(false),
             nav_bar: Cell::new(None),
@@ -1640,6 +1660,7 @@ impl Radar {
     }
 
     fn go(&mut self, tab: Tab) {
+        self.close_filter_menu();
         self.layout_pending = None;
         self.reset_bar_hint();
         self.view.nav_menu = false;
@@ -1967,6 +1988,7 @@ impl Radar {
         };
         self.view.fx.mode_from = segs.iter().position(|(m, _)| *m == prev_shown).unwrap_or(0);
         self.view.mode = mode;
+        self.reset_filters();
         (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
         (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
         self.reset_bar_hint();
@@ -2011,6 +2033,7 @@ impl Radar {
         } else {
             target_from
         };
+        self.view.stats.split = None;
         self.view.stats.day = day;
         self.view.stats.pick = None;
         self.reset_bar_hint();
@@ -2308,7 +2331,7 @@ impl Radar {
             Hit::Day(day) => self.pick_day(day),
             Hit::DayLink(day) => {
                 let s = &mut self.view.stats;
-                (s.day, s.shown, s.pick) = (Some(day), Some(day), None);
+                (s.day, s.shown, s.pick, s.split) = (Some(day), Some(day), None, None);
                 self.leave(Go::Tab(Tab::Stats), 1.0);
             }
             Hit::Pick(id) => {
@@ -2328,7 +2351,21 @@ impl Radar {
                 }
                 self.reset_bar_hint();
             }
-            Hit::Sort(by) => self.view.stats.sort = recent::next_sort(self.view.stats.sort, by),
+            Hit::Sort(by) => {
+                self.view.stats.sort = recent::next_sort(self.view.stats.sort, by);
+                self.reveal_split();
+            }
+            Hit::ShipSplit(ship) => {
+                if self.view.tab == Tab::Stats && self.view.stats.day == self.view.stats.shown
+                    && self.shown_mode() != recent::BattleMode::Clan
+                {
+                    self.view.stats.split = (self.view.stats.split != Some(ship)).then_some(ship);
+                    self.reset_bar_hint();
+                    self.reveal_split();
+                }
+            }
+            Hit::SplitHistory(ship, size) => self.show_split_history(ship, size),
+            Hit::HistoryFilter(action) => self.filter_action(action),
             Hit::Mode(mode) => {
                 if self.shown_mode() != mode {
                     self.set_mode(mode);
@@ -3473,7 +3510,7 @@ impl Radar {
             Some(o) => o.0 == *id,
             None => self.ended_id().as_ref() == Some(id),
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), filters: Some(&self.filters), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
     }
 
     fn cycle_account(&mut self) {
@@ -3490,6 +3527,7 @@ impl Radar {
             Some(accounts.get(at + 1).map_or(ALL, |a| a.id))
         };
         self.account = next;
+        self.reset_filters();
         if self.view.prefs.all_accounts != (next == Some(ALL)) {
             self.view.prefs.all_accounts = next == Some(ALL);
             self.save();
@@ -3592,14 +3630,18 @@ impl App for Radar {
         }
         self.swap_day(now);
         // Keep full-width re-measurement active through a closing Stats table animation and its final frame.
+        // Resizing can add an inner scrollbar. Follow a visible split only, never one the user scrolled past.
+        let mut ships_resized = moved && self.view.stats.split.is_some_and(|ship| self.hits.borrow().iter().any(|(_, hit)| {
+            matches!(hit, Hit::ShipSplit(id) | Hit::SplitHistory(id, _) if *id == ship)
+        }));
         for i in 0..2 {
-            if !self.view.stats.open[i]
-                && let Some(t) = self.marks.fold[i]
-            {
-                self.reset_bar_hint();
-                if (now - t) as f32 >= view::anim::DRAWER_CLOSE_D {
-                    self.marks.fold[i] = None;
-                }
+            let Some(t) = self.marks.fold[i] else { continue };
+            let open = self.view.stats.open[i];
+            if !open { self.reset_bar_hint(); }
+            let duration = if open { view::anim::DRAWER_OPEN_D } else { view::anim::DRAWER_CLOSE_D };
+            if (now - t) as f32 >= duration {
+                self.marks.fold[i] = None;
+                ships_resized |= i == 1;
             }
         }
         // the same for 胜率解读, whose lines may fit only at full width
@@ -3621,6 +3663,9 @@ impl App for Radar {
         }
         if self.owed && self.view.update == Update::Found && !self.fighting() && !self.has_modal() {
             self.ask_update();
+        }
+        if self.view.tab == Tab::History && self.filters.menu.is_some() && (moved || pane_moved || self.has_modal()) {
+            self.dismiss_note_input();
         }
         // any window over the page (the update ones as view/update.rs draws them) takes the floating box away
         if moved || pane_moved || self.view.tab != Tab::Help || self.view.help_tab != view::HelpTab::Help || !self.feedback_open || self.has_modal() {
@@ -3650,6 +3695,9 @@ impl App for Radar {
         }
         self.marks.had_modal = modal_now;
         self.sample(now);
+        if ships_resized && self.view.tab == Tab::Stats {
+            self.reveal_split();
+        }
         self.view.hover = self.held.map(|h| h.bar).or_else(|| self.pointer.and_then(|(x, y)| self.hit(x, y)));
         self.sync_mini();
     }
@@ -3669,10 +3717,17 @@ impl App for Radar {
         let page = view::page(self.model(), &d, &self.view, self.measure.as_ref());
         let has_spinner = page.spinning
             && page.scene.items.iter().any(|item| matches!(item.kind, kit::scene::Kind::Icon { icon: view::Icon::Spin, .. }));
+        if self.filters.menu.is_some() && self.noting.load(Ordering::Acquire) {
+            let search = |hits: &[(Rect, Hit)]| hits.iter().find(|h| h.1 == Hit::HistoryFilter(FilterAction::Search)).map(|h| h.0);
+            if search(&self.hits.borrow()) != search(&page.hits) {
+                self.dismiss_note_input();
+            }
+        }
         self.hits.replace(page.hits);
         self.tips.replace(page.tips);
         self.bars.set([page.pane, page.list, page.rows, page.ships, page.log, page.side]);
         self.heights.set(page.heights);
+        self.split_bounds.set(page.split_bounds);
         self.spinning.set(has_spinner);
         self.bar_hint.set(page.has_bar);
         self.nav_bar.set(page.nav_bar);
@@ -3885,6 +3940,9 @@ impl App for Radar {
                             self.fetch_of(&id, "review", News::Review);
                         }
                     }
+                    if self.recent.as_ref().is_some_and(|g| g.answer.account != answer.account) {
+                        self.reset_filters();
+                    }
                     self.recent = Some(Got { answer, down: false });
                     self.brief_live();
                     self.refresh_hist_days();
@@ -4035,6 +4093,22 @@ impl App for Radar {
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
+                News::HistoryQuery(seq, text) => {
+                    self.noting.store(false, Ordering::Release);
+                    if seq == self.filter_seq && self.view.tab == Tab::History && self.filters.menu.is_some()
+                        && text.trim() != self.filters.query
+                    {
+                        self.filters.search(text);
+                        // Blur and the next mouse click can arrive in either order before the
+                        // next paint. Only the controls above the search box stay in place.
+                        let mut hits = self.hits.borrow_mut();
+                        let top = hits.iter().find(|h| h.1 == Hit::HistoryFilter(FilterAction::Search)).map_or(0., |h| h.0.y);
+                        hits.retain(|(r, _)| r.bottom() <= top);
+                        self.pressed = self.pressed.filter(|p| hits.iter().any(|h| h.1 == *p));
+                        drop(hits);
+                        self.bump_scene();
+                    }
+                }
                 News::Noted(account, name, what, typed) => {
                     self.noting.store(false, Ordering::Release);
                     self.pressed = None;
@@ -4453,6 +4527,11 @@ impl App for Radar {
             for r in &mut self.replies {
                 r.just_read = false;
             }
+            self.bump_scene();
+            return true;
+        }
+        if vk == 0x1B && self.view.tab == Tab::History && self.filters.menu.is_some() && !self.has_modal() {
+            self.close_filter_menu();
             self.bump_scene();
             return true;
         }

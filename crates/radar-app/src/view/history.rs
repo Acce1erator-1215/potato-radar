@@ -7,9 +7,23 @@ use crate::recent::{Answer, Brief};
 /// the app logged it, so that it opens.
 pub struct Entry {
     pub brief: Brief,
+    /// The statistics id can differ from the id that opens the actual log.
+    pub recent_key: Option<(Id, recent::BattleMode)>,
+    pub visible: bool,
     pub logged: bool,
     pub waiting: bool,
     pub imported: bool,
+}
+
+impl Entry {
+    /// An old log can disagree with the mode of the statistics row. The link from
+    /// a split uses the same mode as the numbers it explains.
+    pub(super) fn mode(&self, from_card: bool) -> Option<recent::BattleMode> {
+        if from_card && let Some((_, mode)) = self.recent_key {
+            return Some(mode);
+        }
+        recent::BattleMode::from_key(&self.brief.mode)
+    }
 }
 
 /// "10.12.2026 06:47:16" → ("2026-12-10", "06:47"), the day starting at 06:00.
@@ -55,13 +69,14 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
                 } else if brief.mode.is_empty() {
                     brief.mode = "pvp".into();
                 }
-                Entry { brief, logged: past.is_some(), waiting: waiting.contains(b.id.as_str()), imported: past.is_some_and(|p| p.battle.imported) }
+                let recent_key = recent::BattleMode::from_key(&b.mode).map(|m| (Id::of(&b.id), m));
+                Entry { brief, recent_key, visible: true, logged: past.is_some(), waiting: waiting.contains(b.id.as_str()), imported: past.is_some_and(|p| p.battle.imported) }
             })
             .collect()
     });
     let known: std::collections::HashSet<&str> = d.recent.into_iter().flat_map(|g| g.answer.battles.values().map(|b| b.id.as_str())).collect();
     for p in logged.values().copied().filter(|p| !known.contains(p.recent_id())) {
-        all.push(Entry { brief: log_brief(p), logged: true, waiting: waiting.contains(p.recent_id()), imported: p.battle.imported });
+        all.push(Entry { brief: log_brief(p), recent_key: None, visible: true, logged: true, waiting: waiting.contains(p.recent_id()), imported: p.battle.imported });
     }
     // ids are yyyymmdd_hhmmss: newest first by id
     all.sort_by(|a, b| b.brief.id.cmp(&a.brief.id));
@@ -108,11 +123,11 @@ pub(super) fn log_brief(p: &Past) -> Brief {
 }
 
 /// Counts per supported mode (`pvp`, `ranked`, `clan`), omitting zero-count modes and ignoring others (`pve`).
-pub(super) fn mode_counts(days: &[(String, Vec<Entry>)]) -> Vec<(recent::BattleMode, usize)> {
+pub(super) fn mode_counts(days: &[(String, Vec<Entry>)], from_card: bool) -> Vec<(recent::BattleMode, usize)> {
     let mut counts = [0usize; 3];
     for (_, entries) in days {
         for e in entries {
-            if let Some(m) = recent::BattleMode::from_key(&e.brief.mode) {
+            if let Some(m) = e.mode(from_card) {
                 let i = recent::BattleMode::ALL.iter().position(|x| *x == m).unwrap();
                 counts[i] += 1;
             }
@@ -123,9 +138,10 @@ pub(super) fn mode_counts(days: &[(String, Vec<Entry>)]) -> Vec<(recent::BattleM
 
 /// Segments shown in the mode switch for the current account, in order (随机 / 排位 / 军团战).
 pub fn mode_segments(d: &Lists) -> Vec<(recent::BattleMode, usize)> {
+    let from_card = d.filters.is_some_and(|f| f.from_card);
     match d.hist_days {
-        Some(days) => mode_counts(days),
-        None => mode_counts(&hist_rows(d)),
+        Some(days) => mode_counts(days, from_card),
+        None => mode_counts(&hist_rows(d), from_card),
     }
 }
 
@@ -141,21 +157,27 @@ pub fn active_mode(wanted: recent::BattleMode, segments: &[(recent::BattleMode, 
 /// 历史: battles of the active mode, a heading for each day that stays at the top while its day scrolls by.
 pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let w = cq(v);
-    let owned_days;
+    let empty_filters = history_filter::Filters::default();
+    let filters = d.filters.unwrap_or(&empty_filters);
+    let mut owned_days;
     let all_days = match d.hist_days {
         Some(cached) => cached,
         None => {
             owned_days = hist_rows(d);
+            if filters.count() != 0 {
+                filters.apply(&mut owned_days, d.recent.map(|g| &g.answer), v.mode);
+            }
             &owned_days
         }
     };
-    let segments = mode_counts(all_days);
+    let segments = mode_counts(all_days, filters.from_card);
     let mode = active_mode(v.mode, &segments);
+    let filtered = filters.count() != 0;
     let hist_tip = if mode == recent::BattleMode::Clan { "hist_clan" } else { "hist" };
     // the title, the switch between accounts, that between modes: the last on a line of its own where they do not fit
     let title_x = pen.pane.0 + 2.0;
     let tw = pen.width("历史", (17.0, 600, INK));
-    let who_x = title_x + tw + 14.0;
+    let who_x = history_filter::toggle(pen, v, filters, title_x + tw + 14., y + 14.);
     let who = d.recent.and_then(|g| account_label(&g.answer));
     let (title_top, title_bottom, top) = if segments.len() < 2 {
         let top = heading(pen, y, "历史", hist_tip, &[], None, 0.0);
@@ -187,12 +209,17 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let days: Vec<(&str, Vec<&Entry>)> = all_days
         .iter()
         .filter_map(|(day, entries)| {
-            let filtered: Vec<&Entry> = entries.iter().filter(|e| recent::BattleMode::from_key(&e.brief.mode) == Some(mode)).collect();
+            let filtered: Vec<&Entry> = entries.iter().filter(|e| e.visible && e.mode(filters.from_card) == Some(mode)).collect();
             (!filtered.is_empty()).then_some((day.as_str(), filtered))
         })
         .collect();
+    let empty = Answer::default();
+    let a = d.recent.map_or(&empty, |g| &g.answer);
+    let total = segments.iter().find(|s| s.0 == mode).map_or(0, |s| s.1);
+    let matched = days.iter().map(|(_, rows)| rows.len()).sum();
+    let top = history_filter::bar(pen, v, filters, a, mode, top, (matched, total));
     if days.is_empty() {
-        return note(pen, top - 8.0, "暂无历史", false);
+        return note(pen, top - 8.0, if filtered { "没有符合条件的对局" } else { "暂无历史" }, false);
     }
     let (left, right) = pen.pane;
     let cols = recent::hist_cols_for(f64::from(w), mode);
@@ -204,9 +231,6 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         pen.fill(x0, top, x1 - x0, 0.0, 0.0, SOFT);
     }
     battle_heads(pen, &cols, Rows::Hist, top, v);
-    let a = d.recent.map(|g| &g.answer);
-    let empty = Answer::default();
-    let a = a.unwrap_or(&empty);
     // where each day's heading and each battle lie in the list, and where each day passes midnight
     let mut heads = Vec::with_capacity(days.len());
     let mut nights = Vec::with_capacity(days.len());
@@ -228,7 +252,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let floor = v.size.1 - d.playback.map_or(0.0, |_| playback::STRIP) - 22.0;
     let fill = (floor - (top + 32.0 - y + content_top)).max(180.0);
     // the window height is fixed (`PAGE_H`), so the list fills what it has (at least 489 unless the window is very low or compact)
-    let room = if low(v).is_some() || compact { fill } else { fill.max(489.0) };
+    let room = if low(v).is_some() || compact || filtered || filters.expanded { fill } else { fill.max(489.0) };
     let area = Rect::new(left, top + 32.0, right - left, content.min(room));
     let mut scroll = v.list;
     pen.list = Bar::new(area, content, &mut scroll);
@@ -261,7 +285,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                 continue;
             }
             if y + 34.0 >= vis_top && y <= vis_bot {
-                day_head(pen, a, mode, day, Rect::new(left, y, row_right - left, 34.0), v);
+                day_head(pen, a, mode, day, Rect::new(left, y, row_right - left, 34.0), v, filtered.then_some(entries.len()));
             }
             y += 34.0;
             for (i, e) in entries.iter().enumerate() {
@@ -287,7 +311,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     if let Some((i, y)) = sticky {
         pen.item(Kind::PopClip);
         pen.clip = within(area, whole);
-        day_head(pen, a, mode, heads[i].1, Rect::new(left, y, row_right - left, 34.0), v);
+        day_head(pen, a, mode, heads[i].1, Rect::new(left, y, row_right - left, 34.0), v, filtered.then_some(days[i].1.len()));
     }
     pen.item(Kind::PopClip);
     pen.clip = whole;
@@ -300,7 +324,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
 }
 
 /// A day's heading in the history: the day with its verdict, how it went, and the way to its stats.
-fn day_head(pen: &mut Pen, a: &Answer, mode: recent::BattleMode, day: &str, row: Rect, v: &View) {
+fn day_head(pen: &mut Pen, a: &Answer, mode: recent::BattleMode, day: &str, row: Rect, v: &View, matches: Option<usize>) {
     let narrow = narrowest(cq(v));
     pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
     pen.hairline(row.x, row.y, row.w);
@@ -309,15 +333,19 @@ fn day_head(pen: &mut Pen, a: &Answer, mode: recent::BattleMode, day: &str, row:
     let mut right = row.right() - 12.0;
     if card.is_some() {
         let ink = (15.0, 600, INK);
-        let w = pen.width(recent::DAY_LINK, ink);
-        mid(pen, recent::DAY_LINK, right, c, Align::Right, ink);
+        let link = if matches.is_some() { "整日详情 ›" } else { recent::DAY_LINK };
+        let w = pen.width(link, ink);
+        mid(pen, link, right, c, Align::Right, ink);
         pen.hit(Rect::new(right - w, row.y + 1.0, w, 33.0), Hit::DayLink(Day::of(day)));
         right -= w + 14.0;
     }
     let name = recent::day_name(day);
     let ink = (15.0, 600, INK);
     mid(pen, &name, row.x + 12.0, c, Align::Left, ink);
-    if let Some(card) = card {
+    if let Some(n) = matches {
+        let x = row.x + 12. + pen.width(&name, ink) + 12.;
+        mid_ell(pen, &crate::lang::fmt("符合 {} 场", &[&n.to_string()]), x, c, right - x, (15., 500, MUTE));
+    } else if let Some(card) = card {
         let mut at = row.x + 12.0 + pen.width(&name, ink) + 10.0;
         let label = recent::day_tag(&card.verdict, day == today(a), narrow);
         if !label.is_empty() {
@@ -472,6 +500,8 @@ mod perf_tests {
                 let day = format!("2026-11-{:02}", 30 - d);
                 let entries = (0..4)
                     .map(|k| Entry {
+                        recent_key: None,
+                        visible: true,
                         brief: Brief {
                             id: format!("202611{:02}_{:02}0000", 30 - d, 20 - k),
                             day: day.clone(),
@@ -505,5 +535,21 @@ mod perf_tests {
         assert!(p_top.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of("20261130_200000"))));
         assert!(!p_bot.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of("20261130_200000"))));
         assert!(p_bot.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of("20261101_170000"))));
+    }
+
+    #[test]
+    fn history_filter_matches_without_the_cached_rows() {
+        let got = answer();
+        let hist = logged(&got);
+        let filters = history_filter::Filters::for_ship(Id::of("3552524080"), 2, None);
+        let d = Lists { filters: Some(&filters), ..lists(&got, &hist) };
+        let mut cached = hist_rows(&d);
+        filters.apply(&mut cached, Some(&got.answer), recent::BattleMode::Pvp);
+        let v = View { tab: Tab::History, size: (840., 700.), scale: 1., ..Default::default() };
+        let show = |d: &Lists| super::super::page(&Model::default(), d, &v, &Flat);
+        let direct = show(&d);
+        let via_cache = show(&Lists { hist_days: Some(&cached), ..d });
+        assert_eq!(direct.list, via_cache.list);
+        assert_eq!(direct.hits, via_cache.hits);
     }
 }

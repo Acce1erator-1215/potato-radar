@@ -9,6 +9,7 @@ mod dark;
 mod focus;
 mod help;
 mod history;
+pub(crate) mod history_filter;
 mod letter;
 mod notebook;
 mod parts;
@@ -275,6 +276,8 @@ pub struct Stats {
     /// The per-battle table and the ship table unfolded.
     pub open: [bool; 2],
     pub sort: Option<(By, bool)>,
+    /// Ship key, including the Lesta suffix, expanded in the current statistics card.
+    pub split: Option<Id>,
     /// The column picked in the day chart.
     pub pick: Option<Id>,
     pub rows: Scroll,
@@ -929,6 +932,9 @@ pub enum Hit {
     Fold(Table),
     /// A ship table header: sort by it, or back to the default order.
     Sort(Option<By>),
+    ShipSplit(Id),
+    SplitHistory(Id, u8),
+    HistoryFilter(history_filter::Action),
     /// Switches the active battle mode (随机 / 排位 / 军团战) on 战绩 and 历史.
     Mode(recent::BattleMode),
     /// Switches the active account on 战绩 and 历史 when rows from more than one account exist.
@@ -1239,6 +1245,8 @@ pub struct Page {
     /// The two tables of 战绩 that scroll on their own while folded.
     pub rows: Option<Bar>,
     pub ships: Option<Bar>,
+    /// Unclipped ship row and breakdown, before the ship table's own scroll.
+    pub split_bounds: Option<Rect>,
     /// The release list in the update / after-update dialog.
     pub log: Option<Bar>,
     /// The left sidebar scrollbar when content exceeds short window height.
@@ -1366,7 +1374,7 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     }
     let wanted = PAGE_H + strip;
     let has_bar = pane.is_some();
-    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, side: side_bar, heights: pen.heights, nav_bar }
+    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, split_bounds: pen.split_bounds, log: pen.log, side: side_bar, heights: pen.heights, nav_bar }
 }
 
 /// Whether the page is of a finished battle that 录像回放 can be asked for.
