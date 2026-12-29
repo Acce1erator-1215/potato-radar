@@ -59,6 +59,7 @@ fn tab_order(tab: Tab) -> i32 {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Saved {
+    #[serde(default = "legacy_prefs")]
     prefs: Prefs,
     /// The install chosen in 设置; None: the one played last.
     game: Option<PathBuf>,
@@ -113,6 +114,10 @@ struct Saved {
     #[serde(default)]
     sink_band_v1: bool,
 }
+fn legacy_prefs() -> Prefs {
+    Prefs { figs: crate::view::ship_first(), ..Prefs::default() }
+}
+
 impl Default for Saved {
     fn default() -> Self {
         Self { prefs: Prefs::default(), game: None, mini: false, locked: false, mini_pos: None, mini_width: None, mini_scale: None, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true, sink_band_v1: true }
@@ -169,6 +174,7 @@ struct Marks {
     leave: Option<f64>,
     arrive: Option<f64>,
     nav: Option<f64>,
+    figs_press: Option<f64>,
     mode: Option<f64>,
     help_tab: Option<f64>,
     help_cat: Option<f64>,
@@ -226,6 +232,60 @@ struct Kept {
     list: Scroll,
     rows: Scroll,
     ships: Scroll,
+}
+
+/// What a playback opened from a battle covers, to be there again on the way back. None while the playback is one
+/// picked in 设置, whose way back is `View::from` and `Kept`.
+struct ReplayReturn {
+    /// The battle it was opened from.
+    id: String,
+    tab: Tab,
+    open: Option<(bool, usize)>,
+    note_all: bool,
+    pane: Scroll,
+    side: Scroll,
+    flash: Option<Id>,
+    /// `Radar::opened` as it was; None for the live battle.
+    detail: Option<(String, Model)>,
+}
+
+/// The battle opened from 战绩 or 历史, on show or under a playback: what comes late for it is for both.
+fn detail<'a>(opened: &'a mut Option<(String, Model)>, under: &'a mut Option<ReplayReturn>) -> Option<&'a mut (String, Model)> {
+    match under {
+        Some(r) => r.detail.as_mut(),
+        None => opened.as_mut(),
+    }
+}
+
+/// Has the server prepare `what` (`client::replay`; None = the user picked nothing), saying how far it is, on a thread of
+/// its own. `replaying` is set till it is done.
+fn prepare_replay(port: u16, post: Sender<News>, waker: Waker, replaying: Arc<AtomicBool>, lang: Lang, what: impl FnOnce() -> Option<String> + Send + 'static) {
+    std::thread::spawn(move || {
+        crate::lang::set(lang);
+        let tell = |news: News| {
+            let _ = post.send(news);
+            waker.wake();
+        };
+        if let Some(what) = what() {
+            tell(News::Replaying(0));
+            let (over, at) = std::sync::mpsc::channel::<()>();
+            let opened = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let at = at;
+                    while at.recv_timeout(std::time::Duration::from_millis(300)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        if let Some(done) = client::replay_at(port) {
+                            tell(News::Replaying(done));
+                        }
+                    }
+                });
+                let opened = replay(port, &what);
+                drop(over);
+                opened
+            });
+            tell(opened);
+        }
+        replaying.store(false, Ordering::Release);
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -299,7 +359,7 @@ struct SceneKey {
     hist_ptr: (usize, usize),
     recent_sig: (usize, usize, bool, bool, Option<i64>),
     live_sig: (bool, bool, bool, u64, bool, usize, usize, usize, Option<u64>),
-    opened_sig: (Option<Id>, Option<u64>),
+    opened_sig: (Option<Id>, Option<u64>, view::ReplayFrom, Option<u8>, Option<(Id, usize)>),
     misc_sig: ((usize, usize, usize, usize, usize, usize, usize, usize, usize, usize), (bool, usize, usize, Option<radar_core::streamer::Link>, bool, bool, Option<i64>)),
 }
 
@@ -403,6 +463,8 @@ pub struct Radar {
     measure: Box<dyn TextMeasure>,
     live: Model,
     history: Option<Vec<Past>>,
+    /// Last requested revision, including an in-flight request. A failed fetch clears it for retry.
+    history_revision: Option<u64>,
     recent: Option<Got>,
     /// Precomputed history rows by day for the current `history` / `recent`.
     hist_days: Vec<(String, Vec<view::Entry>)>,
@@ -415,6 +477,11 @@ pub struct Radar {
     /// How much of it is prepared, in percent, while one is.
     replay_at: Option<u8>,
     replaying: Arc<AtomicBool>,
+    /// The battle the one being prepared was asked for from; None = picked in 设置.
+    replay_target: Option<String>,
+    replay_return: Option<ReplayReturn>,
+    /// Why the playback of a battle did not open: its id, and the words.
+    battle_replay_err: Option<(String, String)>,
     scrubbing: bool,
     /// The newer release found, and the lines to fetch it from.
     release: Option<(Vec<usize>, Release)>,
@@ -435,6 +502,12 @@ pub struct Radar {
     checks: usize,
     #[cfg(test)]
     check_hook: bool,
+    #[cfg(test)]
+    open_hook: bool,
+    #[cfg(test)]
+    opened_urls: RefCell<Vec<String>>,
+    #[cfg(test)]
+    data_dir_override: Option<PathBuf>,
     /// Where 导出数据 and 导入数据 post in the tests, and the zip "picked".
     #[cfg(test)]
     backup_hook: Option<(Sender<News>, PathBuf)>,
@@ -453,12 +526,12 @@ pub struct Radar {
     explained: Option<u8>,
     /// 匿名统计: the account tried this run, counted or not; one that failed is tried at the next start.
     counting: Vec<String>,
-    /// A server can start several battles, each with its own outstanding /recent7 requests.
-    seven_battle: u64,
     /// by account, and the accounts still being asked for.
     sevens: std::collections::HashMap<String, Option<crate::battle::Recent>>,
     asking: std::collections::HashSet<String>,
     ship_modes: std::collections::HashMap<(String, String), crate::battle::ShipModes>,
+    // A late detail response may match both the account and the ship in the next battle.
+    lineup_generation: u64,
     asking_modes: std::collections::HashSet<(String, String)>,
     view: View,
     saved: Saved,
@@ -673,6 +746,14 @@ impl Radar {
         self.scene_gen = self.scene_gen.wrapping_add(1);
     }
 
+    fn fetch_history(&mut self, revision: u64) {
+        self.history_revision = Some(revision);
+        self.fetch(move |port| {
+            let list = get::<Vec<Past>>(port, "/history").map(|h| h.into_iter().map(Past::settled).collect());
+            Some(News::History(revision, list))
+        });
+    }
+
     fn refresh_hist_days(&mut self) {
         let d = Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), ..Lists::default() };
         self.hist_days = view::hist_rows(&d);
@@ -755,7 +836,13 @@ impl Radar {
                 self.live.did.len(),
                 self.live.joint.as_ref().map(|j| j.rev),
             ),
-            opened_sig: (self.opened.as_ref().map(|o| Id::of(&o.0)), self.playback.as_ref().map(|p| p.at.to_bits())),
+            opened_sig: (
+                self.opened.as_ref().map(|o| Id::of(&o.0)),
+                self.playback.as_ref().map(|p| p.at.to_bits()),
+                v.replay_from,
+                self.replay_at,
+                self.battle_replay_err.as_ref().map(|(id, why)| (Id::of(id), why.len())),
+            ),
             misc_sig: (
                 (
                     self.games.len(),
@@ -856,6 +943,9 @@ impl Radar {
     /// old mod writing in a game left open) is tried again at the next start, without turning 主播模式 off or saying
     /// so again; meanwhile `keep_mod` brings the copy in the install in use up to this version.
     fn purge_mods(&mut self, say: bool) {
+        if self.view.store {
+            return;
+        }
         let mut clean = true;
         for found in &self.games {
             if let Err(e) = radar_core::streamer::drop_mod(&found.path, true) {
@@ -871,6 +961,18 @@ impl Radar {
     }
 
     fn friends_mod(&mut self) {
+        if self.view.store {
+            if let Some(i) = self.in_use()
+                && self.view.prefs.streamer
+                && radar_core::streamer::is_lesta(&self.games[i].path)
+            {
+                self.view.prefs.streamer = false;
+                self.save();
+            }
+            self.look_at_friends();
+            self.bump_scene();
+            return;
+        }
         let mut kept = Ok(());
         if let Some(i) = self.in_use() {
             let path = self.games[i].path.clone();
@@ -901,7 +1003,8 @@ impl Radar {
         let link = game.map_or(radar_core::streamer::Link::Missing, radar_core::streamer::link);
         let show = self.view.prefs.streamer || link == radar_core::streamer::Link::Unsupported;
         self.friends = (show.then_some(link), self.now);
-        self.mod_in = game.is_some_and(radar_core::streamer::mod_in);
+        let check_mod = if self.view.store { radar_core::streamer::mod_in_latest } else { radar_core::streamer::mod_in };
+        self.mod_in = game.is_some_and(check_mod);
         // said until the mod is gone after all (taken out by hand, or by the game closed and 删除 mod again), as far as
         // can be seen: a folder that cannot be looked into keeps it said. With 主播模式 on the mod is meant to be in
         self.drop_failed &= !self.view.prefs.streamer && game.is_some_and(radar_core::streamer::mod_maybe_in);
@@ -920,13 +1023,14 @@ impl Radar {
         }
         let game = self.in_use().map(|i| self.games[i].path.clone());
         let streamer = self.view.prefs.streamer;
+        let store = self.view.store;
         let epoch = self.friends_epoch;
         let prev_friends = self.friends.0;
         let prev_mod_in = self.mod_in;
         let prev_drop_failed = self.drop_failed;
         let flag = self.friends_checking.clone();
         std::thread::spawn(move || {
-            if let Some(news) = check_friends_change(game, streamer, epoch, prev_friends, prev_mod_in, prev_drop_failed) {
+            if let Some(news) = check_friends_change(game, streamer, store, epoch, prev_friends, prev_mod_in, prev_drop_failed) {
                 let _ = post.send(news);
                 waker.wake();
             }
@@ -946,6 +1050,7 @@ impl Radar {
             measure,
             live: Model::default(),
             history: None,
+            history_revision: None,
             recent: None,
             hist_days: Vec::new(),
             opened: None,
@@ -953,6 +1058,9 @@ impl Radar {
             replay: String::new(),
             replay_at: None,
             replaying: Arc::default(),
+            replay_target: None,
+            replay_return: None,
+            battle_replay_err: None,
             scrubbing: false,
             release: None,
             owed: false,
@@ -967,6 +1075,12 @@ impl Radar {
             #[cfg(test)]
             check_hook: false,
             #[cfg(test)]
+            open_hook: false,
+            #[cfg(test)]
+            opened_urls: RefCell::default(),
+            #[cfg(test)]
+            data_dir_override: None,
+            #[cfg(test)]
             backup_hook: None,
             #[cfg(test)]
             restarts: 0,
@@ -979,10 +1093,10 @@ impl Radar {
             #[cfg(test)]
             asked: Default::default(),
             counting: Vec::new(),
-            seven_battle: 0,
             sevens: Default::default(),
             asking: Default::default(),
             ship_modes: Default::default(),
+            lineup_generation: 0,
             asking_modes: Default::default(),
             view: View {
                 prefs: saved.prefs,
@@ -1199,7 +1313,7 @@ impl Radar {
         if !want_seven && ship_id.is_none() {
             return;
         }
-        let query = SevenQuery { battle: self.seven_battle, id, ship_id, yuyuko: want_seven };
+        let query = SevenQuery { generation: self.lineup_generation, id, ship_id, yuyuko: want_seven };
         self.sevens_in();
         self.fetch(move |port| Some(seven(port, query)));
     }
@@ -1209,9 +1323,14 @@ impl Radar {
         let Some(b) = self.live.battle.as_mut() else { return };
         for p in b.allies.players.iter_mut().chain(&mut b.enemies.players) {
             let Some(id) = p.account_id.as_deref() else { continue };
-            if p.status == "hidden" { continue; }
+            if p.status == "hidden" {
+                p.ship_modes = None;
+                continue;
+            }
             p.recent = self.sevens.get(id).cloned().flatten();
-            p.ship_modes = self.ship_modes.get(&(id.to_string(), p.ship.id.clone())).cloned();
+            if let Some(modes) = self.ship_modes.get(&(id.to_string(), p.ship.id.clone())) {
+                p.ship_modes.get_or_insert_default().merge_details(modes);
+            }
             p.pending.retain(|w| w != "seven" && w != "ship_modes");
             if self.asking.contains(id) {
                 p.pending.push("seven".into());
@@ -1377,6 +1496,31 @@ impl Radar {
             crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
         }
         self.view.update = Update::Broken(update::STUCK);
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = &self.data_dir_override {
+            return dir.clone();
+        }
+        radar_core::data::dir()
+    }
+
+    fn open_url(&self, url: impl Into<String>) {
+        let url = url.into();
+        #[cfg(test)]
+        if self.open_hook {
+            self.opened_urls.borrow_mut().push(url);
+            return;
+        }
+        dialog::open_url(url);
+    }
+
+    fn open_manual_mod_folder(&self) -> std::io::Result<PathBuf> {
+        let dir = contacts::stage_manual(&self.data_dir())?;
+        let open_dir = radar_core::data::shell_path(&dir);
+        self.open_url(open_dir.display().to_string());
+        Ok(open_dir)
     }
 
     /// A battle is being played: no window about an update comes up over it.
@@ -1567,7 +1711,7 @@ impl Radar {
         // a page change still leaving (a row clicked just before) is dropped: this one is the latest
         (self.pending, self.marks.leave) = (None, None);
         if matches!(tab, Tab::Stats | Tab::History | Tab::Settings | Tab::Notebook | Tab::Help) {
-            (self.opened, self.playback) = (None, None);
+            self.close_opened();
         }
         if tab == Tab::Help {
             self.refresh_feedback_quota();
@@ -1577,7 +1721,7 @@ impl Radar {
         }
         if matches!(tab, Tab::Stats | Tab::History) {
             // what was read before stays on show until the new answers are here
-            self.fetch(|port| get::<Vec<Past>>(port, "/history").map(|h| News::History(h.into_iter().map(Past::settled).collect())));
+            self.fetch_history(self.recent.as_ref().map_or(0, |g| g.answer.history_revision));
             self.marks.grow = Some(self.now);
         }
         if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
@@ -1650,7 +1794,7 @@ impl Radar {
         let Some(past) = self.history.as_ref().and_then(|h| h.iter().find(|p| p.id == id.as_str())) else { return };
         let id = past.id.clone();
         let mut m = Model::of_past(past);
-        m.brief = self.recent.as_ref().and_then(|g| g.answer.battles.get(&id)).cloned();
+        m.brief = self.recent.as_ref().and_then(|g| g.answer.battles.get(past.recent_id())).cloned();
         let from = self.view.tab;
         self.kept = Some(Kept { pane: self.view.pane, list: self.view.list, rows: self.view.stats.rows, ships: self.view.stats.ships });
         self.go(Tab::Focus);
@@ -1671,16 +1815,28 @@ impl Radar {
     /// so is any other than the live one's, left early or cut off as it may be.
     fn mark_playing(&mut self) {
         let live = self.live.battle.as_ref().filter(|_| !self.live.ended).and_then(Battle::id);
+        let live_started = self.live.ended
+            || self.live.frame.as_ref().is_some_and(|f| f.sec.is_some() || f.stage == Some(0))
+            || !self.live.did.is_empty();
         let Some((id, m)) = self.opened.as_mut() else { return };
         // the list may have the result before the live end frame comes, or without one (the server started again)
         let told = self.history.iter().flatten().any(|p| p.id == *id && (p.result.is_some() || p.duration.is_some()));
         let playing = matches!(m.past, Some((None, None))) && !told && live.as_ref() == Some(id);
-        if std::mem::replace(&mut m.playing, playing) != playing {
+        let playing_started = playing && live_started;
+        let synced = playing_started && m.did.is_empty() && !self.live.did.is_empty();
+        if synced {
+            m.did.clone_from(&self.live.did);
+            m.named.clone_from(&self.live.named);
+        }
+        if std::mem::replace(&mut m.playing, playing) != playing
+            || std::mem::replace(&mut m.playing_started, playing_started) != playing_started
+            || synced
+        {
             self.bump_scene();
         }
     }
 
-    /// 录像回放: the user picks a replay, the server finds or makes its log, and it opens at its first swing. One at a
+    /// 录像回放: the user picks a replay, the server finds or makes its log, and it opens at its start. One at a
     /// time, on a thread of its own from the dialog on.
     fn pick_replay(&mut self) {
         let Some((post, waker)) = self.post.clone() else { return };
@@ -1689,40 +1845,58 @@ impl Radar {
         }
         let (port, owner, replaying, lang) = (self.port, dialog::owner(), self.replaying.clone(), self.view.prefs.lang);
         let folder = self.in_use().map(|i| self.games[i].path.join("replays"));
-        std::thread::spawn(move || {
-            crate::lang::set(lang);
-            let tell = |news: News| {
-                let _ = post.send(news);
-                waker.wake();
-            };
-            if let Some(file) = dialog::pick_replay(owner, folder) {
-                tell(News::Replaying(0));
-                let (over, at) = std::sync::mpsc::channel::<()>();
-                let opened = std::thread::scope(|s| {
-                    s.spawn(|| {
-                        let at = at;
-                        while at.recv_timeout(std::time::Duration::from_millis(300)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                            if let Some(done) = client::replay_at(port) {
-                                tell(News::Replaying(done));
-                            }
-                        }
-                    });
-                    let opened = replay(port, &file);
-                    drop(over);
-                    opened
-                });
-                tell(opened);
-            }
-            replaying.store(false, Ordering::Release);
-        });
+        self.replay_target = None;
+        prepare_replay(port, post, waker, replaying, lang, move || Some(dialog::pick_replay(owner, folder)?.to_string_lossy().into_owned()));
     }
 
-    /// A replayed battle comes in: on show at once, with the way back to 设置.
+    /// 录像回放 of the finished battle on show, one at a time with those of 设置.
+    fn replay_shown(&mut self) {
+        let target = match &self.opened {
+            Some((id, m)) => (id != REPLAY && !m.playing).then(|| id.clone()),
+            None => self.ended_id(),
+        };
+        let Some(id) = target else { return };
+        if self.replaying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let what = format!("id:{id}");
+        (self.battle_replay_err, self.replay_target) = (None, Some(id));
+        let Some((post, waker)) = self.post.clone() else { return self.replaying.store(false, Ordering::Release) };
+        prepare_replay(self.port, post, waker, self.replaying.clone(), self.view.prefs.lang, move || Some(what));
+    }
+
+    /// The live battle's id, once it is over.
+    fn ended_id(&self) -> Option<String> {
+        self.live.battle.as_ref().filter(|_| self.live.ended).and_then(Battle::id)
+    }
+
+    /// A replayed battle comes in: on show at once, with the way back to 设置, or to the battle it was asked for from. Of a
+    /// battle the user has left meanwhile it is dropped.
     fn show_replay(&mut self, p: Playback) {
-        self.kept = Some(Kept { pane: self.view.pane, list: self.view.list, rows: self.view.stats.rows, ships: self.view.stats.ships });
-        self.go(Tab::Focus);
+        if let Some(id) = self.replay_target.take() {
+            let here = match &self.opened {
+                Some(o) => o.0 == id,
+                None => matches!(self.view.tab, Tab::Focus | Tab::Roster | Tab::Numbers) && self.ended_id().as_ref() == Some(&id),
+            };
+            // a page change still leaving is one made
+            if !here || self.pending.is_some() {
+                self.replay.clear(); // it says 已打开
+                return self.bump_scene();
+            }
+            let v = &self.view;
+            self.replay_return = Some(ReplayReturn { id, tab: v.tab, open: v.open, note_all: v.note_all, pane: v.pane, side: v.side, flash: v.stats.flash, detail: self.opened.take() });
+            // by what it covers now: the same battle may have been opened from 历史 since
+            self.view.replay_from = if self.replay_return.as_ref().is_some_and(|r| r.detail.is_some()) { view::ReplayFrom::Detail } else { view::ReplayFrom::After };
+            self.go(Tab::Focus);
+        } else {
+            self.kept = Some(Kept { pane: self.view.pane, list: self.view.list, rows: self.view.stats.rows, ships: self.view.stats.ships });
+            self.go(Tab::Focus);
+            (self.replay_return, self.view.replay_from) = (None, view::ReplayFrom::Settings);
+            self.view.from = Tab::Settings;
+        }
         self.clear_nav();
-        self.view.from = Tab::Settings;
+        // a page left open in the live battle that a playback has not
+        self.view.why = self.view.why.filter(|t| !t.deep());
         self.opened = Some((REPLAY.into(), p.model()));
         self.playback = Some(p);
         self.bump_scene();
@@ -1762,27 +1936,52 @@ impl Radar {
         }
     }
 
-    /// Takes the ended live battle's line in /recent once it is there, and has /recent asked for as long as it or the
-    /// page on show waits for something from it.
+    /// The first recent row can predate the settlement. Accept its verified support update
+    /// without scheduling another review, and stop waiting at the existing deadline.
     fn brief_live(&mut self) {
-        let id = self.live.battle.as_ref().filter(|b| self.live.ended && self.live.brief.is_none() && b.mode != "clan").and_then(Battle::id);
-        if let (Some(id), Some(g)) = (&id, &self.recent) {
-            self.live.brief = g.answer.battles.get(id).cloned();
-            // the review so far may have been told without that line: 命中 and 存活 have no 平时 then
-            self.review_live(self.live.brief.is_some());
+        let id = self.live.battle.as_ref().filter(|b| self.live.ended && b.mode != "clan").and_then(Battle::id);
+        let key = id.as_deref().map(|id| self.history.iter().flatten().find(|p| p.id == id).map_or(id, Past::recent_id));
+        if let Some(line) = key.and_then(|id| self.recent.as_ref()?.answer.battles.get(id)) {
+            let first = self.live.brief.is_none();
+            if first || (line.support.is_some() && self.live.brief.as_ref().is_some_and(|b| b.support.is_none())) {
+                self.live.brief = Some(line.clone());
+                // Only the first row needs a new comparison against the player's usual results.
+                self.review_live(first);
+            }
         }
-        let waits = id.is_some() && self.live.brief.is_none() && self.now < self.brief_until;
+        let awaiting_support = self.live.review.as_ref().and_then(|r| r.awards.as_ref()).is_some_and(|a| a.personal_support)
+            && self.live.brief.as_ref().is_some_and(|b| b.support.is_none());
+        let waits = id.is_some() && (self.live.brief.is_none() || awaiting_support) && self.now < self.brief_until;
         let page = self.opened.is_some() || matches!(self.view.tab, Tab::Stats | Tab::History | Tab::Settings);
         self.want_recent.store(waits || page, Ordering::Relaxed);
     }
 
     /// The battle opened, if it is still the one with this id: a slow answer must not land on the battle opened after it.
     fn opened_as(&mut self, id: &str) -> Option<&mut Model> {
-        self.opened.as_mut().filter(|o| o.0 == id).map(|o| &mut o.1)
+        detail(&mut self.opened, &mut self.replay_return).filter(|o| o.0 == id).map(|o| &mut o.1)
     }
 
-    /// Back to where the battle was opened from, scrolled as it was; its row lights up.
+    /// Nothing opened over the live battle any more, a playback included.
+    fn close_opened(&mut self) {
+        (self.opened, self.playback, self.replay_return) = (None, None, None);
+        self.view.replay_from = view::ReplayFrom::Settings;
+    }
+
+    /// Back to where the battle was opened from, scrolled as it was; its row lights up. From a playback opened from a
+    /// battle, back to that battle as it was.
     fn back(&mut self) {
+        if let Some(r) = self.replay_return.take() {
+            self.close_opened();
+            // the live battle may be another one by now
+            let same = r.detail.is_some() || self.ended_id().as_ref() == Some(&r.id);
+            self.opened = r.detail;
+            self.go(r.tab);
+            self.clear_nav();
+            if same {
+                (self.view.open, self.view.note_all, self.view.pane, self.view.side, self.view.stats.flash) = (r.open, r.note_all, r.pane, r.side, r.flash);
+            }
+            return;
+        }
         let flash = self.view.stats.flash;
         self.go(self.view.from);
         if let Some(k) = self.kept.take() {
@@ -1929,8 +2128,8 @@ impl Radar {
         self.save();
     }
 
-    /// The big window over the game, or put away when it is in sight already: the hotkey, and a double click on the
-    /// mini window (user, 2026-12-23: "快捷键改成呼出大窗"). The mini window stays as it is.
+    /// The big window over the game, or put away when it is in sight already: the hotkey (user, 2026-12-23:
+    /// "快捷键改成呼出大窗"). The mini window stays as it is.
     fn call_up(&mut self) {
         let big = summon::window();
         if let Some(hwnd) = big.filter(|h| summon::in_sight(*h)) {
@@ -1939,7 +2138,7 @@ impl Radar {
         }
         // called up in a battle it is on that battle, not on 设置 or an old one from 历史
         if self.fighting() && (self.opened.is_some() || !matches!(self.view.tab, Tab::Focus | Tab::Roster | Tab::Numbers)) {
-            (self.opened, self.playback) = (None, None);
+            self.close_opened();
             self.go(self.last_battle_tab);
         }
         if let Some(hwnd) = big {
@@ -2064,7 +2263,7 @@ impl Radar {
 
     fn open_layout_if_ready(&mut self) {
         if let Some(port) = self.take_layout_port() {
-            dialog::open_url(format!("http://127.0.0.1:{port}/layout?key={}&lang={}", layout_key(), self.view.prefs.lang.code()));
+            dialog::open_url(format!("http://127.0.0.1:{port}/layout?key={}&lang={}&dark={}", layout_key(), self.view.prefs.lang.code(), u8::from(self.view.prefs.dark)));
         }
     }
 
@@ -2193,10 +2392,12 @@ impl Radar {
                 self.fetch(move |port| Some(get_recent(port, acc)));
             }
             Hit::Account => self.cycle_account(),
-            Hit::Toggle(which) => {
+            Hit::NavTheme | Hit::Toggle(_) => {
+                let which = if let Hit::Toggle(which) = hit { which } else { Toggle::Dark };
                 let p = &mut self.view.prefs;
                 match which {
                     Toggle::Zh => p.zh = !p.zh,
+                    Toggle::Dark => p.dark = !p.dark,
                     Toggle::Karma => p.karma = !p.karma,
                     Toggle::Yuyuko => p.yuyuko = !p.yuyuko,
                     // ticked: on only once the user says yes in the window that asks (`Hit::ModYes`);
@@ -2252,13 +2453,22 @@ impl Radar {
                 self.save();
             }
             // ShellExecuteW hands a URL to the default browser, and opens no console as `cmd /c start` would
-            Hit::GitHub => dialog::open_url("https://github.com/Simohara/potato-radar"),
+            Hit::GitHub => self.open_url("https://github.com/Simohara/potato-radar"),
+            Hit::Privacy => self.open_url(view::privacy_url(self.view.prefs.lang)),
+            Hit::OpenModFolder if self.view.store => {
+                if let Err(e) = self.open_manual_mod_folder() {
+                    eprintln!("friends mod not staged: {e}");
+                }
+            }
+            Hit::OpenModFolder => {}
             // the newest exe over the first mirror, for whoever the program could not update
-            Hit::Manual => dialog::open_url(update::manual()),
+            Hit::Manual => self.open_url(update::manual()),
+            Hit::ImportDays(days) => self.view.import_days = Some(days),
             Hit::Import => {
                 let acc = self.account;
+                let days = self.view.import_days.take().unwrap_or(30);
                 self.fetch(move |port| {
-                    ask(port, "POST /import");
+                    ask(port, &format!("POST /import?days={days}"));
                     Some(get_recent(port, acc))
                 });
             }
@@ -2299,7 +2509,7 @@ impl Radar {
                 let mask = if n >= 64 { u64::MAX } else { (1u64 << n).wrapping_sub(1) };
                 self.view.fold = if n > 0 && (self.view.fold & mask) == mask { 0 } else { mask };
             }
-            Hit::Releases => dialog::open_url("https://github.com/Simohara/potato-radar/releases"),
+            Hit::Releases => self.open_url("https://github.com/Simohara/potato-radar/releases"),
             Hit::Seen => {
                 self.view.news = None;
                 self.view.log = Scroll::default();
@@ -2346,7 +2556,6 @@ impl Radar {
             Hit::GameDir => self.pick_game(),
             Hit::Mini => self.mini(!self.saved.mini),
             Hit::MiniClose => self.mini(false),
-            Hit::Big => self.call_up(),
             Hit::Lock => {
                 self.saved.locked = !self.saved.locked;
                 self.sync_mini();
@@ -2356,6 +2565,7 @@ impl Radar {
                 self.save();
             }
             Hit::Replay => self.pick_replay(),
+            Hit::ReplayBattle => self.replay_shown(),
             Hit::Node(i) => {
                 if let Some(to) = self.playback.as_ref().and_then(|p| p.swings.get(i)).map(|s| s.to) {
                     self.seek(to);
@@ -2465,7 +2675,7 @@ impl Radar {
                 }
             }
             Hit::HelpTab(sub) => {
-                if self.view.help_tab != sub {
+                if !(self.view.store && sub == view::HelpTab::Sponsor) && self.view.help_tab != sub {
                     self.dismiss_feedback_input();
                     self.view.fx.help_tab_dir = if sub == view::HelpTab::Sponsor { 1.0 } else { -1.0 };
                     self.view.help_tab = sub;
@@ -2474,8 +2684,9 @@ impl Radar {
                     self.marks.help_tab = Some(self.now);
                 }
             }
-            Hit::SponsorAfdian => dialog::open_url("https://ifdian.net/a/Tsurumi2778"),
-            Hit::SponsorBmc => dialog::open_url("https://buymeacoffee.com/Simohara"),
+            Hit::SponsorAfdian if !self.view.store => self.open_url("https://ifdian.net/a/Tsurumi2778"),
+            Hit::SponsorBmc if !self.view.store => self.open_url("https://buymeacoffee.com/Simohara"),
+            Hit::SponsorAfdian | Hit::SponsorBmc => {}
             Hit::Feedback if self.view.prefs.share_asked => {
                 self.feedback_open = !self.feedback_open;
                 self.reset_bar_hint();
@@ -2590,7 +2801,24 @@ impl Radar {
                 Some(Ask::Streamer) => {
                     self.view.prefs.streamer = true;
                     self.save();
+                    if self.view.store
+                        && !self.mod_in
+                        && let Err(e) = self.open_manual_mod_folder()
+                    {
+                        eprintln!("friends mod not staged for 主播模式: {e}");
+                    }
                     self.friends_mod();
+                }
+                Some(Ask::Notes) if self.view.store => {
+                    let said = match self.open_manual_mod_folder() {
+                        Ok(_) => "已打开插件文件夹：把 PotatoRadarFriends 复制到游戏 PnFMods 目录，重启游戏进港后再点导入",
+                        Err(e) => {
+                            eprintln!("friends mod not staged: {e}");
+                            "插件文件夹没打开，数据目录写不进去"
+                        }
+                    };
+                    self.contacts = crate::lang::t(said).into_owned();
+                    self.look_at_friends();
                 }
                 Some(Ask::Notes) => {
                     let Some(game) = self.in_use().map(|i| self.games[i].path.clone()) else { return };
@@ -2619,6 +2847,7 @@ impl Radar {
                 Some(Ask::NotSaved) | None => {}
             },
             // the mod out of every build, whoever put it in; 主播模式 off too, as on it would put the mod back at the next start
+            Hit::DropMod if self.view.store => {}
             Hit::DropMod => {
                 self.view.prefs.streamer = false;
                 self.save();
@@ -2726,7 +2955,7 @@ impl Radar {
                 self.found(groups);
                 // read into memory first, then the mod out of the game (主播模式 on: kept for it). An empty list is
                 // not done: its read 5 minutes on may still find the groups (Gemini's review, 2026-12-18)
-                let used = if read { contacts::used(&game, self.view.prefs.streamer) } else { Ok(()) };
+                let used = if read && !self.view.store { contacts::used(&game, self.view.prefs.streamer) } else { Ok(()) };
                 self.look_at_friends();
                 if let Err(e) = used {
                     eprintln!("friends mod not taken out of {} after the import: {e}", game.display());
@@ -2743,11 +2972,16 @@ impl Radar {
         }
     }
 
-    /// The window asking whether the friends mod may go into the game, saying where it would go.
+    /// The window asking whether the friends mod may go into the game (or guiding manual install in Store builds),
+    /// saying where it goes.
     fn ask_mod(&mut self, ask: Ask) {
         self.drop_tag = None;
         let game = self.in_use().map(|i| self.games[i].path.clone());
-        self.mod_at = game.map_or_else(String::new, |g| contacts::dir(&g).map_or_else(|| g.display().to_string(), |d| d.display().to_string()));
+        self.mod_at = game.map_or_else(String::new, |g| {
+            let target = contacts::dir(&g);
+            let path = if self.view.store { target.as_deref().and_then(std::path::Path::parent) } else { target.as_deref() };
+            path.map_or_else(|| g.display().to_string(), |d| d.display().to_string())
+        });
         self.view.mod_ask = Some(ask);
     }
 
@@ -3213,6 +3447,7 @@ impl Radar {
             arrive: since(m.arrive),
             nav,
             nav_from,
+            figs_press: since(m.figs_press),
             mode: since(m.mode),
             help_tab: since(m.help_tab),
             help_cat: since(m.help_cat),
@@ -3287,7 +3522,11 @@ impl Radar {
             remaining: self.feedback_remaining,
             status: &self.feedback_status,
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
+        let battle_replay_err = self.battle_replay_err.as_ref().filter(|(id, _)| match &self.opened {
+            Some(o) => o.0 == *id,
+            None => self.ended_id().as_ref() == Some(id),
+        });
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
     }
 
     fn cycle_account(&mut self) {
@@ -3568,7 +3807,7 @@ impl App for Radar {
                     self.live = Model { battle: Some(b), ..Default::default() };
                     self.fed = None;
                     // a new battle asks again; what the server kept from the last day answers at once
-                    self.seven_battle = self.seven_battle.wrapping_add(1);
+                    self.lineup_generation = self.lineup_generation.wrapping_add(1);
                     (self.sevens, self.asking, self.ship_modes, self.asking_modes) = Default::default();
                     self.sevens_in();
                     frames.into_iter().for_each(|f| self.live.add(f));
@@ -3599,8 +3838,8 @@ impl App for Radar {
                         self.note_alert();
                     }
                 }
-                News::Seven(SevenQuery { battle, id, ship_id, yuyuko }, recent, modes) => {
-                    if battle != self.seven_battle {
+                News::Seven(SevenQuery { generation, id, ship_id, yuyuko }, recent, modes) => {
+                    if generation != self.lineup_generation {
                         continue;
                     }
                     if let Some(sid) = ship_id
@@ -3621,11 +3860,44 @@ impl App for Radar {
                     // once when the battle ends, and again when its results are in
                     let news = !self.live.ended || !f.live.players.is_empty();
                     self.live.add(f);
+                    self.mark_playing();
+                    if let Some((_, m)) = self.opened.as_mut()
+                        && m.playing_started
+                        && !self.live.did.is_empty()
+                    {
+                        m.did.clone_from(&self.live.did);
+                        m.named.clone_from(&self.live.named);
+                        self.bump_scene();
+                    }
                     self.note_alert();
                     self.review_live(news);
                 }
                 News::Frame(_, _) => {}
-                News::History(list) => {
+                News::History(revision, list) => {
+                    if self.history_revision.is_some_and(|wanted| wanted != revision) {
+                        continue;
+                    }
+                    let Some(list) = list else {
+                        self.history_revision = None;
+                        continue;
+                    };
+                    let mut reload = None;
+                    if let Some((id, m)) = detail(&mut self.opened, &mut self.replay_return)
+                        && let Some(p) = list.iter().find(|p| p.id == *id)
+                    {
+                        m.past = Some((p.result, p.duration));
+                        if m.recovery.as_ref().map(|r| r.damage) != p.recovery.as_ref().map(|r| r.damage) {
+                            reload = Some(id.clone());
+                        }
+                        m.recovery.clone_from(&p.recovery);
+                        if let Some(b) = self.recent.as_ref().and_then(|g| g.answer.battles.get(p.recent_id())) {
+                            m.brief = Some(b.clone());
+                        }
+                    }
+                    if let Some(id) = reload {
+                        self.fetch_of(&id, "players", News::Did);
+                        self.fetch_of(&id, "review", News::Review);
+                    }
                     self.history = Some(list);
                     self.refresh_hist_days();
                     if self.recent.is_some() {
@@ -3653,9 +3925,18 @@ impl App for Radar {
                     if answer.account != want {
                         continue;
                     }
-                    if let Some((id, m)) = self.opened.as_mut().filter(|o| o.1.brief.is_none()) {
-                        m.brief = answer.battles.get(id).cloned();
-                        if m.brief.is_some() {
+                    if self.history_revision != Some(answer.history_revision)
+                        && (matches!(self.view.tab, Tab::Stats | Tab::History) || self.opened.is_some())
+                    {
+                        self.fetch_history(answer.history_revision);
+                    }
+                    if let Some((id, m)) = detail(&mut self.opened, &mut self.replay_return)
+                        && let Some(line) = answer.battles.get(self.history.iter().flatten().find(|p| p.id == *id).map_or(id.as_str(), Past::recent_id))
+                        && (m.brief.is_none() || (line.support.is_some() && m.brief.as_ref().is_some_and(|b| b.support.is_none())))
+                    {
+                        let first = m.brief.is_none();
+                        m.brief = Some(line.clone());
+                        if first {
                             // as in `brief_live`: its review may have been told without that line
                             let id = id.clone();
                             self.fetch_of(&id, "review", News::Review);
@@ -3800,8 +4081,14 @@ impl App for Radar {
                     self.show_replay(p);
                 }
                 News::Replay(Err(why)) => {
-                    self.replay = why;
                     self.replay_at = None;
+                    match self.replay_target.take() {
+                        None => self.replay = why,
+                        Some(id) => {
+                            self.replay.clear();
+                            self.battle_replay_err = Some((id, why));
+                        }
+                    }
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
@@ -4095,6 +4382,9 @@ impl App for Radar {
                     self.set_capturing_hotkey(None);
                 }
                 self.pressed = hit;
+                if hit == Some(Hit::Figs) {
+                    self.marks.figs_press = Some(self.current_now());
+                }
                 self.rest = self.told(x, y).map(|t| (t, f64::INFINITY));
                 self.held = hit.and_then(|bar| {
                     let (scroll, b) = self.scroll(bar)?;
@@ -4258,13 +4548,15 @@ impl App for Radar {
 fn check_friends_change(
     game: Option<PathBuf>,
     streamer: bool,
+    store: bool,
     epoch: u64,
     prev_friends: Option<radar_core::streamer::Link>,
     prev_mod_in: bool,
     prev_drop_failed: bool,
 ) -> Option<News> {
     let link = game.as_deref().map_or(radar_core::streamer::Link::Missing, radar_core::streamer::link);
-    let mod_in = game.as_deref().is_some_and(radar_core::streamer::mod_in);
+    let check_mod = if store { radar_core::streamer::mod_in_latest } else { radar_core::streamer::mod_in };
+    let mod_in = game.as_deref().is_some_and(check_mod);
     let maybe_in = !streamer && game.as_deref().is_some_and(radar_core::streamer::mod_maybe_in);
     let next_friends = (streamer || link == radar_core::streamer::Link::Unsupported).then_some(link);
     let next_drop_failed = prev_drop_failed && !streamer && maybe_in;

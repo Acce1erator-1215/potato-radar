@@ -79,6 +79,30 @@ pub(super) fn shots_dir() -> std::path::PathBuf {
 }
 
 #[test]
+#[ignore = "writes history and detail previews to RADAR_SHOTS"]
+fn render_settlement_recovery() {
+    let dir = shots_dir();
+    let got = answer();
+    let mut history = logged(&got);
+    let mut sample = history[0].clone();
+    sample.id = "20261212_042200".into();
+    sample.battle.date_time = "12.12.2026 04:22:00".into();
+    sample.result = Some(Outcome::Win);
+    sample.duration = None;
+    sample.recovery = Some(serde_json::from_value(serde_json::json!({
+        "damage":42001, "kills":0, "alive":false, "killer_weapon":1, "credits":120000,
+        "exp":1800, "elite_xp":1900, "free_xp":250, "achievements":[[1,1]],
+        "pre":0.64, "p5":0.73, "without":0.52, "with":0.64
+    })).unwrap());
+    let opened = Model::of_past(&sample);
+    history.insert(0, sample);
+    let d = Lists { history: Some(&history), recent: Some(&got), ..Lists::default() };
+    let v = View { size: (1060.0, 500.0), scale: 1.0, tab: Tab::History, ..Default::default() };
+    shoot(&dir, "recovery-history", &Model::default(), &d, v, Some(440.0));
+    shoot(&dir, "recovery-detail", &opened, &d, View { tab: Tab::Focus, from: Tab::History, ..v }, Some(440.0));
+}
+
+#[test]
 #[ignore = "writes PNGs; run by hand to compare with the prototype"]
 fn render_the_recent_pages() {
     let dir = shots_dir();
@@ -275,6 +299,39 @@ fn render_the_battle_pages() {
         let v = View { size: (840.0, 720.0), tab: Tab::Focus, prefs: Prefs { podium: true, medals, ..base.prefs }, ..base };
         shoot(&dir, &format!("over-tiers-{look}"), &tiers, &opened, v, None);
     }
+    let mut support = tests::podium_of(6);
+    for (a, (kind, figures)) in support.awards.as_mut().unwrap().given.iter_mut().zip([
+        ("behind", vec![1129.0, 2.0, 31_828.0, 54_750.0]),
+        ("ddspot", vec![0.97, 18_234.0]),
+        ("defend", vec![108.0]),
+        ("cap", vec![120.0]),
+        ("dd", vec![1.34, 28_149.0]),
+        ("sail", vec![78.4, 512.0, 9.0]),
+    ]) {
+        (a.kind, a.figures, a.next) = (kind.into(), figures, None);
+    }
+    if let Some(own) = &mut support.own {
+        own.damage = Some([21_200.0, 51_500.0]);
+        own.xp = Some([1062.0, 980.0]);
+    }
+    let mut brief = over.brief.clone().unwrap_or_default();
+    brief.mode = "pvp".into();
+    brief.v = "support".into();
+    brief.win = 1;
+    brief.rank = 6;
+    brief.damage = 21_200.0;
+    brief.xp = Some(1062.0);
+    brief.support = Some(radar_core::support::Support { ddspot: 0.68, dd_spotting: 12_780.0, cap: 120.0, ..Default::default() });
+    let support = Model { battle: Some(fixture()), brief: Some(brief), ended: true, review: Some(support), ..Default::default() };
+    for (medals, look) in [(false, "pennants"), (true, "medals")] {
+        let v = View { size: (840.0, 1000.0), tab: Tab::Focus, prefs: Prefs { podium: true, medals, ..base.prefs }, ..base };
+        shoot(&dir, &format!("over-support-{look}"), &support, &opened, v, None);
+        if medals {
+            for (i, (r, _)) in page(&support, &opened, &v, &Approx).tips.into_iter().filter(|t| t.1 == "award").enumerate() {
+                shoot(&dir, &format!("over-support-tip-{i}"), &support, &opened, View { tip: Some(((r.x + r.right()) / 2.0, r.y + 35.0)), ..v }, None);
+            }
+        }
+    }
     // 领奖台 on its way from one look to the other
     for (medals, to) in [(false, "pennants"), (true, "medals")] {
         for ms in [100, 250, 400, 550, 700] {
@@ -314,6 +371,7 @@ fn render_the_battle_pages() {
         let b = divided.battle.clone().unwrap();
         let id = |p: &Player| p.account_id.as_ref().and_then(|a| a.parse::<i64>().ok());
         let frame = divided.frame.as_mut().unwrap();
+        (frame.stage, frame.sec) = (Some(2), None);
         (frame.ship_weights, frame.alerts) = (Vec::new(), Vec::new());
         frame.pulls = b
             .everyone()
@@ -362,12 +420,16 @@ fn render_the_battle_pages() {
     // 海猴式 rows with the divisions together, as the layout page can pick
     let grouped = View { prefs: Prefs { group: Some(true), ..ape.prefs }, ..ape };
     shoot(&dir, "roster-ape-grouped-1060", &divided, &d, grouped, None);
+    let dark = View { prefs: Prefs { dark: true, ..grouped.prefs }, ..grouped };
+    shoot(&dir, "roster-ape-grouped-dark-1060", &divided, &d, dark, None);
     // six other figures, the battle's among them: what the layout page can set
     let figs = [Some(Fig::Pr), Some(Fig::Score), Some(Fig::Dealt), Some(Fig::Pull), Some(Fig::Karma), Some(Fig::Hp)];
     let picked = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { figs, ..base.prefs }, ..base };
     shoot(&dir, "roster-figs-1060", &divided, &d, picked, None);
     // the battle running, with six of its own (layout.json figs_live)
     let mut running = divided;
+    let frame = running.frame.as_mut().unwrap();
+    (frame.stage, frame.sec) = (Some(0), Some(60.0));
     let b = running.battle.as_ref().unwrap();
     running.did = b
         .everyone()
@@ -377,6 +439,7 @@ fn render_the_battle_pages() {
             Some(PlayerNow { account, damage: 12_000.0 * (i % 7 + 1) as f64, exact: false, band: Some((i % 7) as u8), ..Default::default() })
         })
         .collect();
+    shoot(&dir, "roster-ape-live-1060", &running, &d, grouped, None);
     let six = [Some(Fig::Dealt), Some(Fig::Hp), Some(Fig::ShipDamage), Some(Fig::Battles), Some(Fig::Win), Some(Fig::Xp)];
     let ran = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { figs_live: Some(six), ..base.prefs }, ..base };
     shoot(&dir, "roster-figs-live-1060", &running, &d, ran, None);
@@ -918,6 +981,7 @@ fn render_the_tips_of_the_left_column() {
         let (b, bands) = (m.battle.as_mut().unwrap(), fixture());
         for (p, q) in b.allies.players.iter_mut().chain(&mut b.enemies.players).zip(bands.everyone()) {
             p.p13 = q.p13;
+            p.p20 = q.p20;
         }
         for w in [720.0, 1000.0] {
             let v = View { tab: Tab::Focus, size: (w, PAGE_H), scale: 1.0, ..Default::default() };
@@ -995,6 +1059,46 @@ fn render_the_story() {
         shoot(&dir, &format!("why-{name}-480"), &m, &d, View { size: (480.0, 720.0), pin, ..base }, None);
         for (tab, word) in [(WhyTab::Last, "last"), (WhyTab::Stands, "stands"), (WhyTab::Past, "past"), (WhyTab::Recent, "recent"), (WhyTab::Origin, "origin")] {
             shoot(&dir, &format!("why-{name}-{word}"), &m, &d, View { why: Some(tab), pin: pin.filter(|_| tab == WhyTab::Recent), ..base }, None);
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes a player detail PNG"]
+fn render_combat_scores() {
+    let dir = shots_dir();
+    let m = super::tests::with_combat();
+    let v = View { size: (1060.0, 720.0), tab: Tab::Roster, open: Some((false, 0)), ..Default::default() };
+    shoot(&dir, "combat", &m, &Lists::default(), v, Some(720.0));
+    let m = super::tests::with_lineup();
+    shoot(&dir, "opening-six", &m, &Lists::default(), v, Some(720.0));
+}
+
+/// The replay button of a finished battle and the strip of a playback without its replay, light and dark.
+#[test]
+#[ignore = "writes PNGs of the replay button to RADAR_SHOTS"]
+fn render_battle_replay_entry() {
+    let dir = shots_dir();
+    let mut m = Model { battle: Some(fixture()), review: Some(tests::podium()), ..Default::default() };
+    play(&mut m);
+    m.ended = true;
+    let none = Lists::default();
+    let busy = Lists { replay_at: Some(48), ..none };
+    let failed = Lists { battle_replay_err: "没打开：找不到这局的录像和记录", ..none };
+    let mut replay = tests::replayed();
+    replay.no_replay = true;
+    replay.at = 200.0;
+    for (dark, look) in [(false, "light"), (true, "dark")] {
+        let at = |size: (f32, f32)| View { size, scale: 1.0, tab: Tab::Focus, prefs: Prefs { dark, ..Prefs::default() }, ..Default::default() };
+        for (name, size) in [("normal", (1060.0, 720.0)), ("narrow", (560.0, 720.0)), ("short", (840.0, 440.0))] {
+            for (state, d) in [("", &none), ("-busy", &busy), ("-failed", &failed)] {
+                shoot(&dir, &format!("replay-entry-{name}{state}-{look}"), &m, d, at(size), Some(size.1));
+            }
+        }
+        let played = Lists { playback: Some(&replay), ..none };
+        for w in [1060.0, 480.0] {
+            let v = View { replay_from: ReplayFrom::After, ..at((w, 890.0)) };
+            shoot(&dir, &format!("replay-strip-no-replay-{w}-{look}"), &replay.model(), &played, v, Some(890.0));
         }
     }
 }

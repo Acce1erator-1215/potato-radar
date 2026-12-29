@@ -106,7 +106,7 @@ See [BUILD.md](BUILD.md) for source builds and CLI usage.
 
 Started as a Rust rewrite of PotatoAlert, following ApeRadar (海猴雷达) for stat lookups. Ship strength from ShipTool, PR baselines from wows-numbers, recent stats from Yuyuko, and stats cards inspired by Kokomi bot.
 
-Code contributors: [VulpesStella](https://github.com/VulpesStella), [Murasame1151](https://github.com/Murasame1151), [wufe8](https://github.com/wufe8), [Tsurumi2778](https://github.com/Tsurumi2778), [Programme404](https://github.com/Programme404), [zfxsquare](https://github.com/zfxsquare).
+Code contributors: [VulpesStella](https://github.com/VulpesStella), [Murasame1151](https://github.com/Murasame1151), [wufe8](https://github.com/wufe8), [Tsurumi2778](https://github.com/Tsurumi2778), [Programme404](https://github.com/Programme404), [zfxsquare](https://github.com/zfxsquare), [Acce1erator-1215](https://github.com/Acce1erator-1215).
 
 ## Support
 

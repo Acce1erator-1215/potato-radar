@@ -39,9 +39,178 @@ pub(super) fn known_version(arena: &Value) -> bool {
     version(&arena["clientVersionFromExe"]).is_some_and(|v| version(&arena["clientVersionFromXml"]) == Some(v) && layout(v).is_some())
 }
 
-/// For a WG 15.2+ results packet, returns `account -> (distinct_enemy_attackers, potential_damage, hp_max)`
+pub(crate) const AGRO_KEYS: [&str; 4] = ["agro_art", "agro_tpd", "agro_air", "agro_dbomb"];
+
+/// Result of parsing WG's four potential-damage settlement fields.
+/// Distinguishes genuine numeric zeros (`Complete`), missing/unrecorded values (`Missing`),
+/// out-of-range/non-numeric values (`Invalid`), and unsupported clients/versions (`Unsupported`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Potential {
+    Complete(f64),
+    Missing,
+    Invalid,
+    Unsupported,
+}
+
+impl Potential {
+    pub(crate) fn complete(self) -> Option<f64> {
+        match self {
+            Self::Complete(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `"wg-15.11-550"` / `"lesta-26.12-124"` into `(lesta, major, minor, width)`, verifying
+/// the service family and column width match `layout((major, minor))`.
+pub(crate) fn parse_schema_layout(layout_str: &str) -> Option<(bool, u16, u16, usize)> {
+    let (service, rest) = layout_str.split_once('-')?;
+    let lesta = match service {
+        "wg" => false,
+        "lesta" => true,
+        _ => return None,
+    };
+    let (ver, width_s) = rest.split_once('-')?;
+    let (maj_s, min_s) = ver.split_once('.')?;
+    let (maj, min, width) = (maj_s.parse::<u16>().ok()?, min_s.parse::<u16>().ok()?, width_s.parse::<usize>().ok()?);
+    if lesta != (maj == 26) {
+        return None;
+    }
+    let expected = layout((maj, min))?;
+    (width == expected.width).then_some((lesta, maj, min, width))
+}
+
+fn parse_potential_field(v: Option<&Value>, protocol_zero_null: bool) -> Result<f64, Potential> {
+    match v {
+        None => Err(Potential::Missing),
+        Some(Value::Null) => {
+            if protocol_zero_null {
+                Ok(0.0)
+            } else {
+                Err(Potential::Missing)
+            }
+        }
+        Some(raw) => measure(raw).ok_or(Potential::Invalid),
+    }
+}
+
+fn sum_potential<'a>(fields: impl IntoIterator<Item = Option<&'a Value>>, protocol_zero_null: bool) -> Potential {
+    let mut total = 0.0;
+    let mut missing = false;
+    for field in fields {
+        match parse_potential_field(field, protocol_zero_null) {
+            Ok(v) => total += v,
+            Err(Potential::Invalid) => return Potential::Invalid,
+            Err(Potential::Missing) => missing = true,
+            Err(Potential::Unsupported) => return Potential::Unsupported,
+            Err(Potential::Complete(_)) => {}
+        }
+    }
+    if missing {
+        Potential::Missing
+    } else {
+        Potential::Complete(total)
+    }
+}
+
+/// Validates and sums WG 15.2..=15.11's four potential-damage columns (`damage - 10 ..= damage - 7`)
+/// from a raw `playersPublicInfo` row. WG 15.x encodes zeros as explicit numbers (never omitted `null`).
+pub(crate) fn wg_potential_from_row(arena: Option<&Value>, c: &crate::recent::digest::Columns, r: &[Value]) -> Potential {
+    if c.own_full || !c.potential_known || c.damage != c.raw_exp + crate::review::KNOWN {
+        return Potential::Unsupported;
+    }
+    if let Some(a) = arena {
+        if crate::live::lesta::is(a) {
+            return Potential::Unsupported;
+        }
+        let exe = a.get("clientVersionFromExe").filter(|v| !v.is_null()).map(version);
+        let xml = a.get("clientVersionFromXml").filter(|v| !v.is_null()).map(version);
+        match (exe, xml) {
+            (Some(Some((15, 2..=11))), Some(Some(x))) if exe == Some(Some(x)) => {}
+            (Some(Some((15, 2..=11))), None) | (None, Some(Some((15, 2..=11)))) => {}
+            (None, None) => {}
+            _ => return Potential::Unsupported,
+        }
+    }
+    sum_potential((7..=10).rev().map(|back| c.damage.checked_sub(back).and_then(|idx| r.get(idx))), false)
+}
+
+/// Validates and sums WG 15.2..=15.11's four `agro_*` fields from saved `research_labels` / `research_replay`.
+pub(crate) fn wg_potential_from_label(schema_layout: Option<&str>, p: &Value) -> Potential {
+    let Some(layout_str) = schema_layout else {
+        return Potential::Unsupported;
+    };
+    let Some((false, 15, 2..=11, _)) = parse_schema_layout(layout_str) else {
+        return Potential::Unsupported;
+    };
+    sum_potential(AGRO_KEYS.into_iter().map(|k| p.get(k)), false)
+}
+
+/// Extracts verified own `(spot, agro, my_team, enemy_max_hp)` from a WG 15.2..=15.11 or Lesta `26,12,0,8873943`
+/// results packet for post-match `Own::credit` recomputation. Returns `None` if layout/fields are incomplete.
+pub(crate) fn own_settlement_stats(arena: &Value, results: &Value, me: i64) -> Option<(i64, i64, i64, HashMap<i64, i64>)> {
+    if me <= 0 || results["accountDBID"].as_i64() != Some(me) {
+        return None;
+    }
+    let rows = results["playersPublicInfo"].as_object()?;
+    let my_row = rows.get(&me.to_string()).and_then(Value::as_array)?;
+    if my_row.first().and_then(Value::as_i64) != Some(me) {
+        return None;
+    }
+    let my_team = my_row.get(crate::recent::digest::TEAM)?.as_i64()?;
+    let lesta = crate::live::lesta::is(arena);
+    let (own_spot, own_agro) = if lesta {
+        let exe = arena["clientVersionFromExe"].as_str()?;
+        let xml = arena.get("clientVersionFromXml").and_then(Value::as_str);
+        if exe != "26,12,0,8873943" || xml.is_some_and(|x| x != exe) {
+            return None;
+        }
+        let c = crate::recent::digest::columns_of(arena, results)?;
+        if !c.own_full || my_row.len() != c.len {
+            return None;
+        }
+        let full = crate::recent::digest::full_row(c, results)?;
+        if full.get(..c.len) != Some(my_row.as_slice()) {
+            return None;
+        }
+        // Only columns 133..138 with 138..140 zero are verified in Lesta 26.12; refuse if unverified tail columns are nonzero.
+        if full.get(138..140)?.iter().any(|v| measure(v) != Some(0.0)) {
+            return None;
+        }
+        let spot = count(full.get(140)?)? as i64;
+        let agro = full.get(133..138)?.iter().map(measure).sum::<Option<f64>>()?.round() as i64;
+        (spot, agro)
+    } else {
+        let c = crate::recent::digest::columns_of(arena, results)?;
+        if !c.potential_known || my_row.len() != c.len {
+            return None;
+        }
+        let agro = wg_potential_from_row(Some(arena), c, my_row).complete()?.round() as i64;
+        let spot = measure(my_row.get(c.damage.checked_sub(crate::review::SPOT_BACK)?)?)?.round() as i64;
+        (spot, agro)
+    };
+    let mut enemy_hp = HashMap::new();
+    for (key, val) in rows {
+        let acc = account(key)?;
+        let r = val.as_array()?;
+        if r.first().and_then(Value::as_i64) != Some(acc) {
+            return None;
+        }
+        let team = r.get(crate::recent::digest::TEAM)?.as_i64()?;
+        if team != my_team {
+            let hp = count(r.get(15)?)?;
+            if hp == 0 {
+                return None;
+            }
+            enemy_hp.insert(acc, hp as i64);
+        }
+    }
+    (!enemy_hp.is_empty()).then_some((own_spot, own_agro, my_team, enemy_hp))
+}
+
+/// For a WG 15.2+ results packet, returns `account -> (distinct_enemy_attackers, complete_potential_damage, hp_max)`
 /// so settlement can re-judge big bottom-tier players who sank early under focus fire.
-pub(crate) fn blame_evidence(arena: &Value, results: &Value) -> Option<HashMap<i64, (u32, f64, f64)>> {
+pub(crate) fn blame_evidence(arena: &Value, results: &Value) -> Option<HashMap<i64, (u32, Option<f64>, f64)>> {
     if crate::live::lesta::is(arena) {
         return None;
     }
@@ -95,12 +264,8 @@ pub(crate) fn blame_evidence(arena: &Value, results: &Value) -> Option<HashMap<i
     for (key, row) in rows {
         let acc = account(key)?;
         let r = row.as_array()?;
-        let agro_start = c.damage - 10;
-        if !r.get(agro_start).is_some_and(Value::is_number) {
-            return None;
-        }
-        let hp_max = r.get(15).and_then(Value::as_f64).unwrap_or(0.0);
-        let potential: f64 = (7..=10).map(|back| r.get(c.damage - back).and_then(Value::as_f64).unwrap_or(0.0)).sum();
+        let hp_max = r.get(15).and_then(measure).filter(|&h| h > 0.0).unwrap_or(0.0);
+        let potential = wg_potential_from_row(Some(arena), c, r).complete();
         let by = attackers.get(&acc).map_or(0, |s| s.len() as u32);
         out.insert(acc, (by, potential, hp_max));
     }

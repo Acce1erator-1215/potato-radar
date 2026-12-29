@@ -45,7 +45,28 @@ const MOST_PULLS: u8 = 4;
 /// Single verification tasks (a server from before) kept waiting for an idle moment; past this the oldest are dropped.
 const MAX_TASKS: usize = 8;
 /// The most of an answer read from the cache (unzipped): a lookup of 64 accounts with all their ships is about 1.5 MB.
-const MAX_BODY: usize = 8 << 20;
+const MAX_BODY: usize = relay_proto::MAX_ANSWER_BYTES;
+
+/// A single POST must still carry everything the previous client could send.
+/// In the exceptional near-limit case, omit optional full maps before deltas.
+fn stats_body(mut upload: Upload) -> serde_json::Result<Vec<u8>> {
+    let mut body = serde_json::to_vec(&upload)?;
+    if body.len() > relay_proto::MAX_UPLOAD_BYTES && upload.stats.iter().any(|(_, s)| !s.ship_base_xp.is_empty()) {
+        for (_, s) in &mut upload.stats {
+            s.ship_base_xp.clear();
+        }
+        body.clear();
+        serde_json::to_writer(&mut body, &upload)?;
+    }
+    if body.len() > relay_proto::MAX_UPLOAD_BYTES && upload.deltas.iter().any(|d| d.ship_base_xp.is_some()) {
+        for d in &mut upload.deltas {
+            d.ship_base_xp = None;
+        }
+        body.clear();
+        serde_json::to_writer(&mut body, &upload)?;
+    }
+    Ok(body)
+}
 /// The most proof of work a challenge may ask (the server asks 20 bits, about a second): more is a hostile server's.
 const MOST_POW_BITS: u32 = 22;
 /// The longest challenge seed taken (the server's are about 30 characters): each step of the proof of work hashes it.
@@ -687,9 +708,13 @@ impl Relay {
 
     /// A call, timed for the hourly beat (relay_calls.rs) under the kind its path names.
     async fn call<Q: Serialize, R: DeserializeOwned>(&self, path: &str, q: &Q) -> Result<Option<R>> {
+        self.call_encoded(path, || serde_json::to_vec(q)).await
+    }
+
+    async fn call_encoded<R: DeserializeOwned>(&self, path: &str, encode: impl FnOnce() -> serde_json::Result<Vec<u8>>) -> Result<Option<R>> {
         let started = std::time::Instant::now();
         let r = async {
-            let r = self.post_authed(path, serde_json::to_vec(q)?).await?;
+            let r = self.post_authed(path, encode()?).await?;
             match r.status().as_u16() {
                 204 => Ok(None),
                 200 => Ok(Some(json_capped(r).await?)),
@@ -710,13 +735,13 @@ impl Relay {
     /// tasks of `region` are kept, `MOST_TASKS` at most; a single `Answer::task` (a server from before) waits for `work`
     /// between battles.
     pub async fn lookup(&self, region: Region, accounts: Vec<u64>, clans_of: Vec<u64>, ladders: Vec<u64>, most_tasks: u8) -> Option<Answer> {
-        self.lookup_heard(region, accounts, clans_of, ladders, most_tasks, None, None).await
+        self.lookup_heard(region, accounts, clans_of, ladders, most_tasks, None, None, false).await
     }
 
     /// `lookup`; with `heard`, the answer is asked for streamed and `heard` fires as soon as the server says it has the
     /// list (`Received`), before it answers.
     #[allow(clippy::too_many_arguments)]
-    pub async fn lookup_heard(&self, region: Region, mut accounts: Vec<u64>, mut clans_of: Vec<u64>, mut ladders: Vec<u64>, most_tasks: u8, heard: Option<tokio::sync::oneshot::Sender<()>>, pov: Option<RecordingSeat>) -> Option<Answer> {
+    pub async fn lookup_heard(&self, region: Region, mut accounts: Vec<u64>, mut clans_of: Vec<u64>, mut ladders: Vec<u64>, most_tasks: u8, heard: Option<tokio::sync::oneshot::Sender<()>>, pov: Option<RecordingSeat>, ship_modes: bool) -> Option<Answer> {
         if self.resting() || (accounts.is_empty() && clans_of.is_empty() && ladders.is_empty()) {
             return None;
         }
@@ -727,7 +752,7 @@ impl Relay {
         let most_tasks = if self.is_ask_only() { 0 } else { most_tasks.min(MOST_TASKS) };
         let pov = pov.filter(|seat| accounts.contains(&seat.id) && relay_proto::wg_realm(seat.id) == Some(region.code()));
         let most_pulls = if most_tasks > 0 { MOST_PULLS } else { 0 };
-        let q = Lookup { pov, region: region.code().into(), accounts, clans_of, ladders, help: most_tasks > 0, recent: vec![], most_tasks, most_pulls, stream: heard.is_some() };
+        let q = Lookup { pov, ship_modes, region: region.code().into(), accounts, clans_of, ladders, help: most_tasks > 0, recent: vec![], most_tasks, most_pulls, stream: heard.is_some() };
         let r = match heard {
             Some(heard) => self.lookup_streamed(&q, heard).await,
             None => self.call::<_, Answer>("/v1/lookup", &q).await.and_then(|a| a.context("empty answer")),
@@ -736,6 +761,11 @@ impl Relay {
         let mut a = r.map_err(|e| eprintln!("共享缓存没回: {e:#}")).ok()?;
         a.region = region_code(region.code());
         a.scope_self_prior(&q.region, &q.accounts, q.pov);
+        if let Some(region) = a.region.filter(|_| q.ship_modes) {
+            a.scope_ship_modes(&q.accounts, region);
+        } else {
+            a.ship_modes.clear();
+        }
         heard_latest(a.latest.take());
         // the old single task, from a server that sends no batch: between battles
         if let Some(t) = a.task.take().filter(|t| most_tasks > 0 && a.tasks.is_empty() && t.region == region.code() && t.account > 0) {
@@ -998,7 +1028,8 @@ impl Relay {
             return;
         }
         let n = stats.len() + clans.len() + deltas.len();
-        let r = self.call::<_, ()>("/v1/upload", &Upload { ticket: ticket.into(), stats, clans_of: clans, deltas, yuyuko: vec![] }).await;
+        let u = Upload { ticket: ticket.into(), stats, clans_of: clans, deltas, yuyuko: vec![] };
+        let r = self.call_encoded::<()>("/v1/upload", || stats_body(u)).await;
         match r {
             Ok(_) => eprintln!("共享缓存：传上去 {n} 条"),
             Err(e) => eprintln!("共享缓存上传失败: {e:#}"),
@@ -1478,7 +1509,9 @@ pub fn row(name: &str, id: u64, s: &Stats, opts: Options) -> RawPlayer {
     let status = if a.hidden { Status::Hidden } else { Status::Ready };
     let deep = (opts.mode == Mode::Full).then(|| a.deep.clone()).flatten();
     let ships = if a.hidden { Ships::new() } else { s.ships.clone() };
-    RawPlayer { account_id: Some(id.to_string()), status, overall: a.pvp, solo: a.solo, ships, karma: a.karma.filter(|_| opts.karma && !a.hidden), base_xp: a.base_xp.filter(|_| !a.hidden), deep, ..RawPlayer::new(name) }
+    let mut ship_base_xp = if a.hidden { Default::default() } else { s.ship_base_xp.clone() };
+    relay_proto::check::clean_ship_base_xp(&ships, &mut ship_base_xp);
+    RawPlayer { account_id: Some(id.to_string()), status, overall: a.pvp, solo: a.solo, ships, ship_base_xp, karma: a.karma.filter(|_| opts.karma && !a.hidden), base_xp: a.base_xp.filter(|_| !a.hidden), deep, ..RawPlayer::new(name) }
 }
 
 fn hit_row(p: &RawPlayer, hit: &Hit<Stats>, opts: Options, source: &'static str) -> RawPlayer {
@@ -1695,18 +1728,23 @@ pub fn ladder_sound(c: &ClanInfo) -> bool {
             .is_none_or(|v| v.len() <= relay_proto::check::MOST_CLAN_TAG && !v.chars().any(char::is_control))
 }
 
-/// Sorts `answer`'s records onto the roster. A fresh row in the full mode carries the clan membership when that is
-/// fresh too; without it the minute-5 lookup asks vortex as before.
+/// Sorts `answer`'s records onto the roster. Clan membership comes from the battle's replay roster rather than the
+/// shared cache.
 pub fn round(answer: &Answer, players: &[RawPlayer], opts: Options) -> Round {
+    round_with_age(answer, players, opts, STATS_FRESH)
+}
+
+/// Historical lookups accept the same age as the local player cache, but never unverified previews.
+pub fn historical(answer: &Answer, players: &[RawPlayer], opts: Options) -> Vec<(usize, RawPlayer, u64)> {
+    round_with_age(answer, players, opts, crate::cache::KEEP_SECS - 1).fresh
+}
+
+fn round_with_age(answer: &Answer, players: &[RawPlayer], opts: Options, max_age: u64) -> Round {
     let at: std::collections::HashMap<u64, usize> = ids(players).into_iter().map(|(i, id)| (id, i)).collect();
-    let mut clans: std::collections::HashMap<u64, &PlayerClan> = std::collections::HashMap::new();
-    for h in answer.clans_of.iter().filter(|h| h.fresh(CLAN_FRESH) && client_clan_sound(&h.data)) {
-        clans.entry(h.id).or_insert(&h.data);
-    }
     let mut out = Round::default();
     let mut seen = std::collections::HashSet::new();
     let now = crate::feedback::unix_now();
-    for h in answer.accounts.iter().filter(|h| h.fresh(STATS_FRESH) && accept_hit(h)) {
+    for h in answer.accounts.iter().filter(|h| h.fresh(max_age) && accept_hit(h)) {
         let Some(&i) = at.get(&h.id) else { continue };
         if !seen.insert(h.id) {
             continue;
@@ -1719,14 +1757,10 @@ pub fn round(answer: &Answer, players: &[RawPlayer], opts: Options) -> Round {
                 continue;
             }
         }
-        let mut r = hit_row(&players[i], h, opts, "relay");
-        if opts.mode == Mode::Full {
-            r.clan = clans.get(&h.id).map(|c| (*c).clone());
-        }
-        out.fresh.push((i, r, h.age));
+        out.fresh.push((i, hit_row(&players[i], h, opts, "relay"), h.age));
     }
     let shown = answer.region.map_or(SHOWN, shown_for);
-    for h in answer.accounts.iter().filter(|h| !h.fresh(STATS_FRESH) && h.age <= shown && accept_hit(h)) {
+    for h in answer.accounts.iter().filter(|h| !h.fresh(max_age) && h.age <= shown && accept_hit(h)) {
         let Some(&i) = at.get(&h.id) else { continue };
         if !seen.insert(h.id) {
             continue;
@@ -2018,11 +2052,11 @@ mod tests {
         let mut direct = RawPlayer::new("Abc");
         direct.read_account(&v, opts);
         direct.ships = ships.clone();
-        let cached = row("Abc", 7, &Stats { account: Account::from_vortex(&v).unwrap(), ships }, opts);
+        let cached = row("Abc", 7, &Stats { account: Account::from_vortex(&v).unwrap(), ships, ..Default::default() }, opts);
         assert_eq!((cached.status, cached.overall, cached.solo, cached.karma, cached.base_xp, &cached.deep, &cached.ships), (direct.status, direct.overall, direct.solo, direct.karma, direct.base_xp, &direct.deep, &direct.ships));
         let hidden = serde_json::json!({"hidden_profile": true});
         direct.read_account(&hidden, opts);
-        let cached = row("Abc", 7, &Stats { account: Account::from_vortex(&hidden).unwrap(), ships: Default::default() }, opts);
+        let cached = row("Abc", 7, &Stats { account: Account::from_vortex(&hidden).unwrap(), ..Default::default() }, opts);
         assert_eq!((cached.status, &cached.deep), (Status::Hidden, &direct.deep));
     }
 
@@ -2049,7 +2083,7 @@ mod tests {
             assert!(first.accounts.is_empty());
             let ticket = first.ticket.expect("a ticket for the miss");
             let ships: Ships = [("1".to_string(), Combat { battles: 10, wins: 6, damage: 500_000, frags: 7, survived: 4 })].into();
-            let stats = Stats { account: Account { pvp: Combat { battles: 10, wins: 6, damage: 500_000, frags: 7, survived: 4 }, karma: Some(3), ..Default::default() }, ships };
+            let stats = Stats { account: Account { pvp: Combat { battles: 10, wins: 6, damage: 500_000, frags: 7, survived: 4 }, karma: Some(3), ..Default::default() }, ships, ..Default::default() };
             assert!(check::sound(&stats));
             a.upload(&ticket, vec![(id, stats.clone())], vec![], vec![]).await;
             let second = b.lookup(Region::Asia, vec![id], vec![], vec![], 0).await.expect("the second lookup");
@@ -2096,8 +2130,8 @@ mod tests {
         assert_eq!((asked[1].0, asked[1].1.id, asked[1].1.name.as_deref(), asked[1].1.reason.as_str()), (4, None, Some("MissingOne"), "not_found"));
 
         let c12 = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
-        let s12 = Stats { account: Account { pvp: c12, ..Default::default() }, ships: Ships::from([("1".into(), c12)]) };
-        let s13 = Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::new() };
+        let s12 = Stats { account: Account { pvp: c12, ..Default::default() }, ships: Ships::from([("1".into(), c12)]), ..Default::default() };
+        let s13 = Stats { account: Account { hidden: true, ..Default::default() }, ..Default::default() };
         let ans = UrgentAnswer {
             unsupported: false,
             accounts: vec![
@@ -2125,7 +2159,7 @@ mod tests {
         let asked = urgent_players(Region::Asia, &players);
         assert_eq!(asked.len(), 2);
         let c = Combat { battles: 20, ..Default::default() };
-        let s = || Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) };
+        let s = || Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ..Default::default() };
         let ans = UrgentAnswer {
             unsupported: false,
             accounts: vec![Hit { id: 0, age: 0, trusted: true, data: s() }, Hit { id: 14, age: STATS_FRESH + 1, trusted: true, data: s() }],
@@ -2389,13 +2423,60 @@ mod tests {
             .unwrap_or_else(|_| panic!("the stand-in server gave up after {limit:?}: {} of {expected} expected requests had arrived", arrived.load(Relaxed)))
     }
 
+    // With Tokio time paused, keep its idle loop from skipping to the request deadline
+    // while the OS is still connecting. The blocking task also bounds a lost handshake
+    // in real time. Dropping the sender releases it, including on panic or cancellation.
+    async fn on_wire<F: std::future::Future>(work: F) -> F::Output {
+        let (hold, stop) = std::sync::mpsc::channel::<()>();
+        let watchdog = tokio::task::spawn_blocking(move || stop.recv_timeout(STAND_IN_LIMIT));
+        let value = tokio::select! {
+            result = work => result,
+            _ = watchdog => panic!("local HTTP exchange did not finish within {STAND_IN_LIMIT:?}"),
+        };
+        drop(hold);
+        value
+    }
+
+    type Requests = tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>;
+    struct HeldRequest {
+        _connection: tokio::net::TcpStream,
+        listener: std::net::TcpListener,
+    }
+
+    impl HeldRequest {
+        // The silent response owns the first connection. Another request must
+        // open a new one, which the nonblocking listener keeps in its backlog.
+        fn retried(&self) -> bool {
+            match self.listener.accept() {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(e) => panic!("checking for a second delivery: {e}"),
+            }
+        }
+    }
+
+    // Keep the connection open without replying, but only after receiving the entire
+    // request. Once the receipt arrives the test can run the real timers or cancel.
+    async fn after_receipt<F: std::future::Future>(received: tokio::sync::oneshot::Receiver<HeldRequest>, work: F) -> HeldRequest {
+        on_wire(async {
+            tokio::select! {
+                result = received => result.expect("server quit before receiving the request"),
+                _ = work => panic!("request completed before the stand-in received it"),
+            }
+        }).await
+    }
+
     /// A plain-HTTP stand-in for the cache: answers each connection with the next of `answers` (status line, body,
     /// delay before answering) and hands each request's path and unzipped body back.
     async fn stand_in(answers: Vec<(&'static str, String, Duration)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
-        stand_in_for(STAND_IN_LIMIT, answers).await
+        stand_in_for(STAND_IN_LIMIT, answers, None).await
     }
 
-    async fn stand_in_for(limit: Duration, answers: Vec<(&'static str, String, Duration)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
+    async fn stand_in_for(
+        limit: Duration,
+        answers: Vec<(&'static str, String, Duration)>,
+        mut hold: Option<(usize, tokio::sync::oneshot::Sender<HeldRequest>)>,
+    ) -> (std::net::SocketAddr, Requests) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2428,7 +2509,15 @@ mod tests {
                 }
                 got.push((head.split_whitespace().nth(1).unwrap_or_default().to_string(), plain));
                 count.fetch_add(1, Relaxed);
-                tokio::time::sleep(delay).await;
+                if hold.as_ref().is_some_and(|(nth, _)| *nth == got.len()) {
+                    assert_eq!(got.len(), expected, "only the final response may be held");
+                    let request = HeldRequest { _connection: s, listener: listener.into_std().unwrap() };
+                    assert!(hold.take().unwrap().1.send(request).is_ok(), "missing test receiver");
+                    return got;
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 // a client that stops reading (the size cap) may close first
                 drop(s.write_all(resp.as_bytes()).await);
@@ -2441,9 +2530,42 @@ mod tests {
     /// With no client the stand-in server gives up, and the test that joins it hears so. It makes no connection of its
     #[tokio::test]
     async fn a_stand_in_server_nobody_asks_gives_up_and_says_so() {
-        let (_addr, srv) = stand_in_for(Duration::from_millis(50), vec![("200 OK", String::new(), Duration::ZERO); 2]).await;
+        let (_addr, srv) = stand_in_for(Duration::from_millis(50), vec![("200 OK", String::new(), Duration::ZERO); 2], None).await;
         let said = srv.await.unwrap_err().to_string();
         assert!(said.contains("gave up after 50ms: 0 of 2 expected requests had arrived"), "{said}");
+    }
+
+    async fn silent_after(
+        mut replies: Vec<(&'static str, String, Duration)>,
+    ) -> (std::net::SocketAddr, Requests, tokio::sync::oneshot::Receiver<HeldRequest>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        replies.push(("", String::new(), Duration::ZERO));
+        let nth = replies.len();
+        let (addr, server) = stand_in_for(STAND_IN_LIMIT, replies, Some((nth, tx))).await;
+        (addr, server, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_request_detects_an_extra_connection_before_the_call_ends() {
+        let (addr, server, received) = silent_after(vec![]).await;
+        let (relay, dir) = relay_at(addr, "held-request");
+        let call = relay.lookup(Region::Asia, vec![7], vec![], vec![], 0);
+        tokio::pin!(call);
+        let open = after_receipt(received, &mut call).await;
+        assert_eq!(server.await.unwrap().len(), 1);
+        assert!(!open.retried());
+        let _extra = on_wire(tokio::net::TcpStream::connect(addr)).await.unwrap();
+        assert!(open.retried(), "an extra connection to the silent server went unnoticed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Keep the port reserved without listening on it. No unrelated listener can
+    // take a released ephemeral port between selecting it and the request.
+    fn refused() -> (tokio::net::TcpSocket, String) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        (socket, url)
     }
 
     fn relay_at(addr: std::net::SocketAddr, name: &str) -> (Relay, PathBuf) {
@@ -2453,6 +2575,42 @@ mod tests {
         std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{addr}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
         std::fs::write(dir.join(KEY_FILE), "1.secret\n").unwrap();
         (Relay::new_plain_for_test(&dir).unwrap(), dir)
+    }
+
+    #[cfg(not(feature = "msix"))]
+    #[tokio::test]
+    async fn ship_base_xp_uses_one_existing_upload_and_yields_to_the_legacy_size_limit() {
+        let (addr, srv) = stand_in(vec![("204 No Content", String::new(), Duration::ZERO); 2]).await;
+        let (relay, dir) = relay_at(addr, "ship-xp-upload");
+        let c = Combat { battles: 3, ..Default::default() };
+        let s = Stats {
+            account: Account { pvp: c, ..Default::default() },
+            ships: [("99".into(), c)].into(),
+            ship_base_xp: [("99".into(), 3400)].into(),
+        };
+        let d = relay_proto::ShipDelta {
+            id: 2, account: s.account.clone(), ship: Some(("99".into(), c)), ship_base_xp: Some(0),
+        };
+        relay.upload("normal", vec![(1, s.clone())], vec![], vec![d.clone()]).await;
+        let legacy = Upload {
+            stats: vec![(1, Stats { ship_base_xp: Default::default(), ..s.clone() })],
+            deltas: vec![relay_proto::ShipDelta { ship_base_xp: None, ..d.clone() }],
+            ..Default::default()
+        };
+        let limit = 2 << 20;
+        let pad = "t".repeat(limit - serde_json::to_vec(&legacy).unwrap().len());
+        relay.upload(&pad, vec![(1, s)], vec![], vec![d]).await;
+        let got = srv.await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|(path, _)| path == "/v1/upload"));
+        let normal: Upload = serde_json::from_slice(&got[0].1).unwrap();
+        assert_eq!(normal.stats[0].1.ship_base_xp["99"], 3400);
+        assert_eq!(normal.deltas[0].ship_base_xp, Some(0));
+        assert_eq!(got[1].1.len(), limit);
+        let large: Upload = serde_json::from_slice(&got[1].1).unwrap();
+        assert_eq!(large.stats, legacy.stats);
+        assert_eq!(large.deltas, legacy.deltas);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// does, by any of the ways up, nor a path nobody listed in `ASKS`.
@@ -2470,7 +2628,7 @@ mod tests {
         let ticket = relay.recent(Region::Asia, 7).await.and_then(|h| h.ticket).unwrap();
         // every way up, while the server would still take three more requests
         let c = Combat { battles: 10, ..Default::default() };
-        relay.upload(&ticket, vec![(7, Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) })], vec![], vec![]).await;
+        relay.upload(&ticket, vec![(7, Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ..Default::default() })], vec![], vec![]).await;
         relay.upload_yuyuko(&ticket, 7, &serde_json::json!({"code": 200})).await;
         assert!(relay.register(Register::default(), Some(vec![7])).await.is_none());
         relay.put_result(relay_proto::Settled { battle: "f".into(), start: 1, region: "asia".into(), arena: 1, at: 1, won: 0, players: vec![] }).await;
@@ -2511,7 +2669,7 @@ mod tests {
         let (relay, dir) = relay_at(addr, "streamed");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let started = std::time::Instant::now();
-        let ask = tokio::spawn(async move { relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await });
+        let ask = tokio::spawn(async move { relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None, false).await });
         rx.await.expect("Received was not heard");
         assert!(started.elapsed() < Duration::from_millis(400), "heard only with the answer");
         let a = ask.await.unwrap().expect("the answer");
@@ -2522,7 +2680,7 @@ mod tests {
         let (addr, srv) = stand_in(vec![("200 OK", answer, Duration::ZERO)]).await;
         let (relay, dir2) = relay_at(addr, "streamed-old");
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Ru, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
+        assert!(relay.lookup_heard(Region::Ru, vec![7], vec![], vec![], 0, Some(tx), None, false).await.is_some());
         assert!(rx.await.is_err());
         let sent: serde_json::Value = serde_json::from_slice(&srv.await.unwrap()[0].1).unwrap();
         assert_eq!((sent["region"].as_str(), sent["stream"].as_bool()), (Some("ru"), Some(true)));
@@ -2564,11 +2722,11 @@ mod tests {
 
         let (relay, dir) = relay_at(addr, "r2-c3-streamed-calls");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
+        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None, false).await.is_some());
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await.is_none());
+        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None, false).await.is_none());
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await.is_none());
+        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None, false).await.is_none());
         srv.await.unwrap();
 
         let (tallies, upto) = relay_calls::hour();
@@ -2578,11 +2736,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn r2_c4_round_keeps_cn_shown_records_up_to_14_days_and_others_to_7_days() {
         let mk_stats = || {
             let c = Combat { battles: 10, wins: 5, damage: 500_000, frags: 8, survived: 4 };
-            Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1001".into(), c)]) }
+            Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1001".into(), c)]), ..Default::default() }
         };
         let mk_player = |id: u64| RawPlayer { account_id: Some(id.to_string()), ..RawPlayer::new(&format!("p{id}")) };
         let s = mk_stats();
@@ -2614,11 +2772,11 @@ mod tests {
         let (relay, dir) = relay_at(addr, "r2-c4-shown-for");
         let players = vec![mk_player(1), mk_player(2), mk_player(3)];
 
-        let cn_got = relay.lookup_heard(Region::Cn, vec![1, 2, 3], vec![], vec![], 0, None, None).await.unwrap();
+        let cn_got = on_wire(relay.lookup_heard(Region::Cn, vec![1, 2, 3], vec![], vec![], 0, None, None, false)).await.unwrap();
         let cn_round = round(&cn_got, &players, Options::default());
         assert_eq!(cn_round.shown.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1]);
 
-        let asia_got = relay.lookup_heard(Region::Asia, vec![1, 2, 3], vec![], vec![], 0, None, None).await.unwrap();
+        let asia_got = on_wire(relay.lookup_heard(Region::Asia, vec![1, 2, 3], vec![], vec![], 0, None, None, false)).await.unwrap();
         let asia_round = round(&asia_got, &players, Options::default());
         assert_eq!(asia_round.shown.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0]);
 
@@ -2865,45 +3023,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_request_that_reached_the_cache_is_not_sent_again_to_its_other_address() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        // the first address takes the request and never answers; the second counts what reaches it
-        let (silent, _held) = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            (addr, tokio::spawn(async move {
-                let mut open = Vec::new();
-                while let Ok((s, _)) = l.accept().await {
-                    open.push(s);
-                }
-            }))
-        };
-        let hits = Arc::new(AtomicUsize::new(0));
-        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let other = second.local_addr().unwrap();
-        let counted = hits.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((_s, _)) = second.accept().await {
-                counted.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        let (_, dir) = relay_at(silent, "twice");
-        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{silent}"), format!("http://{other}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
-        let relay = Relay::new_plain_for_test(&dir).unwrap();
-        let started = std::time::Instant::now();
-        assert!(relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.is_none());
-        // and the other calls keep their 10 s
-        assert!(started.elapsed() < Duration::from_secs(13), "{:?}", started.elapsed());
-        assert_eq!(hits.load(Ordering::Relaxed), 0);
-        // an address that cannot be reached at all still hands over to the next
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{closed}"), format!("http://{other}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
-        let relay = Relay::new_plain_for_test(&dir).unwrap();
-        // (Windows takes about 2 s to give up on a closed local port)
-        let _ = tokio::time::timeout(Duration::from_secs(8), relay.lookup(Region::Asia, vec![7], vec![], vec![], 0)).await;
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
-        srv.abort();
+        let (silent, first, received) = silent_after(vec![]).await;
+        let (other, second) = stand_in(vec![("200 OK", r#"{"accounts":[],"clans_of":[],"ladders":[]}"#.into(), Duration::ZERO)]).await;
+        let (mut relay, dir) = relay_at(silent, "twice");
+        relay.urls.push(format!("http://{other}"));
+
+        // The first POST arrived. A response timeout must not cause a second POST.
+        {
+            let started = tokio::time::Instant::now();
+            let call = relay.lookup(Region::Asia, vec![7], vec![], vec![], 0);
+            tokio::pin!(call);
+            let open = after_receipt(received, &mut call).await;
+            assert!(tokio::time::timeout(Duration::from_secs(13), call).await.unwrap().is_none());
+            assert!((Duration::from_secs(10)..Duration::from_secs(13)).contains(&started.elapsed()));
+            assert!(!open.retried(), "duplicate delivery to the primary address");
+        }
+        let requests = first.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/v1/lookup");
+        assert!(!second.is_finished());
+
+        // A connect error must instead deliver the lookup to the backup exactly once.
+        let (_port, unavailable) = refused();
+        relay.urls[0] = unavailable;
+        assert!(on_wire(relay.lookup(Region::Asia, vec![8], vec![], vec![], 0)).await.is_some());
+        let requests = second.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/v1/lookup");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&requests[0].1).unwrap()["accounts"], serde_json::json!([8]));
+        assert_eq!(relay.preferred.load(Relaxed), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3228,7 +3378,7 @@ mod tests {
         assert_eq!(ids(&[p0, p1, p2, p3]), vec![(0, 42)]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn clan_full_report_falls_back_to_legacy_clan_on_422() {
         use flate2::read::GzDecoder;
         use std::io::Read as _;
@@ -3316,7 +3466,7 @@ mod tests {
 
         // 1. ClanFull with clan_id=Some(42): 422 -> resends once as {"clan": 42} -> 204
         let full = PlayerClan { clan_id: Some(42), tag: Some("TAG".into()), role: Some("private".into()), joined_at: Some(1_000) };
-        relay.report(7, Found::ClanFull(full)).await.unwrap();
+        on_wire(relay.report(7, Found::ClanFull(full))).await.unwrap();
         {
             let got = seen.lock().unwrap();
             assert_eq!(got.len(), 2);
@@ -3327,7 +3477,7 @@ mod tests {
 
         // 2. ClanFull with clan_id=None: 422 -> resends once as {"clan": null} -> 204
         seen.lock().unwrap().clear();
-        relay.report(8, Found::ClanFull(PlayerClan::default())).await.unwrap();
+        on_wire(relay.report(8, Found::ClanFull(PlayerClan::default()))).await.unwrap();
         {
             let got = seen.lock().unwrap();
             assert_eq!(got.len(), 2);
@@ -3339,19 +3489,19 @@ mod tests {
         // 3. Non-422 error (500) on ClanFull: no resend
         seen.lock().unwrap().clear();
         status_override.store(500, Ordering::Relaxed);
-        assert!(relay.report(9, Found::ClanFull(PlayerClan::default())).await.is_err());
+        assert!(on_wire(relay.report(9, Found::ClanFull(PlayerClan::default()))).await.is_err());
         assert_eq!(seen.lock().unwrap().len(), 1);
 
         // 4. 422 on non-ClanFull (Gone): no resend
         seen.lock().unwrap().clear();
         status_override.store(422, Ordering::Relaxed);
-        assert!(relay.report(10, Found::Gone).await.is_err());
+        assert!(on_wire(relay.report(10, Found::Gone)).await.is_err());
         assert_eq!(seen.lock().unwrap().len(), 1);
 
         // 5. 422 on both ClanFull and legacy resend: retries at most once (2 requests total), returns Err
         seen.lock().unwrap().clear();
         status_override.store(422, Ordering::Relaxed);
-        assert!(relay.report(11, Found::ClanFull(PlayerClan::default())).await.is_err());
+        assert!(on_wire(relay.report(11, Found::ClanFull(PlayerClan::default()))).await.is_err());
         assert_eq!(seen.lock().unwrap().len(), 2);
 
         srv.abort();
@@ -3730,7 +3880,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn urgent_pre_window_rejections_restore_window_and_403_rests() {
         let player = || vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }];
         for (tag, status) in [
@@ -3746,7 +3896,7 @@ mod tests {
         ] {
             let (addr, srv) = stand_in(vec![(status, String::new(), Duration::ZERO)]).await;
             let (relay, dir) = relay_at(addr, &format!("urgent-prewin-{tag}"));
-            let out = relay.urgent_within(Region::Asia, player(), Duration::from_secs(5)).await;
+            let out = on_wire(relay.urgent_within(Region::Asia, player(), Duration::from_secs(5))).await;
             assert!(matches!(out, UrgentOutcome::Failed), "{tag}: {out:?}");
             assert_eq!(relay.urgent_wait(), 0, "{tag} must not consume urgent window");
             assert_eq!(relay.resting(), tag == "403", "{tag} resting mismatch");
@@ -3758,7 +3908,7 @@ mod tests {
         for (tag, status) in [("408", "408 Request Timeout"), ("500", "500 Internal Server Error")] {
             let (addr, srv) = stand_in(vec![(status, String::new(), Duration::ZERO)]).await;
             let (relay, dir) = relay_at(addr, &format!("urgent-postwin-{tag}"));
-            let out = relay.urgent_within(Region::Asia, player(), Duration::from_secs(5)).await;
+            let out = on_wire(relay.urgent_within(Region::Asia, player(), Duration::from_secs(5))).await;
             assert!(matches!(out, UrgentOutcome::Failed), "{tag}: {out:?}");
             assert!(relay.urgent_wait() > URGENT_WINDOW - 10, "{tag} must keep urgent window consumed");
             srv.await.unwrap();
@@ -3774,17 +3924,16 @@ mod tests {
         ])
         .await;
         let (relay, dir) = relay_at(addr, "urgent-second-401");
-        let out = relay.urgent_within(Region::Asia, player(), Duration::from_secs(5)).await;
+        let out = on_wire(relay.urgent_within(Region::Asia, player(), Duration::from_secs(5))).await;
         assert!(matches!(out, UrgentOutcome::Failed));
         assert_eq!(relay.urgent_wait(), 0, "second 401 must not consume urgent window");
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn urgent_deadline_expiry_and_cancellation_do_not_burn_window() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::AsyncReadExt;
 
         let player = || vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }];
 
@@ -3806,179 +3955,94 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 2. 401 re-registration stalling on /v1/hello past deadline inside urgent_within aborts near deadline, keeps window 0, and does not poison registration.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let paths_srv = paths.clone();
-        let srv = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else { break };
-                let mut req = Vec::new();
-                let mut buf = [0u8; 4096];
-                let head_end = loop {
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break None;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break Some(pos + 4);
-                    }
-                };
-                let Some(end) = head_end else { continue };
-                let head = String::from_utf8_lossy(&req[..end]).to_string();
-                let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
-                paths_srv.lock().unwrap().push(path.clone());
-                let (status, resp_body) = match path.as_str() {
-                    "/v1/challenge" => ("200 OK", r#"{"seed":"0.abc","bits":0}"#),
-                    "/v1/hello" => {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        ("200 OK", r#"{"key":"2.new"}"#)
-                    }
-                    "/v1/urgent" => ("401 Unauthorized", ""),
-                    _ => ("500 Internal Server Error", ""),
-                };
-                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
-                let _ = s.write_all(resp.as_bytes()).await;
-            }
-        });
+        // 2. The server rejected the old key and received the replacement registration.
+        let (addr, srv, received) = silent_after(vec![
+            ("401 Unauthorized", String::new(), Duration::ZERO),
+            ("200 OK", r#"{"seed":"0.abc","bits":0}"#.into(), Duration::ZERO),
+        ]).await;
         let (relay, dir) = relay_at(addr, "urgent-401-past-dl-count");
-        let started = std::time::Instant::now();
-        let out = relay.urgent_within(Region::Asia, player(), Duration::from_millis(60)).await;
+        let started = tokio::time::Instant::now();
+        let call = relay.urgent_within(Region::Asia, player(), Duration::from_millis(60));
+        tokio::pin!(call);
+        let hello = after_receipt(received, &mut call).await;
+        let out = tokio::time::timeout(Duration::from_millis(115), call).await.unwrap();
         assert!(matches!(out, UrgentOutcome::Failed));
         assert!(started.elapsed() < Duration::from_millis(115), "urgent_within must abort near deadline");
+        assert!(!hello.retried(), "duplicate delivery to the primary address");
         assert_eq!(relay.urgent_wait(), 0);
         assert!(!dir.join(KEY_FILE).exists(), "timed-out /v1/hello must not save key");
         assert!(relay.registered.lock().unwrap().is_none(), "cancelled registration must not poison self.registered");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(*paths.lock().unwrap(), vec!["/v1/urgent", "/v1/challenge", "/v1/hello"]);
-        srv.abort();
+        let got = srv.await.unwrap();
+        assert_eq!(got.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["/v1/urgent", "/v1/challenge", "/v1/hello"]);
         let _ = std::fs::remove_dir_all(&dir);
 
         // 3. Deadline expires during connect to a closed port: window stays 0.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let (relay, dir) = relay_at(closed, "urgent-connect-dl");
+        let (_port, closed) = refused();
+        let (mut relay, dir) = relay_at(addr, "urgent-connect-dl");
+        relay.urls[0] = closed;
         let out = relay.urgent_within(Region::Asia, player(), Duration::from_millis(200)).await;
         assert!(matches!(out, UrgentOutcome::Failed));
         assert_eq!(relay.urgent_wait(), 0);
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 4. Outer future cancellation AFTER POST /v1/urgent was received by server MUST preserve the 15-minute window (Bug 3).
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let s_addr = silent.local_addr().unwrap();
-        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
-        let held = tokio::spawn(async move {
-            let mut open = Vec::new();
-            let mut got_tx = Some(got_tx);
-            while let Ok((mut s, _)) = silent.accept().await {
-                let mut buf = [0u8; 4096];
-                if s.read(&mut buf).await.unwrap_or(0) > 0 {
-                    if let Some(tx) = got_tx.take() {
-                        let _ = tx.send(());
-                    }
+        // 4/5. Both dropping an in-flight future and letting it expire after a
+        // complete POST must preserve the window. Verify both reached the server.
+        for cancel in [true, false] {
+            let (addr, srv, received) = silent_after(vec![]).await;
+            let (relay, dir) = relay_at(addr, if cancel { "urgent-outer-cancel" } else { "urgent-silent-timeout" });
+            let budget = if cancel { Duration::from_secs(10) } else { Duration::from_millis(250) };
+            let open;
+            {
+                let call = relay.urgent_within(Region::Asia, player(), budget);
+                tokio::pin!(call);
+                open = after_receipt(received, &mut call).await;
+                if !cancel {
+                    assert!(matches!(tokio::time::timeout(budget * 2, call).await.unwrap(), UrgentOutcome::Failed));
                 }
-                open.push(s);
             }
-        });
-        let (relay, dir) = relay_at(s_addr, "urgent-outer-cancel");
-        {
-            let fut = relay.urgent_within(Region::Asia, player(), Duration::from_secs(10));
-            tokio::pin!(fut);
-            tokio::select! {
-                _ = &mut fut => panic!("silent server should not finish before cancellation"),
-                _ = got_rx => {}
-            }
+            assert_eq!(srv.await.unwrap()[0].0, "/v1/urgent");
+            assert!(!open.retried(), "duplicate delivery to the primary address");
+            assert!(relay.urgent_wait() > URGENT_WINDOW - 10, "POST reached server, cancel={cancel}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        assert!(relay.urgent_wait() > URGENT_WINDOW - 10, "cancelling after POST reached server must keep 15-min window, got {}", relay.urgent_wait());
-        held.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // 5. Outer deadline firing after POST was received by a silent server also preserves the 15-minute window.
-        let silent2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let s2_addr = silent2.local_addr().unwrap();
-        let held2 = tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((mut s, _)) = silent2.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                open.push(s);
-            }
-        });
-        let (relay, dir) = relay_at(s2_addr, "urgent-silent-timeout");
-        let out = relay.urgent_within(Region::Asia, player(), Duration::from_millis(250)).await;
-        assert!(matches!(out, UrgentOutcome::Failed));
-        assert!(relay.urgent_wait() > URGENT_WINDOW - 10);
-        held2.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn urgent_within_hello_stall_does_not_poison_registration() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let player = || vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }];
-        let stall_hello = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let stall_srv = stall_hello.clone();
-        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let paths_srv = paths.clone();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else { break };
-                let mut req = Vec::new();
-                let mut buf = [0u8; 4096];
-                let head_end = loop {
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break None;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break Some(pos + 4);
-                    }
-                };
-                let Some(end) = head_end else { continue };
-                let head = String::from_utf8_lossy(&req[..end]).to_string();
-                let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
-                paths_srv.lock().unwrap().push(path.clone());
-                let (status, resp_body) = match path.as_str() {
-                    "/v1/challenge" => ("200 OK", r#"{"seed":"0.abc","bits":0}"#.to_string()),
-                    "/v1/hello" => {
-                        if stall_srv.load(std::sync::atomic::Ordering::Relaxed) {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        ("200 OK", r#"{"key":"2.good"}"#.to_string())
-                    }
-                    "/v1/lookup" => ("200 OK", r#"{"accounts":[],"clans_of":[],"ladders":[],"ticket":null,"task":null}"#.to_string()),
-                    _ => ("500 Internal Server Error", String::new()),
-                };
-                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
-                let _ = s.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let (relay, dir) = relay_at(addr, "urgent-hello-stall");
+        let (addr, srv, received) = silent_after(vec![
+            ("200 OK", r#"{"seed":"0.abc","bits":0}"#.into(), Duration::ZERO),
+        ]).await;
+        let (mut relay, dir) = relay_at(addr, "urgent-hello-stall");
         std::fs::remove_file(dir.join(KEY_FILE)).unwrap();
-
-        let started = std::time::Instant::now();
-        let out = relay.urgent_within(Region::Asia, player(), Duration::from_millis(80)).await;
-        assert!(matches!(out, UrgentOutcome::Failed));
-        assert!(started.elapsed() < Duration::from_millis(250), "must finish near 80ms deadline");
+        let player = UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() };
+        {
+            let started = tokio::time::Instant::now();
+            let call = relay.urgent_within(Region::Asia, vec![player], Duration::from_millis(80));
+            tokio::pin!(call);
+            let open = after_receipt(received, &mut call).await;
+            let out = tokio::time::timeout(Duration::from_millis(250), call).await.unwrap();
+            assert!(matches!(out, UrgentOutcome::Failed));
+            assert!(started.elapsed() < Duration::from_millis(250));
+            assert!(!open.retried(), "duplicate delivery to the primary address");
+        }
+        let got = srv.await.unwrap();
+        assert_eq!(got.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["/v1/challenge", "/v1/hello"]);
         assert_eq!(relay.urgent_wait(), 0);
         assert!(!dir.join(KEY_FILE).exists());
+        assert!(relay.registered.lock().unwrap().is_none());
 
-        // Subsequent lookup/key must NOT be blocked by self.registered after /v1/hello stalled/cancelled.
-        stall_hello.store(false, std::sync::atomic::Ordering::Relaxed);
-        let ans = relay.lookup(Region::Asia, vec![12], vec![], vec![], 0).await;
+        // Retry on the same client. The stalled reply must not block the next registration.
+        let (retry, srv) = stand_in(vec![
+            ("200 OK", r#"{"seed":"0.abc","bits":0}"#.into(), Duration::ZERO),
+            ("200 OK", r#"{"key":"2.good"}"#.into(), Duration::ZERO),
+            ("200 OK", r#"{"accounts":[],"clans_of":[],"ladders":[],"ticket":null,"task":null}"#.into(), Duration::ZERO),
+        ]).await;
+        relay.urls[0] = format!("http://{retry}");
+        let ans = on_wire(relay.lookup(Region::Asia, vec![12], vec![], vec![], 0)).await;
         assert!(ans.is_some(), "subsequent lookup must succeed immediately without 600s cooldown");
         assert_eq!(std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), "2.good");
-        assert!(!paths.lock().unwrap().iter().any(|p| p == "/v1/urgent"));
-
-        srv.abort();
+        let got = srv.await.unwrap();
+        assert_eq!(got.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["/v1/challenge", "/v1/hello", "/v1/lookup"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4101,65 +4165,40 @@ mod tests {
         srv.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn urgent_within_fails_over_on_connect_refused_and_does_not_resend_after_stall() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::AsyncReadExt;
-
         let player = || vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }];
+        let (backup, srv) = stand_in(vec![("200 OK", r#"{"unsupported":false,"accounts":[],"names":{}}"#.into(), Duration::ZERO)]).await;
+        let (addr, held, received) = silent_after(vec![]).await;
+        let (mut relay, dir) = relay_at(addr, "urgent-no-resend");
+        relay.urls.push(format!("http://{backup}"));
+        {
+            let call = relay.urgent_within(Region::Asia, player(), Duration::from_millis(900));
+            tokio::pin!(call);
+            let open = after_receipt(received, &mut call).await;
+            let out = tokio::time::timeout(Duration::from_secs(1), call).await.unwrap();
+            assert!(!open.retried(), "duplicate delivery to the primary address");
+            assert!(matches!(out, UrgentOutcome::Failed), "{out:?}");
+        }
+        assert_eq!(held.await.unwrap()[0].0, "/v1/urgent");
+        assert!(!srv.is_finished());
+        assert!(relay.urgent_wait() > URGENT_WINDOW - 10);
+        let _ = std::fs::remove_dir_all(&dir);
 
-        // 1. Connect refused on URL 0 falls over to URL 1 and succeeds, setting urgent_until once.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let (ok_addr, srv) = stand_in(vec![("200 OK", r#"{"unsupported":false,"accounts":[],"names":{}}"#.into(), Duration::ZERO)]).await;
-        let (_, dir) = relay_at(closed, "urgent-failover");
-        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{closed}"), format!("http://{ok_addr}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
-        let relay = Relay::new_plain_for_test(&dir).unwrap();
-        let out = relay.urgent_within(Region::Asia, player(), Duration::from_secs(10)).await;
+        let (_port, unavailable) = refused();
+        let (mut relay, dir) = relay_at(backup, "urgent-failover");
+        relay.urls.insert(0, unavailable);
+        let out = on_wire(relay.urgent_within(Region::Asia, player(), Duration::from_secs(10))).await;
         assert!(matches!(out, UrgentOutcome::Answer(ref a) if !a.unsupported), "{out:?}");
         assert!(relay.urgent_wait() > URGENT_WINDOW - 10);
+        assert_eq!(relay.preferred.load(Relaxed), 1);
         let got = srv.await.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "/v1/urgent");
         let _ = std::fs::remove_dir_all(&dir);
-
-        // 2. URL 0 accepts POST and stalls -> NOT resent to URL 1, and 15-minute window stays.
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent_addr = silent.local_addr().unwrap();
-        let took_req = Arc::new(AtomicUsize::new(0));
-        let took_srv = took_req.clone();
-        let held = tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((mut s, _)) = silent.accept().await {
-                let mut buf = [0u8; 4096];
-                if s.read(&mut buf).await.unwrap_or(0) > 0 {
-                    took_srv.fetch_add(1, Ordering::Relaxed);
-                }
-                open.push(s);
-            }
-        });
-        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let other_addr = second.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counted = hits.clone();
-        let second_srv = tokio::spawn(async move {
-            while let Ok((_s, _)) = second.accept().await {
-                counted.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        let (_, dir) = relay_at(silent_addr, "urgent-no-resend");
-        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{silent_addr}"), format!("http://{other_addr}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
-        let relay = Relay::new_plain_for_test(&dir).unwrap();
-        let out = relay.urgent_within(Region::Asia, player(), Duration::from_millis(900)).await;
-        assert!(matches!(out, UrgentOutcome::Failed), "{out:?}");
-        assert_eq!(took_req.load(Ordering::Relaxed), 1);
-        assert_eq!(hits.load(Ordering::Relaxed), 0);
-        assert!(relay.urgent_wait() > URGENT_WINDOW - 10);
-        held.abort();
-        second_srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn urgent_401_reregisters_and_succeeds_within_one_deadline() {
         let (addr, srv) = stand_in(vec![
             ("401 Unauthorized", String::new(), Duration::ZERO),
@@ -4169,7 +4208,7 @@ mod tests {
         ])
         .await;
         let (relay, dir) = relay_at(addr, "urgent-401-ok");
-        let out = relay.urgent_within(Region::Asia, vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }], Duration::from_secs(5)).await;
+        let out = on_wire(relay.urgent_within(Region::Asia, vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }], Duration::from_secs(5))).await;
         assert!(matches!(out, UrgentOutcome::Answer(_)), "{out:?}");
         assert_eq!(std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), "2.new");
         assert!(relay.urgent_wait() > URGENT_WINDOW - 10);
@@ -4249,7 +4288,7 @@ mod tests {
         let names = ["SamePlayer".to_string()];
         let id = 2_000_000_123;
         let c = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
-        let data = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) };
+        let data = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ship_base_xp: Default::default() };
         let mut answer = Answer { accounts: vec![Hit { id, age: 60, trusted: true, data }], ..Default::default() };
         let mut cache = PlayerCache::load(None);
         let mut first = cache.plan(region, &names, opts, KEEP_SECS);
@@ -4270,9 +4309,9 @@ mod tests {
     #[test]
     fn round_rejects_unsound_stats_in_both_fresh_and_shown_buckets() {
         let c = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
-        let sound = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) };
-        let unsound_wins = Stats { account: Account { pvp: Combat { battles: 10, wins: 99, ..c }, ..Default::default() }, ships: Ships::new() };
-        let unsound_ship = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("bad_key".into(), c)]) };
+        let sound = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ..Default::default() };
+        let unsound_wins = Stats { account: Account { pvp: Combat { battles: 10, wins: 99, ..c }, ..Default::default() }, ..Default::default() };
+        let unsound_ship = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("bad_key".into(), c)]), ..Default::default() };
 
         let mut p1 = RawPlayer::new("FreshSound");
         p1.account_id = Some("1".into());
@@ -4285,6 +4324,7 @@ mod tests {
 
         let answer = Answer {
             self_prior: None,
+            ship_modes: Default::default(),
             accounts: vec![
                 Hit { id: 1, age: 0, trusted: true, data: sound.clone() },
                 Hit { id: 2, age: 0, trusted: true, data: unsound_wins },
@@ -4304,7 +4344,8 @@ mod tests {
             none: vec![],
             region: None,
         };
-        let got = round(&answer, &[p1, p2, p3, p4], Options::default());
+        let players = [p1, p2, p3, p4];
+        let got = round(&answer, &players, Options::default());
         assert_eq!(got.fresh.iter().map(|(i, ..)| *i).collect::<Vec<_>>(), vec![0]);
         assert_eq!(got.shown.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![2]);
         let catalog = crate::ships::Catalog::load(None);
@@ -4312,13 +4353,21 @@ mod tests {
         let report = got.shown[0].1.research("1", &catalog);
         assert_eq!(report["source"], "relay_shown");
         assert_eq!(report["cache_age"], STATS_FRESH + 1);
+
+        // A historical lookup may use older verified rows, never the unverified preview.
+        let mut old = answer;
+        old.accounts[0].age = STATS_FRESH + 1;
+        let hits = historical(&old, &players, Options::default());
+        assert_eq!(hits.iter().map(|(i, _, age)| (*i, *age)).collect::<Vec<_>>(), [(0, STATS_FRESH + 1)]);
+        old.accounts[0].age = crate::cache::KEEP_SECS;
+        assert!(historical(&old, &players, Options::default()).is_empty());
     }
 
     #[test]
     fn apply_urgent_requires_trusted_sound_fresh_and_preserves_local_account_id() {
         let c = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
-        let sound_stats = || Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) };
-        let unsound_stats = Stats { account: Account { pvp: Combat { battles: 10, wins: 999, ..c }, ..Default::default() }, ships: Ships::new() };
+        let sound_stats = || Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ..Default::default() };
+        let unsound_stats = Stats { account: Account { pvp: Combat { battles: 10, wins: 999, ..c }, ..Default::default() }, ..Default::default() };
 
         let mut p_untrusted = RawPlayer::new("Untrusted");
         p_untrusted.account_id = Some("10".into());
@@ -4380,7 +4429,7 @@ mod tests {
         assert_eq!((players[5].status, players[5].account_id.as_deref()), (Status::Unavailable, Some("9014")));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn corrupted_relay_key_file_is_ignored_and_replaced() {
         for (tag, bad) in [
             ("nul", "1.bad\0key".to_string()),
@@ -4394,7 +4443,7 @@ mod tests {
             .await;
             let (relay, dir) = relay_at(addr, &format!("bad-key-file-{tag}"));
             std::fs::write(dir.join(KEY_FILE), &bad).unwrap();
-            assert_eq!(relay.key().await.unwrap(), "2.good", "{tag}");
+            assert_eq!(on_wire(relay.key()).await.unwrap(), "2.good", "{tag}");
             assert_eq!(std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), "2.good");
             srv.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
@@ -4694,6 +4743,7 @@ mod tests {
                 ("1001".into(), Combat { battles: 50_000, wins: 27_000, damage: 2_000_000_000, frags: 40_000, survived: 20_000 }),
                 ("1002".into(), Combat { battles: 40_000, wins: 21_000, damage: 2_505_032_952, frags: 30_000, survived: 15_000 }),
             ]),
+            ..Default::default()
         };
         let s2 = Stats {
             account: Account {
@@ -4701,6 +4751,7 @@ mod tests {
                 ..Default::default()
             },
             ships: Ships::from([("1001".into(), Combat { battles: 475, wins: 266, damage: 24_018_087, frags: 419, survived: 189 })]),
+            ..Default::default()
         };
         let s3 = Stats {
             account: Account {
@@ -4708,6 +4759,7 @@ mod tests {
                 ..Default::default()
             },
             ships: Ships::from([("1001".into(), Combat { battles: 200, wins: 110, damage: 10_000_000, frags: 175, survived: 80 })]),
+            ..Default::default()
         };
         for (id, s) in [(2_000_000_970, &s1), (2_000_000_960, &s2), (2_000_000_980, &s3)] {
             assert!(!relay_proto::check::sound(s), "{id} should fail check::sound");
@@ -4720,6 +4772,7 @@ mod tests {
         let stats = Stats {
             account: Account { hidden: true, ..Default::default() },
             ships: Ships::from([("1".into(), Combat { battles: 10, ..Default::default() })]),
+            ..Default::default()
         };
         let r = row("Hidden", 7, &stats, Options::default());
         assert_eq!(r.status, Status::Hidden);
@@ -4755,8 +4808,9 @@ mod tests {
         let valid_hidden = Stats {
             account: Account { hidden: true, deep: Some(DeepStats { created_at: Some(123), has_pvp: false, ..Default::default() }), ..Default::default() },
             ships: Ships::new(),
+            ..Default::default()
         };
-        let valid_zero = Stats { account: Account::default(), ships: Ships::new() };
+        let valid_zero = Stats { account: Account::default(), ..Default::default() };
         let edge_players = vec![mk_player("HiddenOk", 4_001), mk_player("ZeroOk", 4_002)];
         let edge_ans = Answer {
             accounts: vec![
@@ -4770,7 +4824,7 @@ mod tests {
 
         // 4. Impossible cases with trusted: true -> all rejected.
         let base_c = Combat { battles: 20, wins: 10, damage: 1_000_000, frags: 15, survived: 8 };
-        let base_open = || Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]) };
+        let base_open = || Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]), ..Default::default() };
         let impossible: Vec<(&str, Stats)> = vec![
             ("pvp wins > battles", { let mut s = base_open(); s.account.pvp.wins = 21; s }),
             ("solo wins > battles", { let mut s = base_open(); s.account.solo = Combat { battles: 5, wins: 6, ..Default::default() }; s }),
@@ -4783,13 +4837,13 @@ mod tests {
             ("ship frags > cap", { let mut s = base_open(); s.ships.get_mut("1001").unwrap().frags = 20 * 12 + 1; s }),
             ("solo.battles > pvp.battles", { let mut s = base_open(); s.account.solo.battles = 21; s }),
             ("pvp.battles > 0 with empty ships", { let mut s = base_open(); s.ships.clear(); s }),
-            ("hidden with ships", Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]) }),
-            ("hidden with pvp", Stats { account: Account { hidden: true, pvp: base_c, ..Default::default() }, ships: Ships::new() }),
-            ("hidden with solo", Stats { account: Account { hidden: true, solo: base_c, ..Default::default() }, ships: Ships::new() }),
-            ("hidden with base_xp", Stats { account: Account { hidden: true, base_xp: Some(1), ..Default::default() }, ships: Ships::new() }),
-            ("hidden with deep has_pvp", Stats { account: Account { hidden: true, deep: Some(DeepStats { has_pvp: true, ..Default::default() }), ..Default::default() }, ships: Ships::new() }),
-            ("non-digit ship key", Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("12a".into(), base_c)]) }),
-            ("empty ship key", Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("".into(), base_c)]) }),
+            ("hidden with ships", Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]), ..Default::default() }),
+            ("hidden with pvp", Stats { account: Account { hidden: true, pvp: base_c, ..Default::default() }, ..Default::default() }),
+            ("hidden with solo", Stats { account: Account { hidden: true, solo: base_c, ..Default::default() }, ..Default::default() }),
+            ("hidden with base_xp", Stats { account: Account { hidden: true, base_xp: Some(1), ..Default::default() }, ..Default::default() }),
+            ("hidden with deep has_pvp", Stats { account: Account { hidden: true, deep: Some(DeepStats { has_pvp: true, ..Default::default() }), ..Default::default() }, ..Default::default() }),
+            ("non-digit ship key", Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("12a".into(), base_c)]), ..Default::default() }),
+            ("empty ship key", Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("".into(), base_c)]), ..Default::default() }),
             ("zero-battle ship", { let mut s = base_open(); s.ships.insert("1002".into(), Combat::default()); s }),
             ("ship damage u64 overflow", {
                 let b0 = u64::MAX / 700_000 + 1;
@@ -4799,6 +4853,7 @@ mod tests {
                         ("1001".into(), Combat { battles: b0, wins: 5, damage: u64::MAX, frags: 5, survived: 0 }),
                         ("1002".into(), Combat { battles: 10, wins: 5, damage: 200_001, frags: 5, survived: 0 }),
                     ]),
+                    ..Default::default()
                 }
             }),
             ("ship battles u64 overflow", Stats {
@@ -4807,6 +4862,7 @@ mod tests {
                     ("1001".into(), Combat { battles: u64::MAX, ..Default::default() }),
                     ("1002".into(), Combat { battles: 1, ..Default::default() }),
                 ]),
+                ..Default::default()
             }),
             ("deep div2_wins > div2_battles", { let mut s = base_open(); s.account.deep = Some(DeepStats { has_pvp: true, pvp_battles: 20, div2_battles: 5, div2_wins: 6, ..Default::default() }); s }),
             ("deep div3_wins > div3_battles", { let mut s = base_open(); s.account.deep = Some(DeepStats { has_pvp: true, pvp_battles: 20, div3_battles: 5, div3_wins: 6, ..Default::default() }); s }),
@@ -4860,18 +4916,19 @@ mod tests {
 
         // 3. Impossible cases with trusted: true, age: 0 -> all rejected.
         let base_c = Combat { battles: 20, wins: 10, damage: 1_000_000, frags: 15, survived: 8 };
-        let base_open = || Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]) };
+        let base_open = || Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]), ..Default::default() };
         let b0 = u64::MAX / 700_000 + 1;
         let impossible: Vec<(&str, Stats)> = vec![
             ("wins > battles", { let mut s = base_open(); s.account.pvp.wins = 21; s }),
-            ("hidden with ships", Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]) }),
-            ("non-digit ship key", Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("bad_key".into(), base_c)]) }),
+            ("hidden with ships", Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::from([("1001".into(), base_c)]), ..Default::default() }),
+            ("non-digit ship key", Stats { account: Account { pvp: base_c, ..Default::default() }, ships: Ships::from([("bad_key".into(), base_c)]), ..Default::default() }),
             ("u64 sum overflow", Stats {
                 account: Account { pvp: Combat { battles: b0 + 10, wins: 10, damage: 200_000, frags: 10, survived: 0 }, ..Default::default() },
                 ships: Ships::from([
                     ("1001".into(), Combat { battles: b0, wins: 5, damage: u64::MAX, frags: 5, survived: 0 }),
                     ("1002".into(), Combat { battles: 10, wins: 5, damage: 200_001, frags: 5, survived: 0 }),
                 ]),
+                ..Default::default()
             }),
             ("pvp.battles > 0 with empty ships", { let mut s = base_open(); s.ships.clear(); s }),
             ("deep div2_wins > div2_battles", { let mut s = base_open(); s.account.deep = Some(DeepStats { has_pvp: true, pvp_battles: 20, div2_battles: 5, div2_wins: 6, ..Default::default() }); s }),
@@ -4895,6 +4952,7 @@ mod tests {
         let base_open = || Stats {
             account: Account { pvp: base_c, ..Default::default() },
             ships: Ships::from([("1001".into(), base_c)]),
+            ..Default::default()
         };
         let mk_player = |name: &str, id: u64| {
             let mut p = RawPlayer::new(name);
@@ -4912,6 +4970,7 @@ mod tests {
                         ..Default::default()
                     },
                     ships: Ships::from([("1001".into(), base_c)]),
+                    ..Default::default()
                 },
             ),
             (
@@ -4957,7 +5016,7 @@ mod tests {
     fn plausible_caps_match_relay_proto_sound() {
         let one = |damage: u64, frags: u64| {
             let c = Combat { battles: 1, wins: 1, damage, frags, survived: 1 };
-            Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1001".into(), c)]) }
+            Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1001".into(), c)]), ..Default::default() }
         };
         assert!(relay_proto::check::sound(&one(MOST_DAMAGE, 0)));
         assert!(plausible_stats(&one(MOST_DAMAGE, 0)));
@@ -5041,6 +5100,7 @@ mod tests {
                 ..Default::default()
             },
             ships: Ships::new(),
+            ..Default::default()
         };
 
         // 0 battles + empty ships is accepted by both untrusted and trusted paths.
@@ -5104,6 +5164,7 @@ mod tests {
         let mk_short = |acct_battles: u64, ship_battles: u64| Stats {
             account: Account { pvp: Combat { battles: acct_battles, wins: 5, damage: 200_000, frags: 5, survived: 3 }, ..Default::default() },
             ships: Ships::from([("1001".into(), Combat { battles: ship_battles, wins: 5, damage: 200_000, frags: 5, survived: 3 })]),
+            ..Default::default()
         };
         let short_ok = mk_short(15, 5);
         assert!(relay_proto::check::sound(&short_ok));
@@ -5130,7 +5191,7 @@ mod tests {
             "visibility_settings": false
         });
         let account = Account::from_vortex(&zero_json).expect("zero-battle account must parse");
-        let stats = Stats { account, ships: Ships::new() };
+        let stats = Stats { account, ..Default::default() };
         let hit = Hit { id: 2_000_000_950, age: 0, trusted: true, data: stats };
         assert!(relay_proto::check::sound(&hit.data));
         assert!(accept_hit(&hit));
@@ -5278,6 +5339,7 @@ mod tests {
         let mk_stats = |battles: u64| Stats {
             account: Account { pvp: Combat { battles, wins: 1, damage: 50_000, frags: 1, survived: 1 }, ..Default::default() },
             ships: Ships::from([("1001".into(), Combat { battles, wins: 1, damage: 50_000, frags: 1, survived: 1 })]),
+            ..Default::default()
         };
         let mut players = vec![
             RawPlayer::new("P1"),
@@ -5294,7 +5356,7 @@ mod tests {
 
         // Duplicate account hits (fresh+shown, shown+fresh, untrusted+fresh) must emit once and prefer fresh trusted;
         // invalid hit before valid hit must not block valid hit; clans_of keeps first valid entry per id.
-        let bad_stats = Stats { account: Account { pvp: Combat { battles: 5, wins: 99, ..Default::default() }, ..Default::default() }, ships: Ships::new() };
+        let bad_stats = Stats { account: Account { pvp: Combat { battles: 5, wins: 99, ..Default::default() }, ..Default::default() }, ..Default::default() };
         let ans = Answer {
             accounts: vec![
                 Hit { id: 2001, age: 10, trusted: true, data: mk_stats(10) },
@@ -5328,13 +5390,14 @@ mod tests {
         assert_eq!(r.fresh[0].1.overall.battles, 10);
         assert_eq!(r.fresh.iter().find(|(i, _, _)| *i == 3).unwrap().1.overall.battles, 42);
         assert_eq!(r.fresh.iter().find(|(i, _, _)| *i == 4).unwrap().1.overall.battles, 52);
-        assert!(r.fresh[0].1.clan.is_none(), "oversized clan tag must be dropped");
-        assert!(r.fresh[1].1.clan.is_none(), "control-char clan role must be dropped");
-        assert_eq!(r.fresh[2].1.clan.as_ref().and_then(|c| c.tag.as_deref()), Some("TAG"));
-        assert!(r.fresh[3].1.clan.is_none(), "clan_id == 0 must be dropped");
-        assert!(r.fresh[4].1.clan.is_none(), "clan_id < 0 must be dropped");
-        assert!(r.fresh[5].1.clan.is_none(), "clan_id > MAX_CLAN_ID must be dropped");
-        assert!(r.fresh[6].1.clan.is_none(), "clan_id None with tag must be dropped");
+        assert!(r.fresh.iter().all(|(_, p, _)| p.clan.is_none()), "round must ignore shared-cache clans_of");
+        assert!(!client_clan_sound(&ans.clans_of[0].data), "oversized clan tag must be rejected");
+        assert!(!client_clan_sound(&ans.clans_of[1].data), "control-char clan role must be rejected");
+        assert!(client_clan_sound(&ans.clans_of[2].data));
+        assert!(!client_clan_sound(&ans.clans_of[4].data), "clan_id == 0 must be rejected");
+        assert!(!client_clan_sound(&ans.clans_of[5].data), "clan_id < 0 must be rejected");
+        assert!(!client_clan_sound(&ans.clans_of[6].data), "clan_id > MAX_CLAN_ID must be rejected");
+        assert!(!client_clan_sound(&ans.clans_of[7].data), "clan_id None with tag must be rejected");
 
         assert!(!ladder_sound(&ClanInfo { clan_id: 0, tag: Some("OK".into()), ..Default::default() }));
         assert!(!ladder_sound(&ClanInfo { clan_id: -1, tag: Some("OK".into()), ..Default::default() }));
@@ -5409,6 +5472,7 @@ mod tests {
                 ..Default::default()
             },
             ships: Ships::from([("1001".into(), Combat { battles, wins: 1, damage: 50_000, frags: 1, survived: 1 })]),
+            ..Default::default()
         };
         let unsound_stats = Stats {
             account: Account {
@@ -5416,6 +5480,7 @@ mod tests {
                 ..Default::default()
             },
             ships: Ships::new(),
+            ..Default::default()
         };
         let mut players: Vec<RawPlayer> = ["12", "13", "14", "15", "16"]
             .into_iter()
@@ -5582,7 +5647,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn put_research1_reuses_headers_auth_and_handles_404_401_201_200_403() {
         use std::collections::HashMap;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5667,7 +5732,7 @@ mod tests {
         // 1. 404 from an older server: returns 404 without resting, preserves headers and sealed body.
         let sealed = make_sealed();
         let expected = sealed.as_bytes().to_vec();
-        assert_eq!(relay.put_research1(fp, start, sealed).await.unwrap(), 404);
+        assert_eq!(on_wire(relay.put_research1(fp, start, sealed)).await.unwrap(), 404);
         assert!(!relay.resting());
         let r1 = seen_rx.recv().await.unwrap();
         assert_eq!((r1.method.as_str(), r1.path.as_str()), ("POST", "/v1/pack/research1"));
@@ -5680,7 +5745,7 @@ mod tests {
         // 2. 401 triggers challenge + hello refresh and retries once with the new key -> 201.
         let sealed = make_sealed();
         let expected = sealed.as_bytes().to_vec();
-        assert_eq!(relay.put_research1(fp, start, sealed).await.unwrap(), 201);
+        assert_eq!(on_wire(relay.put_research1(fp, start, sealed)).await.unwrap(), 201);
         assert!(!relay.resting());
         let r2 = seen_rx.recv().await.unwrap();
         let chal = seen_rx.recv().await.unwrap();
@@ -5700,7 +5765,7 @@ mod tests {
         // 3. 200 duplicate/declined keeps refreshed key and does not rest.
         let sealed = make_sealed();
         let expected = sealed.as_bytes().to_vec();
-        assert_eq!(relay.put_research1(fp, start, sealed).await.unwrap(), 200);
+        assert_eq!(on_wire(relay.put_research1(fp, start, sealed)).await.unwrap(), 200);
         assert!(!relay.resting());
         let r4 = seen_rx.recv().await.unwrap();
         assert_eq!((r4.method.as_str(), r4.path.as_str()), ("POST", "/v1/pack/research1"));
@@ -5709,7 +5774,7 @@ mod tests {
 
         // 4. 403 trips resting.
         let sealed = make_sealed();
-        assert_eq!(relay.put_research1(fp, start, sealed).await.unwrap(), 403);
+        assert_eq!(on_wire(relay.put_research1(fp, start, sealed)).await.unwrap(), 403);
         assert!(relay.resting());
         let r5 = seen_rx.recv().await.unwrap();
         assert_eq!((r5.method.as_str(), r5.path.as_str()), ("POST", "/v1/pack/research1"));
@@ -5750,7 +5815,7 @@ mod tests {
         let (addr, srv) = serve_chunks(vec![first, second]).await;
         let (relay, dir) = relay_at(addr, "stream-cap-total");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await;
+        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None, false).await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_none(), "lookup_streamed accepted > MAX_BODY across Received + Answer");
@@ -5763,7 +5828,7 @@ mod tests {
         let (addr, srv) = serve_chunks(vec![long_first, ok_second]).await;
         let (relay, dir) = relay_at(addr, "stream-cap-first");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await;
+        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None, false).await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_none(), "lookup_streamed accepted oversized Received line");
@@ -5805,7 +5870,7 @@ mod tests {
         let (addr, srv) = serve_ndjson(Duration::ZERO, Duration::from_millis(HEDGE_MS + 150)).await;
         let (relay, dir) = relay_at(addr, "late-heard-ok");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
+        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None, false).await.is_some());
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         let (tallies, _) = relay_calls::hour();
@@ -5817,7 +5882,7 @@ mod tests {
         let (addr, srv) = serve_ndjson(Duration::from_millis(HEDGE_MS + 150), Duration::ZERO).await;
         let (relay, dir) = relay_at(addr, "late-unheard");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
+        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None, false).await.is_some());
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         let (tallies, _) = relay_calls::hour();

@@ -68,10 +68,19 @@ pub(super) fn try_facts(path: &Path, account: i64) -> std::io::Result<Log> {
     let battle = Some(&first["battle"]).filter(|b| truthy(b)).unwrap_or(&first);
     let mut out = Log { margin: battle["win"]["margin"].as_f64(), ..Log::default() };
     let clan = battle["mode"] == "clan";
+    let support = |labels: &Value| crate::support::personal(battle, labels, account);
+    let random = account > 0 && battle["mode"] == "pvp";
+    if random {
+        out.support = first["research"].get("labels").filter(|l| !l.is_null()).or_else(|| first.get("research_replay")).and_then(support);
+    }
     let mut ps = Vec::new();
     let mut m5 = None;
     for frame in lines.filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
         let live = &frame["live"];
+        if random && live["settled"] == true && frame["research_labels"].is_string() {
+            out.support = frame["research_labels"].as_str().filter(|t| t.len() <= 1 << 20)
+                .and_then(|text| serde_json::from_str(text).ok()).as_ref().and_then(support);
+        }
         if truthy(&live["own"]) && out.without.is_none() {
             (out.without, out.with) = (live["own"]["without"].as_f64(), live["own"]["with"].as_f64());
         }
@@ -110,6 +119,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn support_from_settled_log_is_personal_and_requires_verified_interactions() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("radar-support-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("20261227_010203.jsonl");
+        let head = json!({"battle":{"mode":"pvp",
+            "allies":{"players":[{"account_id":"11","is_self":true,"ship":{"id":"1","kind":"Cruiser"}}]},
+            "enemies":{"players":[{"account_id":"22","ship":{"id":"2","kind":"Destroyer"}}]}}});
+        let mut labels = json!({"schema_layout":"wg-15.11-550", "interaction_check":{"attacker":true,"victim":true,"kills":true},
+            "results":{"winner_team":1,"result_source":"commonList","players":[
+                {"account_id":11,"ship_id":1,"team_id":0,"raw_exp":1000,"hp_max_result":50000,"damage":0,"spotting":10000,"cp_capture_points":0,"cp_dropped_points":0},
+                {"account_id":22,"ship_id":2,"team_id":1,"raw_exp":1200,"hp_max_result":20000,"damage":0,"spotting":0,"cp_capture_points":120,"cp_dropped_points":0}]},
+            "interactions":[{"source_account":11,"target_account":22,"damage_total":0,"spotting":10000}]});
+        let check = |labels: &Value, account| {
+            let end = json!({"live":{"settled":true},"research_labels":labels.to_string()});
+            std::fs::write(&file, format!("{head}\n{end}\n")).unwrap();
+            serde_json::to_value(facts(&file, account)).unwrap()["support"].clone()
+        };
+        assert_eq!(check(&labels, 11)["ddspot"], 0.5);
+        assert!(check(&labels, 22).is_null());
+        labels["interactions"][0]["spotting"] = json!(9999);
+        assert!(check(&labels, 11).is_null());
+        labels["interactions"][0]["spotting"] = json!(10000);
+        labels["interaction_check"]["victim"] = json!(false);
+        assert!(check(&labels, 11).is_null());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn facts_of_one_log() {
         let dir = std::env::temp_dir().join(format!("potato-radar-recent-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -134,7 +173,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // five frames with both: four fifths in is the fifth, (500, 0.9)
         // 开局预判 is the chance of the last frame before 2:00 with `own`, not the margin made before the roster
-        assert_eq!(got[0], Log { margin: Some(0.62), pre: Some(0.25), without: Some(0.55), with: Some(0.62), pmin: Some(0.4), pmax: Some(0.9), late: Some(0.9), p5: Some(0.7), blame: true, spared: None, mistakes: None });
+        assert_eq!(got[0], Log { margin: Some(0.62), pre: Some(0.25), without: Some(0.55), with: Some(0.62), pmin: Some(0.4), pmax: Some(0.9), late: Some(0.9), p5: Some(0.7), blame: true, spared: None, support: None, mistakes: None });
         assert_eq!(got[0].forecast(), Some(0.25));
         assert_eq!(got[1], Log { margin: Some(0.4), ..Log::default() });
         assert_eq!(got[2], Log::default());

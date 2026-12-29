@@ -11,6 +11,7 @@ pub struct Tip {
 fn pairs<const N: usize>(p: [(&str, String); N]) -> Vec<(String, String)> {
     p.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
+pub const RECOVERY_NOTE: &str = "因提前关闭游戏，对局数据不完整";
 pub const NOLOG_NOTE: &str = "没记录这局，打不开。";
 pub const IMPORTED_NOTE: &str = "事后补算，用的是现在的战绩";
 /// `ship` is the name as shown.
@@ -20,7 +21,7 @@ pub fn battle_tip(b: &Brief, ship: &str) -> Tip {
 }
 pub fn battle_tip_for(b: &Brief, ship: &str, clan: bool) -> Tip {
     let is_clan = clan || b.mode == "clan";
-    let bare = is_bare(b, is_clan);
+    let bare = is_bare(b, is_clan) && !b.recovered;
     let pairs = if is_clan {
         pairs([
             ("伤害", if bare { "–".into() } else { sp(Some(b.damage)) }),
@@ -31,7 +32,7 @@ pub fn battle_tip_for(b: &Brief, ship: &str, clan: bool) -> Tip {
         let mut p = pairs([
             ("伤害", if bare { "–".into() } else { sp(Some(b.damage)) }),
             ("击杀", if bare { "–".into() } else { b.kills.to_string() }),
-            ("队内经验", if bare { "–".into() } else { format!("第 {}", b.rank) }),
+            ("队内经验", if bare || b.recovered { "–".into() } else { format!("第 {}", b.rank) }),
             ("分房优劣", lean(b.wo)),
             ("开局预判", pc(b.margin)),
             ("5分钟胜率", pc(b.p5)),

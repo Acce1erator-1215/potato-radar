@@ -33,6 +33,8 @@ pub struct Lists<'a> {
     pub replay: &'a str,
     /// How much of it is prepared, in percent: a bar beside the words.
     pub replay_at: Option<u8>,
+    /// Why the battle on show could not be replayed from its own button; empty = it was not tried, or did open.
+    pub battle_replay_err: &'a str,
     /// the last one went; empty before any.
     pub notes: Option<&'a radar_core::notes::Notes>,
     pub contacts: &'a str,
@@ -455,7 +457,7 @@ fn hand(pen: &mut Pen, a: &Answer, card: &Card, logged: &HashMap<&str, &Past>, v
         let past = logged.get(row.id.as_str());
         let k = anim::ease_at(&anim::DRAWER_OPEN, v.fx.pick, 0.20);
         pen.with_group(0.0, 6.0 * (1.0 - k), 1.0, (0.0, 0.0), k, |pen| {
-            battle_row(pen, a, row, &cols, Rect::new(left, y, right - left, 36.0), 16.0, Rows::Pick, v, past.is_some(), false, past.is_some_and(|p| p.battle.imported));
+            battle_row(pen, a, row, &cols, Rect::new(left, y, right - left, 36.0), 16.0, Rows::Pick, v, past.map(|p| p.id.as_str()), false, past.is_some_and(|p| p.battle.imported));
         });
         bottom = y + 36.0 + 10.0;
     }
@@ -640,7 +642,21 @@ fn region(pen: &mut Pen, which: Table, top: f32, rows: usize, content: f32, v: &
 fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, mode: recent::BattleMode, logged: &HashMap<&str, &Past>, v: &View, y: f32) -> f32 {
     let w = cq(v);
     let narrow = narrowest(w);
-    let rows = recent::newest_first(&card.rows);
+    // Port notices appear in the day's list only. Keep averages and charts on complete results.
+    let recovered: Vec<_> = logged.values()
+        .filter(|p| p.recovery.is_some() && !a.battles.contains_key(p.recent_id()))
+        .map(|p| {
+            let mut row = super::history::log_brief(p);
+            row.id = p.recent_id().to_owned();
+            row
+        })
+        .filter(|b| Some(b.day.as_str()) == day && recent::BattleMode::from_key(&b.mode) == Some(mode))
+        .collect();
+    let mut rows = recent::newest_first(&card.rows);
+    if !recovered.is_empty() {
+        rows.extend(&recovered);
+        rows.sort_by(|a, b| b.id.cmp(&a.id));
+    }
     let long = recent::long(Table::Rows, rows.len(), low(v));
     let note = recent::place(day) + if narrow { "" } else { " · 点行看详情" };
     let link = long.then(|| (recent::more(Table::Rows, rows.len(), v.stats.open[0]), Hit::Fold(Table::Rows)));
@@ -672,7 +688,7 @@ fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, mode: r
             }
             if y + 36.0 >= vis_top {
                 let past = logged.get(b.id.as_str());
-                battle_row(pen, a, b, &cols, Rect::new(left, y, right - left - BAR, 36.0), 12.0, Rows::Day, v, past.is_some(), false, past.is_some_and(|p| p.battle.imported));
+                battle_row(pen, a, b, &cols, Rect::new(left, y, right - left - BAR, 36.0), 12.0, Rows::Day, v, past.map(|p| p.id.as_str()), false, past.is_some_and(|p| p.battle.imported));
             }
             y += 36.0;
         }

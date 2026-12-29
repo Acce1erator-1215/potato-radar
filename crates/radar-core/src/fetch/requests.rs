@@ -1,7 +1,7 @@
 //! The single requests a lookup is made of, beyond vortex's own (`progressive::Vortex`).
-use super::parse::{parse_clan_info, parse_recent, parse_vortex_ship_modes, parse_wg_clan_account, parse_wg_ships};
-use super::{ClanInfo, Combat, PlayerClan, Recent, ShipModes};
-use crate::api::{self, clans_base, vortex_base, wg_base, Http};
+use super::parse::{parse_clan_info, parse_recent, parse_vortex_ship_modes, parse_wg_ships};
+use super::{ClanInfo, Combat, Recent, ShipModes};
+use crate::api::{self, clans_base, vortex_base, Http};
 use crate::game::Region;
 use anyhow::Result;
 use serde_json::Value;
@@ -22,44 +22,6 @@ pub(super) async fn accounts(http: &Http, region: Region, ids: &str, full: bool)
     } else {
         let fields = "hidden_profile,statistics.pvp.battles,statistics.pvp.wins,statistics.pvp.damage_dealt,statistics.pvp.frags,statistics.pvp.survived_battles,statistics.pvp_solo.battles,statistics.pvp_solo.wins";
         http.wg_json(&http.wg_url(region, "account/info", &[("account_id", ids), ("extra", "statistics.pvp_solo"), ("fields", fields)])?).await
-    }
-}
-
-/// WG `clans/accountinfo` for a comma-separated list of account ids.
-pub(super) async fn wg_account_clans(http: &Http, region: Region, ids: &str) -> Result<Value> {
-    http.wg_json(&http.wg_url(region, "clans/accountinfo", &[("account_id", ids)])?).await
-}
-
-/// Validates one WG `clans/accountinfo` entry for `id`: explicit `null` or `clan_id: null` is confirmed clanless;
-/// a missing key, wrong type, or out-of-range `clan_id` returns `None` so callers leave it unresolved for retry.
-pub(super) fn checked_wg_clan_account(clans: &Value, id: &str) -> Option<PlayerClan> {
-    let entry = clans.get("data")?.as_object()?.get(id)?;
-    if entry.is_null() {
-        return Some(PlayerClan::default());
-    }
-    let obj = entry.as_object()?;
-    match obj.get("clan_id") {
-        Some(v) if v.is_null() => Some(PlayerClan::default()),
-        Some(v) if v.as_i64().is_some_and(|cid| (1..=10_000_000_000).contains(&cid)) => Some(parse_wg_clan_account(entry)),
-        _ => None,
-    }
-}
-
-/// One player's clan membership: vortex first, then the public API.
-pub(super) async fn player_clan(vortex: &Http, wg: &Http, region: Region, id: &str) -> Option<PlayerClan> {
-    if let Some(clan) = vortex_clan(region, vortex.wg_json(&format!("{}{id}/clans/", vortex_base(region))).await) {
-        return Some(clan);
-    }
-    wg_account_clans(wg, region, id).await.ok().and_then(|v| checked_wg_clan_account(&v, id))
-}
-
-/// Vortex's `/{id}/clans/` answer. One refused for good (a 404 for an account vortex keeps no clan record of, as
-/// 7000000907 on the China server) is no clan where no public API can say otherwise; None for "ask again".
-pub(super) fn vortex_clan(region: Region, answer: Result<Value>) -> Option<PlayerClan> {
-    match answer {
-        Ok(v) => crate::relay::parse_checked_vortex_clan(&v),
-        Err(e) if !api::transient(&e) && wg_base(region).is_none() => Some(PlayerClan::default()),
-        Err(_) => None,
     }
 }
 
@@ -192,7 +154,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/list", server.local_addr().unwrap());
-        let http = Http::new(api::ApiConfig { retry_attempts: 0, ..Default::default() }).unwrap();
+        let http = Http::new(crate::api::ApiConfig { retry_attempts: 0, ..Default::default() }).unwrap();
         let heard = async {
             let (mut s, _) = server.accept().await.unwrap();
             let mut head = Vec::new();
@@ -206,144 +168,6 @@ mod tests {
         assert_eq!(answer.unwrap()["code"], 405);
         assert!(head.starts_with("get /list?server=asia&accountid=5 "), "{head}");
         assert!(head.contains("\r\nuser-agent: potato-radar\r\n") && head.matches("user-agent:").count() == 1, "{head}");
-    }
-
-    #[test]
-    fn vortex_clan_requires_clan_id_key() {
-        assert!(vortex_clan(Region::Asia, Ok(serde_json::json!({"status": "ok", "data": {}}))).is_none());
-        assert!(vortex_clan(Region::Cn, Ok(serde_json::json!({"status": "ok", "data": {}}))).is_none());
-        assert!(vortex_clan(Region::Asia, Ok(serde_json::json!({"status": "ok", "data": null}))).is_none());
-        assert!(vortex_clan(Region::Asia, Ok(serde_json::json!({"status": "ok", "data": {"other": 1}}))).is_none());
-        assert_eq!(
-            vortex_clan(Region::Asia, Ok(serde_json::json!({"status": "ok", "data": {"clan_id": null}}))),
-            Some(PlayerClan::default()),
-        );
-        // Non-null non-integer or out-of-range clan_id must be rejected in both Asia and Cn.
-        for bad_clan_id in [
-            serde_json::json!("42"),
-            serde_json::json!(false),
-            serde_json::json!(true),
-            serde_json::json!({}),
-            serde_json::json!([]),
-            serde_json::json!(42.5),
-            serde_json::json!(0),
-            serde_json::json!(-1),
-            serde_json::json!(10_000_000_001i64),
-        ] {
-            let v = serde_json::json!({"status": "ok", "data": {"clan_id": bad_clan_id, "clan": {"tag": "BAD"}, "role": "officer"}});
-            assert!(vortex_clan(Region::Asia, Ok(v.clone())).is_none(), "Asia must reject {bad_clan_id}");
-            assert!(vortex_clan(Region::Cn, Ok(v)).is_none(), "Cn must reject {bad_clan_id}");
-        }
-        assert_eq!(
-            vortex_clan(
-                Region::Asia,
-                Ok(serde_json::json!({
-                    "status": "ok",
-                    "data": {"clan_id": 10_000_000_000i64, "clan": {"tag": "MAX"}, "role": "officer"}
-                })),
-            ),
-            Some(PlayerClan {
-                clan_id: Some(10_000_000_000),
-                tag: Some("MAX".into()),
-                role: Some("officer".into()),
-                joined_at: None,
-            }),
-        );
-        assert_eq!(
-            vortex_clan(
-                Region::Asia,
-                Ok(serde_json::json!({
-                    "status": "ok",
-                    "data": {"clan_id": 42, "clan": {"tag": "TAG"}, "role": "officer"}
-                })),
-            ),
-            Some(PlayerClan {
-                clan_id: Some(42),
-                tag: Some("TAG".into()),
-                role: Some("officer".into()),
-                joined_at: None,
-            }),
-        );
-        assert_eq!(
-            vortex_clan(Region::Cn, Err(anyhow::anyhow!("战绩服务返回 HTTP 404"))),
-            Some(PlayerClan::default()),
-        );
-        assert!(vortex_clan(Region::Asia, Err(anyhow::anyhow!("战绩服务返回 HTTP 404"))).is_none());
-    }
-
-    #[tokio::test]
-    async fn player_clan_falls_back_to_wg_when_vortex_lacks_clan_id() {
-        let mut http = crate::fetch::tests::quick_http();
-        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = sent.clone();
-        http.answer = Some(Arc::new(move |url: &str| {
-            log.lock().unwrap().push(url.to_string());
-            if url.contains("vortex") && url.contains("/clans/") {
-                (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {}})))
-            } else if url.contains("clans/accountinfo") {
-                (
-                    Duration::ZERO,
-                    Some(serde_json::json!({"status": "ok", "data": {"42": {"clan_id": 777, "role": "private", "joined_at": 1_700_000_000}}})),
-                )
-            } else {
-                (Duration::ZERO, None)
-            }
-        }));
-
-        assert_eq!(
-            player_clan(&http, &http, Region::Asia, "42").await,
-            Some(PlayerClan {
-                clan_id: Some(777),
-                tag: None,
-                role: Some("private".into()),
-                joined_at: Some(1_700_000_000),
-            }),
-        );
-        {
-            let urls = sent.lock().unwrap();
-            assert_eq!(urls.len(), 2);
-            assert!(urls[0].contains("vortex") && urls[0].contains("/clans/"));
-            assert!(urls[1].contains("clans/accountinfo"));
-        }
-
-        // Non-integer or zero clan_id from Vortex must also trigger WG clans/accountinfo fallback.
-        for bad in [serde_json::json!("42"), serde_json::json!(0)] {
-            sent.lock().unwrap().clear();
-            let mut http2 = crate::fetch::tests::quick_http();
-            let log2 = sent.clone();
-            http2.answer = Some(Arc::new(move |url: &str| {
-                log2.lock().unwrap().push(url.to_string());
-                if url.contains("vortex") && url.contains("/clans/") {
-                    (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"clan_id": bad}})))
-                } else if url.contains("clans/accountinfo") {
-                    (
-                        Duration::ZERO,
-                        Some(serde_json::json!({"status": "ok", "data": {"42": {"clan_id": 888, "role": "commander", "joined_at": 1_700_000_001}}})),
-                    )
-                } else {
-                    (Duration::ZERO, None)
-                }
-            }));
-            let got = player_clan(&http2, &http2, Region::Asia, "42").await;
-            assert_eq!(got.as_ref().and_then(|c| c.clan_id), Some(888));
-            assert_eq!(sent.lock().unwrap().len(), 2);
-        }
-    }
-
-    #[test]
-    fn checked_wg_clan_account_distinguishes_confirmed_clanless_from_missing_or_malformed() {
-        assert_eq!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": null}}), "42"), Some(PlayerClan::default()));
-        assert_eq!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": null}}}), "42"), Some(PlayerClan::default()));
-        assert_eq!(
-            checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": 777, "role": "private", "joined_at": 100}}}), "42")
-                .and_then(|c| c.clan_id),
-            Some(777)
-        );
-        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {}}), "42").is_none());
-        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": null}), "42").is_none());
-        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {}}}), "42").is_none());
-        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": 0}}}), "42").is_none());
-        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": "777"}}}), "42").is_none());
     }
 
     #[tokio::test]

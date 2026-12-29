@@ -10,6 +10,43 @@ use radar_core::{
 use serde_json::{json, Value};
 
 #[test]
+fn opening_missing_ship_only_changes_the_local_random_roster() {
+    if radar_model_sys::is_stub() { return; }
+    let c = Catalog::load(None);
+    let expected = [("10".to_owned(), Expected { damage: 50000., frags: 1., win_rate: 50. })].into();
+    let overlay = Overlay::new(None, HashMap::new(), "");
+    let mut row = RawPlayer::new("sample");
+    row.status = Status::Ready;
+    row.overall.battles = 500;
+    row.overall.wins = 300;
+    for count in [None, Some(0), Some(7)] {
+        if let Some(battles) = count {
+            row.ships.insert("10".into(), radar_core::fetch::Combat { battles, ..Default::default() });
+        }
+        let p = battle::player_view(row.clone(), c.get("10"), false, &c, &expected);
+        assert!(p.score.is_some());
+        let mut view = BattleView {
+            region: Region::Eu, map: String::new(), mode: "pvp".into(), date_time: String::new(),
+            allies: TeamView { players: vec![], avg_score: None, avg_win_rate: None, avg_damage_ratio: None },
+            enemies: TeamView { players: vec![p], avg_score: None, avg_win_rate: None, avg_damage_ratio: None },
+            win: Default::default(), pending: vec![],
+        };
+        for mode in ["pvp", "ranked"] {
+            view.mode = mode.into();
+            let raw = serde_json::to_string(&view).unwrap();
+            let shown = overlay.local(&view, &raw, &c, &expected).unwrap();
+            let mut wanted: Value = serde_json::from_str(&raw).unwrap();
+            let ship = &mut wanted["enemies"]["players"][0]["ship_stats"];
+            assert_eq!(ship["battles"], count.unwrap_or(0));
+            assert!(ship.get("unconfirmed_zero").is_none());
+            if mode == "pvp" && count.is_none() { *ship = Value::Null; }
+            assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), wanted);
+            assert_eq!(serde_json::to_string(&view).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
 fn hidden_local_projection_keeps_stats_status_and_log_raw() {
     if radar_model_sys::is_stub() { return; }
     let c = Catalog::load(None);
@@ -477,108 +514,7 @@ fn what_the_server_says_of_each_moves_every_number_shown_until_he_sinks() {
     third(w.rest, w.p[1] - w.p[0]);
 }
 
-/// Superposition of `feat/player-level` (`Overlay.server` + local hidden `mine`/`gap`) and `feat/dropped-players` (`away`):
-/// additive in log-odds, sunk removes both server bias and dropout penalty, `story` + `away` meets `display_p`, raw `p`
-/// stays untouched, and extreme `p` stays finite in [0, 1].
-#[test]
-fn server_bias_local_hidden_and_dropped_players_compose_on_display_and_story() {
-    use radar_core::live::away::{self, Away};
-    let o = Overlay::default();
-    o.mine.set(Some(0.25));
-    // player 1 (ally): +0.28 server bias, disconnects at 40s (counts from 60s), sinks at 200s (both bias & away stop)
-    // player 2 (enemy): -0.16 server bias (for our side), disconnects at 100s, reconnects at 250s (away stops, bias stays)
-    o.server.set(vec![(1, 0.28), (2, -0.16)]).unwrap();
-    o.sunk.borrow_mut().insert(1, 200.);
-    let away_list = vec![
-        Away { account: 1, ally: true, from: 40, to: Some(200), back: false },
-        Away { account: 2, ally: false, from: 100, to: Some(250), back: true },
-    ];
-    let p_lib = 0.55;
-    let raw_curve: Vec<(i32, u32, f64, f64)> = [30, 60, 120, 200, 260]
-        .into_iter()
-        .map(|sec| (sec, 0, 0.52, away::moved(p_lib, away::shift(&away_list, sec.into()))))
-        .collect();
-    let stand = |t: i32| Stand {
-        t,
-        p: p_lib * 100.,
-        amounts: [5., 0., 0., 0., 0., 0., 0., 0., 0., 0.],
-        hidden: 0.,
-        personal: 0.,
-        since: None,
-        lineup: 0.,
-        alive: [12, 12],
-        score: [0, 0],
-        held: vec![],
-        fronts: [[0, 0, 0], [0, 0, 0]],
-        past: vec![],
-    };
-    // Stand at 200s (player 1 just sank -> server bias drops to -0.16, away is only player 2 -> +0.6)
-    // Window 60s -> 200s (at 60s: server +0.12, away -0.6; at 200s: server -0.16, away +0.6)
-    let story = Story {
-        t: 200,
-        window: Some(Window { from: 60, t: 200, p: [p_lib * 100., p_lib * 100.], main: None, parts: vec![], rest: 0. }),
-        stand: Some(stand(200)),
-        origin: Some(Source { stand: stand(60), seats: vec![] }),
-        ..Default::default()
-    };
-    let raw = JointDisplay {
-        rev: 10,
-        active: true,
-        p: Some(0.52),
-        display_p: Some(raw_curve[3].3), // sec 200
-        opening: Some(p_lib),
-        preview: Some(p_lib),
-        curve: raw_curve[..4].to_vec(), // up to sec 200
-        away: away_list.clone(),
-        story: Some(Arc::new(story)),
-        ..Default::default()
-    };
-    let j = o.joint(raw.clone());
-    let expect = |sec: i32| away::moved(o.moved(p_lib, f64::from(sec), (0., 0.)), away::shift(&away_list, sec.into()));
-    // raw p untouched on headline and every curve point
-    assert_eq!(j.p, Some(0.52));
-    assert!(j.curve.iter().all(|c| c.2 == 0.52));
-    // every curve point matches exact composition: lib -> local -> server -> away
-    for c in &j.curve {
-        assert!((c.3 - expect(c.0)).abs() < 1e-12, "sec {}: got {}, want {}", c.0, c.3, expect(c.0));
-    }
-    assert!((j.display_p.unwrap() - expect(200)).abs() < 1e-12);
-    // at 30s (< 60s): dropout not counted yet, server bias is +0.12
-    assert!((j.curve[0].3 - o.moved(p_lib, 30., (0., 0.))).abs() < 1e-12);
-    // at 120s: both players away -> away cancels (0.0), server bias is +0.12
-    assert!((j.curve[2].3 - o.moved(p_lib, 120., (0., 0.))).abs() < 1e-12);
-    // at 200s: player 1 sank -> server bias is -0.16 (dropped +0.28), away is +0.6 (enemy only)
-    assert!((o.told(200.) + 0.16).abs() < 1e-12);
-    assert!((away::shift(&away_list, 200) - 0.6).abs() < 1e-12);
-    // after reconnect at 260s: away is 0, server bias is still -0.16
-    let after_back = o.joint(JointDisplay { display_p: Some(raw_curve[4].3), curve: raw_curve.clone(), ..raw.clone() });
-    assert!((after_back.display_p.unwrap() - o.moved(p_lib, 260., (0., 0.))).abs() < 1e-12);
-    // story invariants + why.rs away layer match j.display_p and curve exactly
-    let st = j.story.as_ref().unwrap();
-    for s in [st.stand.as_ref().unwrap(), &st.origin.as_ref().unwrap().stand] {
-        assert!((50. + s.amounts.iter().sum::<f64>() + s.hidden - s.p).abs() < 1e-10, "{s:?}");
-        let shown = 100. * away::moved(s.p / 100., away::shift(&j.away, s.t.into()));
-        let away_delta = shown - s.p;
-        assert!((50. + s.amounts.iter().sum::<f64>() + s.hidden + away_delta - shown).abs() < 1e-10);
-        assert!((shown - 100. * expect(s.t)).abs() < 1e-10, "t={}: {shown} vs {}", s.t, 100. * expect(s.t));
-    }
-    let w = st.window.as_ref().unwrap();
-    let w0 = 100. * away::moved(w.p[0] / 100., away::shift(&j.away, w.from.into()));
-    let w1 = 100. * away::moved(w.p[1] / 100., away::shift(&j.away, w.t.into()));
-    let w_away = (w1 - w0) - (w.p[1] - w.p[0]);
-    assert!((w.rest + w_away - (w1 - w0)).abs() < 1e-10);
-    assert!((w0 - 100. * expect(w.from)).abs() < 1e-10 && (w1 - 100. * expect(w.t)).abs() < 1e-10);
-    // extreme probabilities: finite, in [0, 1], endpoints fixed
-    for p in [0.0, 1e-12, 1.0 - 1e-12, 1.0] {
-        let ep = away::moved(p, away::shift(&away_list, 200));
-        let ext = o.joint(JointDisplay { display_p: Some(ep), curve: vec![(200, 0, p, ep)], away: away_list.clone(), ..Default::default() });
-        let out = ext.display_p.unwrap();
-        assert!(out.is_finite() && (0.0..=1.0).contains(&out), "{p} -> {out}");
-        if p == 0.0 || p == 1.0 {
-            assert_eq!(out, p);
-        }
-    }
-}
+
 
 struct OwnFolder(PathBuf);
 impl Drop for OwnFolder {
@@ -825,9 +761,9 @@ fn hidden_prior_pov_is_the_unique_live_recording_seat() {
     }))
     .unwrap();
     let mut ids = std::collections::HashMap::from([
-        ("Ally".into(), Roster { human: Some(900000001), has_bot: false }),
-        ("Recorder".into(), Roster { human: Some(900000002), has_bot: false }),
-        ("Enemy".into(), Roster { human: Some(900000003), has_bot: false }),
+        ("Ally".into(), Roster { human: Some(900000001), ..Default::default() }),
+        ("Recorder".into(), Roster { human: Some(900000002), ..Default::default() }),
+        ("Enemy".into(), Roster { human: Some(900000003), ..Default::default() }),
     ]);
     assert_eq!(recording_account(&arena, &ids, Region::Eu, true, &c), Some(RecordingSeat { id: 900000002, class: ShipClass::Bb }));
     assert_eq!(recording_account(&arena, &ids, Region::Eu, false, &c), None);
@@ -967,6 +903,17 @@ fn hidden_aboard_survives_missing_own_and_invalid_values_across_lock() {
     let o = Overlay::default();
     o.mine.set(Some(0.4));
     o.personal(sigmoid(solo), Some(0.5), n);
+    if radar_model_sys::is_stub() {
+        // A displayed probability cannot imply a private division adjustment.
+        for own in [json!({"with": 0.5}), Value::Null, json!({"with": -1.0})] {
+            let line = json!({"live":{"p":0.7,"sec":30,"own":own}});
+            let raw = line.to_string();
+            assert_eq!(o.live(line, raw.clone()), (raw, false));
+            assert!(o.aboard.get().is_none());
+        }
+        assert!(o.personal.get().is_none());
+        return;
+    }
 
     let reference = |delta: f64| {
         let r = Overlay { mine: o.mine.clone(), ..Overlay::default() };
@@ -984,13 +931,6 @@ fn hidden_aboard_survives_missing_own_and_invalid_values_across_lock() {
     let p1 = sigmoid(base + div1);
     let with1 = sigmoid(base);
     let good1 = json!({"live":{"p":p1,"sec":30,"own":{"with":with1}}});
-    if radar_model_sys::is_stub() {
-        // Without a model the original probability survives, even across the handover.
-        assert!((shown(&o, good1) - p1).abs() < 1e-12);
-        assert!((shown(&o, json!({"live":{"p":p1,"sec":150,"own":null}})) - p1).abs() < 1e-12);
-        assert!(o.aboard.get().is_none() && o.carried.get().is_none());
-        return;
-    }
     assert!((shown(&o, good1) - shown(&ref1, json!({"live":{"p":p1,"sec":30}}))).abs() < 1e-12);
     assert!((o.aboard.get().unwrap() - div1).abs() < 1e-12);
 
@@ -1068,10 +1008,11 @@ fn hidden_live_guards_non_finite_prob_stale_ready_aboard_and_unseparable_persona
     stale.personal(sigmoid(solo), Some(0.5), n);
     stale.mine.set(Some(0.4));
     let at_120 = json!({"live":{"p":0.55,"sec":120,"own":null}});
-    let (raw, _) = stale.live(at_120.clone(), at_120.to_string());
+    let shown = stale.live(at_120.clone(), at_120.to_string());
     if radar_model_sys::is_stub() {
-        assert_eq!(raw, at_120.to_string());
+        assert_eq!(shown, (at_120.to_string(), false));
         assert!(stale.personal.get().is_none() && stale.carried.get().is_none());
+        assert!(stale.aboard.get().is_none());
         return;
     }
     let (latched, latched_n) = stale.carried.get().copied().flatten().unwrap();
@@ -1101,6 +1042,11 @@ fn hidden_live_early_returns_raw_when_no_estimate_and_preserves_late_pvp_latches
     }
     assert!(idle.aboard.get().is_none());
     if radar_model_sys::is_stub() {
+        assert!(idle.carried.get().is_none());
+        idle.personal(0.75, Some(0.5), 20.);
+        idle.mine.set(Some(0.4));
+        let late = json!({"live":{"p":0.55,"sec":150}});
+        assert_eq!(idle.live(late.clone(), late.to_string()), (late.to_string(), false));
         assert!(idle.carried.get().is_none());
         return;
     }
@@ -1165,16 +1111,13 @@ fn hidden_non_pvp_modes_isolate_local_and_live() {
     // Sanity check: the same lineup and overlay DO activate both gap and mine in pvp.
     let pvp = make_overlay();
     let raw_view = serde_json::to_string(&view).unwrap();
-    let local = pvp.local(&view, &raw_view, &c, &expected).unwrap();
+    let adjusted = pvp.local(&view, &raw_view, &c, &expected).unwrap();
     if radar_model_sys::is_stub() {
-        assert_eq!(local, raw_view);
-        assert_eq!(pvp.gap.get(), 0.);
+        assert_eq!(adjusted, raw_view);
+        assert_eq!(pvp.gap.get(), 0.0);
         assert!(pvp.mine.get().is_none());
-        // Give the mode switch a prior value to clear without asking for a model.
-        pvp.gap.set(0.1);
-        pvp.mine.set(Some(0.4));
     } else {
-        assert_ne!(local, raw_view);
+        assert_ne!(adjusted, raw_view);
         assert!(pvp.gap.get() != 0. && pvp.mine.get().is_some());
     }
 
@@ -1203,4 +1146,80 @@ fn hidden_non_pvp_modes_isolate_local_and_live() {
     assert_eq!(pvp.live(line, "raw-after-clear".into()).0, "raw-after-clear");
     assert!(pvp.aboard.get().is_none());
     assert!(pvp.carried.get().is_none());
+}
+
+#[test]
+fn p20_display_card_does_not_affect_hidden_overlay() {
+    if radar_core::p13::is_stub() || radar_core::p20::is_stub() {
+        return;
+    }
+    use radar_core::{arena, fetch, p20};
+    let c = Catalog::load(None);
+    let exp: ExpectedMap = [("3761190608".to_string(), Expected { damage: 60_000.0, frags: 0.8, win_rate: 50.0 })].into();
+    let arena: arena::Arena = serde_json::from_value(json!({
+        "matchGroup": "pvp",
+        "playersPerTeam": 12,
+        "mapName": "spaces/16_OC_bees_to_honey",
+        "dateTime": "27.12.2026 12:00:00",
+        "vehicles": [
+            {"id": 1, "name": "Me", "relation": 0, "shipId": 3761190608u64},
+            {"id": 2, "name": "Ally1", "relation": 1, "shipId": 3761190608u64},
+            {"id": 3, "name": "Enemy0", "relation": 2, "shipId": 3761190608u64},
+            {"id": 4, "name": "Enemy1", "relation": 2, "shipId": 3761190608u64}
+        ]
+    }))
+    .unwrap();
+    let mk_ready = |name: &str, id: &str| fetch::RawPlayer {
+        account_id: Some(id.into()),
+        status: Status::Ready,
+        overall: fetch::Combat { battles: 1000, wins: 560, damage: 70_000_000, frags: 1000, survived: 450 },
+        solo: fetch::Combat { battles: 500, wins: 280, ..Default::default() },
+        ships: HashMap::from([("3761190608".to_string(), fetch::Combat { battles: 80, wins: 48, damage: 5_600_000, frags: 90, survived: 40 })]),
+        ..fetch::RawPlayer::new(name)
+    };
+    let mut raws = vec![
+        mk_ready("Me", "100"),
+        mk_ready("Ally1", "101"),
+        mk_ready("Enemy0", "112"),
+        mk_ready("Enemy1", "113"),
+    ];
+    raws[2].status = Status::Hidden;
+    raws[2].overall = Default::default();
+    raws[2].solo = Default::default();
+    raws[2].ships.clear();
+
+    let mut view_p20 = battle::build(&arena, Region::Asia, raws, &c, &exp);
+    view_p20.win.margin = Some(0.5);
+    assert!(view_p20.allies.players.iter().all(|p| p.p20.is_some()));
+    assert!(view_p20.enemies.players[0].p20.is_none());
+    assert!(view_p20.enemies.players[1].p20.is_some());
+
+    let mut view_none = view_p20.clone();
+    let mut view_flipped = view_p20.clone();
+    for p in view_none.allies.players.iter_mut().chain(&mut view_none.enemies.players) {
+        p.p20 = None;
+    }
+    for p in &mut view_flipped.allies.players {
+        p.p20 = Some(p20::Card { band: 0, display: 100 });
+    }
+    view_flipped.enemies.players[1].p20 = Some(p20::Card { band: 6, display: 3500 });
+
+    let run = |v: &BattleView| {
+        let strong = seen::Seen {
+            n: 20,
+            pct: 0.04,
+            last: "20261220_010000".into(),
+            facts: vec![seen::Fact { ship: 3761190608, win: true, damage: Some(200_000.0), place: 0.04, xpr: 2.0, life: 1.0 }; 20],
+            pr: None,
+        };
+        let overlay = Overlay::new(None, HashMap::from([(112i64, strong)]), "16_OC_bees_to_honey");
+        let raw = serde_json::to_string(v).unwrap();
+        let out: Value = serde_json::from_str(&overlay.local(v, &raw, &c, &exp).unwrap()).unwrap();
+        assert!(out["enemies"]["players"][0]["estimate"]["pr"].is_number(), "{out}");
+        assert!(out["win"]["margin"].is_number(), "{out}");
+        (out["win"].clone(), out["enemies"]["players"][0]["estimate"].clone())
+    };
+    let base = run(&view_p20);
+    assert_eq!(run(&view_none), base);
+    assert_eq!(run(&view_flipped), base);
 }

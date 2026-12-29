@@ -136,18 +136,8 @@ impl Backup {
             bail!("这个位置写不了");
         }
         let mut names: Vec<String> = [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].map(String::from).into();
-        names.extend(
-            std::fs::read_dir(&self.data)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| account(n).is_some()),
-        );
-        let mut logs = Vec::new();
-        walk(&self.data.join(LOGS), LOGS, &mut logs);
-        logs.retain(|n| is_log(n));
+        names.extend(export_files(&self.data, "", |n| account(n).is_some()).context("无法列出数据目录，未导出备份")?);
+        let mut logs = export_logs(&self.data).context("无法列出对局日志目录，未导出备份")?;
         // Prefer `.pack` over `.jsonl` if both exist transiently during `Settler::pack`.
         logs.sort();
         let mut seen_stems = HashSet::new();
@@ -582,6 +572,34 @@ fn ids(rows: &[u8]) -> impl Iterator<Item = String> + '_ {
     rows.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()?.get("id")?.as_str().map(str::to_owned))
 }
 
+/// Only direct children can match account() or is_log(). Never publish a partial
+/// archive over a previous backup if listing the directory fails, even mid-scan.
+fn export_files(dir: &Path, prefix: &str, wanted: impl Fn(&str) -> bool) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // Both sets of accepted names are ASCII.
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let name = format!("{prefix}{name}");
+        if wanted(&name) && entry.file_type()?.is_file() {
+            files.push(name);
+        }
+    }
+    Ok(files)
+}
+
+fn export_logs(data: &Path) -> std::io::Result<Vec<String>> {
+    let dir = data.join(LOGS);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+        // As before, never follow a link or junction to a different directory.
+        Ok(meta) if meta.is_dir() => export_files(&dir, &format!("{LOGS}/"), is_log),
+        Ok(meta) if meta.is_file() => Err(ErrorKind::NotADirectory.into()),
+        Ok(_) => Ok(Vec::new()),
+    }
+}
+
 /// Every regular file in `dir` and below as `prefix/…/name`, the way a zip names it; links and junctions are skipped.
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     if !radar_core::own::dir(dir) {
@@ -675,6 +693,46 @@ fn safe_export_zip(zip: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_keeps_the_previous_zip_when_a_directory_cannot_be_listed() {
+        let (data, mut backup) = folder("scan-error", &[(NOTES, "{}")]);
+        let zip = data.join("previous.zip");
+        // A missing log folder is normal before the first battle.
+        backup.export(&zip, AT).unwrap();
+        let previous = std::fs::read(&zip).unwrap();
+        std::fs::write(data.join(NOTES), r#"{"custom":["test"]}"#).unwrap();
+        std::fs::write(data.join(LOGS), "not a directory").unwrap();
+        assert!(run(&backup, false, &zip)["error"].is_string());
+        assert_eq!(std::fs::read(&zip).unwrap(), previous);
+        backup.data = data.join("missing");
+        assert!(run(&backup, false, &zip)["error"].is_string());
+        assert_eq!(std::fs::read(&zip).unwrap(), previous);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_refuses_an_unreadable_data_or_log_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (data, backup) = folder("scan-denied", &[("live-log/20261216_120000.jsonl", "one"), ("personal-123.json", "{}")]);
+        let zip = data.join("previous.zip");
+        backup.export(&zip, AT).unwrap();
+        let previous = std::fs::read(&zip).unwrap();
+        for dir in [data.join(LOGS), data.clone()] {
+            let old = std::fs::metadata(&dir).unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+            // A privileged test runner can still list the directory.
+            let denied = std::fs::read_dir(&dir).is_err();
+            let result = backup.export(&zip, AT);
+            std::fs::set_permissions(&dir, old).unwrap();
+            if denied {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&zip).unwrap(), previous);
+            }
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     fn suffixed(path: &Path, suffix: &str) -> PathBuf {
         let mut name = path.as_os_str().to_owned();

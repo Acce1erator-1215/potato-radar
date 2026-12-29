@@ -142,6 +142,8 @@ pub struct Awards {
     pub peak: Option<f64>,
     /// A Lesta battle: three kinds of awards at most, so the moments stay on the page.
     pub partial: bool,
+    pub personal_support: bool,
+    pub summary: Option<radar_core::awards::Summary>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]

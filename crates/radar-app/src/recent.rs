@@ -80,6 +80,7 @@ impl BattleMode {
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Answer {
+    pub history_revision: u64,
     pub summary: Summary,
     /// Per-mode summaries keyed by `"pvp"`, `"ranked"`, `"clan"`; omitted by older backends.
     pub summaries: BTreeMap<String, Summary>,
@@ -218,6 +219,9 @@ pub struct Brief {
     pub draw: bool,
     /// A logged battle /recent does not have and whose end is not known yet (`hist_rows`): neither 胜 nor 负.
     pub unsettled: bool,
+    /// Only the personal result was recovered, so rank and team figures are unknown.
+    #[serde(skip)]
+    pub recovered: bool,
     pub map: String,
     pub damage: f64,
     pub kills: u32,
@@ -249,6 +253,7 @@ pub struct Brief {
     pub dr: Option<f64>,
     pub room: Option<TierRoom>,
     pub spared: Option<BlameSpared>,
+    pub support: Option<radar_core::support::Support>,
     /// 执行 of a clan battle, in `Answer::battles` only; `None` = not known, or an older `/recent`.
     pub mistakes: Option<radar_core::recent::Mistakes>,
 }

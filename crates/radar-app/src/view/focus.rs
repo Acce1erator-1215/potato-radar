@@ -4,6 +4,9 @@ use super::*;
 /// 重点, 阵容 or 数据 of `b`.
 pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, mut y: f32) -> f32 {
     let clan = b.mode == "clan" || m.brief.as_ref().is_some_and(|b| b.mode == "clan");
+    if let (Tab::Focus, Some(r)) = (v.tab, m.recovery.as_ref()) {
+        y = history::recovered(pen, r, y);
+    }
     if let (Tab::Focus, Some(brief)) = (v.tab, m.brief.as_ref().filter(|_| clan && m.past.is_some())) {
         y = history::title(pen, brief, true, d, y);
         y = history::clan_facts(pen, brief, v, y);
@@ -13,7 +16,7 @@ pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, 
         y = failed(pen, b, y, d.playback.is_none());
     }
     if v.tab == Tab::Focus && m.past.is_none() && !m.ended && !b.waits("stats") {
-        y = why::card(pen, m, b, v, y);
+        y = why::card(pen, m, b, v, d.playback.is_some(), y);
     }
     if v.tab == Tab::Focus
         && let Some(bd) = breakdown(m, b, v.prefs.zh)
@@ -56,10 +59,19 @@ pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, 
         }
         _ => {
             y = turns(pen, m, b, y);
-            let (threats, soft) = threats_and_soft(b);
-            for (title, players, tip) in [("硬茬", threats, "careful"), ("突破口", soft, "easy")] {
-                let rows: Vec<_> = players.iter().map(|p| (p.ship_name(v.prefs.zh), kind_zh(&p.ship.kind), vec![(p.key_figure(), INK)])).collect();
-                y = pen.list(y, title, "", tip, 20.0, &rows);
+            let Some(opening) = opening::Opening::current(m, b) else {
+                return if b.imported { y } else { note(pen, y, "查水表中", true) };
+            };
+            let (hard_tip, soft_tip) = if m.random() { ("opening", "opening_soft") } else { ("careful", "easy") };
+            let (hard, watch) = opening.visible(4);
+            for (title, players, tip) in [("硬茬", hard, hard_tip), ("留意", watch, "watch"), ("突破口", opening.soft.as_slice(), soft_tip)] {
+                if players.is_empty() && title == "留意" { continue; }
+                let rows: Vec<_> = players.iter().map(|p| (p.ship_name(v.prefs.zh), kind_zh(&p.ship.kind), vec![(opening.figure(p, false), INK)])).collect();
+                if m.random() && players.is_empty() && title == "硬茬" {
+                    y = pen.heading(y, title, "暂无符合条件的目标");
+                } else {
+                    y = pen.list(y, title, "", tip, 20.0, &rows);
+                }
             }
         }
     }
@@ -77,7 +89,7 @@ fn track(pen: &mut Pen, m: &Model, v: &View, account: i64, r: Rect) {
 
 /// How many players' stats could not be read, and 重试 once nobody is being looked up any more.
 fn failed(pen: &mut Pen, b: &Battle, mut y: f32, retry: bool) -> f32 {
-    let failed: Vec<_> = b.everyone().filter(|p| p.status == "unavailable").collect();
+    let failed: Vec<_> = b.shown_players().filter(|p| p.status == "unavailable").collect();
     if failed.is_empty() {
         return y;
     }

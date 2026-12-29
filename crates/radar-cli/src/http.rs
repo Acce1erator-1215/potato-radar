@@ -420,7 +420,7 @@ fn handle_one<H, I, L>(
 ) -> Next
 where
     H: Fn(&str) -> Option<String> + Send + Sync + 'static,
-    I: Fn() + Send,
+    I: Fn(Option<i64>) + Send,
     L: Fn(&str, &str) -> Option<Job> + Send,
 {
     let Some(stream) = conn.as_mut() else { return Next::Done };
@@ -505,11 +505,24 @@ where
                 ctx.state.lock().unwrap().refresh = true;
                 "202 Accepted"
             }
-            ("/import", true) => {
-                (ctx.import.lock().unwrap())();
-                "202 Accepted"
+            (path, _) if path == "/import" || path.starts_with("/import?") => {
+                let days = match path {
+                    "/import" => Some(None),
+                    "/import?days=7" => Some(Some(7)),
+                    "/import?days=30" => Some(Some(30)),
+                    "/import?days=90" => Some(Some(90)),
+                    _ => None,
+                };
+                if !trusted {
+                    "403 Forbidden"
+                } else if let Some(days) = days {
+                    (ctx.import.lock().unwrap())(days);
+                    "202 Accepted"
+                } else {
+                    "400 Bad Request"
+                }
             }
-            ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7" | "/feedback" | FEEDBACK_REPLIES_READ | "/explain" | LAYOUT, false) => "403 Forbidden",
+            ("/refresh" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7" | "/feedback" | FEEDBACK_REPLIES_READ | "/explain" | LAYOUT, false) => "403 Forbidden",
             _ => "404 Not Found",
         };
         let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
@@ -663,7 +676,7 @@ pub(crate) fn http(
     listener: TcpListener,
     state: &Mutex<Served>,
     history: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
-    import: impl Fn() + Send,
+    import: impl Fn(Option<i64>) + Send,
     long: impl Fn(&str, &str) -> Option<Job> + Send,
 ) {
     let server_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -767,7 +780,7 @@ mod tests {
         let at = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(Served { battle: Some("first".into()), ..Default::default() }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
         let ask = |tag: &str| {
             let mut conn = std::net::TcpStream::connect(at).unwrap();
             conn.write_all(format!("GET /battle HTTP/1.1\r\nIf-None-Match: {tag}\r\n\r\n").as_bytes()).unwrap();
@@ -789,7 +802,7 @@ mod tests {
     fn the_layout_page_gets_its_guide_pictures() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), |_, _| None));
         let get = |path: &str| {
             let mut conn = std::net::TcpStream::connect(at).unwrap();
             conn.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
@@ -820,7 +833,8 @@ mod tests {
     fn every_text_of_the_layout_page_is_worded() {
         let han = |s: &str| s.chars().any(|c| c >= '\u{2e80}' && c != '\u{3000}' && c != '·' && c != '🔓' && c != '–' && c != '÷' && c != '…');
         let src = LAYOUT_PAGE.replace("\r\n", "\n"); // a checkout with autocrlf has CRLF
-        let (page, script) = src.split_once("<script>").unwrap();
+        // The small theme bootstrap runs before the stylesheet. The page script follows the markup.
+        let (page, script) = src.rsplit_once("<script>").unwrap();
         let (head, rest) = script.split_once("const WORDS = {").unwrap();
         let (words, code) = rest.split_once("\n};\n").unwrap();
         let keys: std::collections::HashSet<&str> =
@@ -884,16 +898,22 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let (kick, kicked) = std::sync::mpsc::channel();
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, move || kick.send(()).unwrap(), |_, _| None));
-        let post = |origin: &str| {
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, move |days| kick.send(days).unwrap(), |_, _| None));
+        let post = |origin: &str, query: &str| {
             let mut conn = std::net::TcpStream::connect(at).unwrap();
-            conn.write_all(format!("POST /import HTTP/1.1\r\n{origin}{KEY_HEADER}: {}\r\n\r\n", key()).as_bytes()).unwrap();
+            conn.write_all(format!("POST /import{query} HTTP/1.1\r\n{origin}{KEY_HEADER}: {}\r\n\r\n", key()).as_bytes()).unwrap();
             let mut reply = String::new();
             conn.read_to_string(&mut reply).unwrap();
             reply[9..12].to_string()
         };
-        assert_eq!((post("Origin: https://evil.example\r\n"), kicked.try_recv().is_ok()), ("403".into(), false));
-        assert_eq!((post("Origin: http://tauri.localhost\r\n"), kicked.try_recv().is_ok()), ("202".into(), true));
+        assert_eq!((post("Origin: https://evil.example\r\n", "?days=7"), kicked.try_recv().is_ok()), ("403".into(), false));
+        let origin = "Origin: http://tauri.localhost\r\n";
+        for (query, expected) in [("", None), ("?days=7", Some(7)), ("?days=30", Some(30)), ("?days=90", Some(90))] {
+            assert_eq!((post(origin, query), kicked.try_recv()), ("202".into(), Ok(expected)));
+        }
+        for query in ["?days=0", "?days=91", "?days=7&days=30", "?from=bad"] {
+            assert_eq!((post(origin, query), kicked.try_recv().is_ok()), ("400".into(), false));
+        }
     }
 
     #[test]
@@ -911,7 +931,7 @@ mod tests {
                 })
             })
         };
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), long));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), long));
         let send = |origin: &str, pieces: &[&[u8]]| {
             let body: Vec<u8> = pieces.concat();
             let mut conn = std::net::TcpStream::connect(at).unwrap();
@@ -944,7 +964,7 @@ mod tests {
             let said = format!("{{\"saved\": {body}}}");
             (path == LAYOUT).then(|| -> Job { Box::new(move || said) })
         };
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |p| (p == LAYOUT).then(|| "{\"ape\":true}".into()), || (), long));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |p| (p == LAYOUT).then(|| "{\"ape\":true}".into()), |_| (), long));
         let ask = |head: String| {
             let mut conn = std::net::TcpStream::connect(at).unwrap();
             conn.write_all(head.as_bytes()).unwrap();
@@ -976,7 +996,7 @@ mod tests {
     fn a_connection_that_asks_nothing_does_not_hold_up_the_others() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), |_, _| None));
         let _idle = std::net::TcpStream::connect(at).unwrap();
         let mut conn = std::net::TcpStream::connect(at).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -997,7 +1017,7 @@ mod tests {
                 listener,
                 &Mutex::new(Served::default()),
                 |p| p.starts_with("/recent").then(|| "{\"account\":42}".into()),
-                || (),
+                |_| (),
                 move |path, body| {
                     (path == LAYOUT).then(|| {
                         *seen.lock().unwrap() = Some(body.to_string());
@@ -1053,7 +1073,7 @@ mod tests {
                 listener,
                 &Mutex::new(Served::default()),
                 |_| None,
-                || (),
+                |_| (),
                 |path, _| (path == "/feedback").then(|| Box::new(|| r#"{"id":"F20261218-01020304"}"#.into()) as Job),
             )
         });
@@ -1086,7 +1106,7 @@ mod tests {
         radar_core::relay::set_latest_for_test(None);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), |_, _| None));
         let get_latest = || {
             let mut conn = std::net::TcpStream::connect(at).unwrap();
             conn.write_all(b"GET /latest HTTP/1.1\r\n\r\n").unwrap();
@@ -1143,7 +1163,7 @@ mod tests {
         radar_core::relay::set_latest_for_test(None);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), |_, _| None));
 
         let (head, body) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
@@ -1178,7 +1198,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, poll_body) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         let poll: serde_json::Value = serde_json::from_str(&poll_body).unwrap();
@@ -1205,7 +1225,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, first_body) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
@@ -1234,7 +1254,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, first_body) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         let cursor = serde_json::from_str::<serde_json::Value>(&first_body).unwrap()["cursor"].as_str().unwrap().to_string();
@@ -1266,7 +1286,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, first_body) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         let cursor = serde_json::from_str::<serde_json::Value>(&first_body).unwrap()["cursor"].as_str().unwrap().to_string();
@@ -1294,7 +1314,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, b1) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         let c1 = serde_json::from_str::<serde_json::Value>(&b1).unwrap()["cursor"].as_str().unwrap().to_string();
@@ -1325,7 +1345,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, good_body) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
         let good_cursor = serde_json::from_str::<serde_json::Value>(&good_body).unwrap()["cursor"].as_str().unwrap().to_string();
@@ -1356,7 +1376,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         // First /battle gets ETag.
         let (h1, b1) = http_get(at, "/battle", "Host: 127.0.0.1\r\n");
@@ -1394,7 +1414,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (bad_head, bad_body) = http_get(at, "/poll", "Host: evil.example:5174\r\n");
         assert!(bad_head.starts_with("HTTP/1.1 403 Forbidden"), "{bad_head}");
@@ -1449,7 +1469,7 @@ mod tests {
                     }
                     None
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1503,7 +1523,7 @@ mod tests {
                     }
                     None
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1545,7 +1565,7 @@ mod tests {
                     }
                     None
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1592,7 +1612,7 @@ mod tests {
                     }
                     None
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1656,7 +1676,7 @@ mod tests {
                     }
                     None
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1694,7 +1714,7 @@ mod tests {
                     "/recent?account=2001" => Some(r#"{"recent":2001}"#.into()),
                     _ => None,
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1721,7 +1741,7 @@ mod tests {
                     called_c.store(true, std::sync::atomic::Ordering::SeqCst);
                     Some("{}".into())
                 },
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -1744,7 +1764,7 @@ mod tests {
         let state_c = state.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &state_c, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &state_c, |_| None, |_| (), |_, _| None));
 
         // 1) Initial /poll -> reset=true, joint=null
         let (h1, b1) = http_get(at, "/poll", "Host: 127.0.0.1\r\n");
@@ -1761,6 +1781,18 @@ mod tests {
             s.joint.active = true;
             s.joint.p = Some(0.67);
             s.joint.damage_est = vec![(101, 25000)];
+            s.joint.battle = Some("20261227_110000".into());
+            s.joint.viewer = Some(101);
+            s.joint.seats = (101..125).collect();
+            let players: Vec<_> = s.joint.seats.iter().map(|&a| serde_json::json!({
+                "account":a, "ship":1000+a, "ally":a<113,
+                "cumulative":{"score":58.81,"at":5,"quality":"checked"},
+                "engagement":{"state":"active","score":47.06,"at":5,"round_id":1,"start":3,
+                              "last_contact":5,"quality":"checked"}
+            })).collect();
+            s.joint.combat = Some(Arc::new(serde_json::from_value(serde_json::json!({
+                "sequence":6,"second":5,"opening":vec![3.2;24],"players":players
+            })).unwrap()));
         }
         let (h2, b2) = http_get(at, "/poll", &format!("Host: 127.0.0.1\r\nX-Radar-Cursor: {cursor1}\r\n"));
         assert!(h2.starts_with("HTTP/1.1 200"));
@@ -1770,6 +1802,13 @@ mod tests {
         assert_eq!(v2["joint"]["rev"], 1);
         assert_eq!(v2["joint"]["p"], 0.67);
         assert_eq!(v2["joint"]["damage_est"], serde_json::json!([[101, 25000]]));
+        assert_eq!(v2["joint"]["viewer"], 101);
+        assert_eq!(v2["joint"]["battle"], "20261227_110000");
+        let scores: radar_joint::combat::Snapshot = serde_json::from_value(v2["joint"]["combat"].clone()).unwrap();
+        assert!(scores.valid());
+        assert_eq!(scores.players[0].cumulative.score, Some(58.81));
+        assert_eq!(scores.players[0].engagement.score, Some(47.06));
+        assert_eq!(scores.opening.unwrap()[0], Some(3.2));
 
         // 3) Same cursor2 -> joint is null when nothing changed
         let cursor2 = v2["cursor"].as_str().unwrap().to_string();
@@ -1817,7 +1856,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let mut conn = TcpStream::connect(at).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1870,7 +1909,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let (_, s1) = http_get(at, "/swings", "Host: 127.0.0.1\r\n");
         let cached1 = state.lock().unwrap().swings_cache.as_ref().unwrap().1.clone();
@@ -1922,7 +1961,7 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
-        std::thread::spawn(move || http(listener, &shared, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &shared, |_| None, |_| (), |_, _| None));
 
         let mut idle = TcpStream::connect(at).unwrap();
         idle.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1990,7 +2029,7 @@ mod tests {
         let state = Mutex::new(Served { generation: 1, battle: Some(r#"{"v":1}"#.into()), ..Default::default() });
         let meta = Mutex::new(BattleMeta { version: 1, previous: None });
         let history = Arc::new(|_: &str| None::<String>);
-        let import = Mutex::new(|| ());
+        let import = Mutex::new(|_| ());
         let long = Mutex::new(|_: &str, _: &str| None::<Job>);
         let (history_tx, _history_rx) = std::sync::mpsc::sync_channel::<SlowGet>(1);
         let (recent_tx, _recent_rx) = std::sync::mpsc::sync_channel::<SlowGet>(1);
@@ -2087,7 +2126,7 @@ mod tests {
         let state = Mutex::new(Served::default());
         let meta = Mutex::new(BattleMeta { version: 1, previous: None });
         let history = Arc::new(|_: &str| None::<String>);
-        let import = Mutex::new(|| ());
+        let import = Mutex::new(|_| ());
         let long_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let long_called_c = long_called.clone();
         let long = Mutex::new(move |path: &str, data: &str| -> Option<Job> {
@@ -2159,7 +2198,7 @@ mod tests {
         let state = Arc::new(Mutex::new(Served::default()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &state, |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &state, |_| None, |_| (), |_, _| None));
 
         let (head, body) = http_get(at, "/model-status", "Host: 127.0.0.1\r\n");
         assert!(head.starts_with("HTTP/1.1 200"));
@@ -2191,7 +2230,7 @@ mod tests {
     fn audit_pr9_3_a_dripping_head_is_cut_off() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), |_, _| None));
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), |_, _| None));
         let mut slow = TcpStream::connect(at).unwrap();
         slow.write_all(b"GET /model-status HTTP/1.1\r\nX: ").unwrap();
         std::thread::spawn(move || {
@@ -2219,7 +2258,7 @@ mod tests {
                 listener,
                 &Mutex::new(Served::default()),
                 |_| None,
-                || (),
+                |_| (),
                 move |path, body| {
                     seen.lock().unwrap().push(format!("{path}:{body}"));
                     Some(Box::new(|| r#"{"ok":true}"#.to_string()) as Job)
@@ -2261,7 +2300,7 @@ mod tests {
                 listener,
                 &Mutex::new(Served::default()),
                 move |path| (path == FEEDBACK_REPLIES).then(|| payload.to_string()),
-                || (),
+                |_| (),
                 |_, _| None,
             )
         });
@@ -2289,7 +2328,7 @@ mod tests {
                 listener,
                 &Mutex::new(Served::default()),
                 move |path| (path == LAYOUT).then(|| stored_get.lock().unwrap().clone()).flatten(),
-                || (),
+                |_| (),
                 move |path, body| {
                     let expected = layout_post_if_match(path)?;
                     seen_post.lock().unwrap().push((expected.map(str::to_owned), body.to_string()));

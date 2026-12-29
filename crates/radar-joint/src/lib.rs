@@ -6,10 +6,12 @@ pub use radar_model_sys::{
 };
 use std::sync::Arc;
 
+pub mod combat;
+pub mod lineup;
 pub mod live_damage;
 pub mod story;
 
-pub const VERSION: u32 = 0x52335504;
+pub const VERSION: u32 = 0x52335506;
 pub const PORTABLE_LIB_ID: &str = "public-stub";
 
 pub fn warm_up() -> bool {
@@ -32,6 +34,13 @@ impl Session {
     }
 
     pub fn push(&mut self, _seq: u64, _packet: String) -> Option<(Update, Option<DamageSnapshot>)> {
+        None
+    }
+
+    pub fn lineup(&mut self, _seq: u64, _packet: &[u8]) -> Option<lineup::Lineup> {
+        None
+    }
+    pub fn combat(&mut self, _seq: u64, _second: i32) -> Option<combat::Snapshot> {
         None
     }
 

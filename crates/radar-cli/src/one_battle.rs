@@ -1,5 +1,6 @@
 //! One battle of `serve`, from the lineup to the end of its live feed.
 mod hidden;
+mod ship_modes;
 use crate::capture::{self, Capture};
 use crate::cw;
 use crate::feed::{LiveFeed, Plans, Poll};
@@ -232,8 +233,9 @@ impl Urgent {
                 }
                 self.filled.swap_remove(at);
                 aged.retain(|(idx, _)| *idx != i);
-                // B4: fields supplied only by the urgent answer (karma, deep, clan, base_xp) must not leak onto the row's own lookup.
-                (players[i].karma, players[i].deep, players[i].clan, players[i].base_xp) = (None, None, None, None);
+                // B4: fields supplied only by the urgent answer (karma, deep, base_xp) must not leak onto the row's own lookup;
+                // replay-sourced clan stays on the row.
+                (players[i].karma, players[i].deep, players[i].base_xp) = (None, None, None);
             }
         }
         players[i].apply(update);
@@ -384,6 +386,9 @@ where
     // the lookup's ticket and the players the cache wants pulled with it (`Answer::pulls`), for once this battle has all its own
     let pulls = Arc::new(Mutex::new(None::<(String, Vec<u64>)>));
     let pending_self_prior = Arc::new(std::sync::OnceLock::new());
+    let want_modes = matches!(arena.match_group.as_deref(), None | Some("" | "pvp"));
+    let local_modes = if want_modes { cache::cached_ship_modes(&data.join("ship_modes.json")) } else { HashMap::new() };
+    let modes = Arc::new(Mutex::new(ship_modes::Snapshot::new(local_modes)));
     let mut own_seats = arena.vehicles.iter().enumerate().filter(|(_, v)| v.relation == 0);
     let me_idx = own_seats.next().filter(|_| own_seats.next().is_none()).map(|(i, _)| i);
     let mut self_stats_confirmed = false;
@@ -392,7 +397,6 @@ where
             relay_buckets(region, cw, &plan.players)
                 .into_iter()
                 .map(|(target, ids)| {
-                    let clans = if opts.mode == plan_a::Mode::Full { ids.clone() } else { Vec::new() };
                     let most_tasks = if target == region { relay::MOST_TASKS } else { 0 };
                     let (heard_tx, heard) = tokio::sync::oneshot::channel();
                     let r = r.clone();
@@ -400,8 +404,12 @@ where
                     let pov = recording_account.filter(|seat| target == region && ids.contains(&seat.id));
                     let pulls = pulls.clone();
                     let slot = pending_self_prior.clone();
+                    let modes = modes.clone();
                     let job = tokio::spawn(async move {
-                        let mut answer = r.lookup_heard(target, ids, clans, Vec::new(), most_tasks, Some(heard_tx), pov).await;
+                        let mut answer = r.lookup_heard(target, ids, Vec::new(), Vec::new(), most_tasks, Some(heard_tx), pov, want_modes).await;
+                        if let Some(a) = answer.as_mut().filter(|_| want_modes) {
+                            modes.lock().unwrap().receive(target, a);
+                        }
                         if let Some((seat, prior)) = pov.zip(answer.as_mut().and_then(|a| a.self_prior.take())) {
                             let _ = slot.set((seat, prior));
                         }
@@ -447,15 +455,24 @@ where
         }
         view
     };
+    // Mode totals, like the hidden overlay, belong to the local UI only. Keep the original view for
+    // the logs, predictors and upload. A late cache response is picked up by the next refresh.
+    let display = |view: &battle::BattleView, raw: &str, catalog: &ships::Catalog, expected: &expected::ExpectedMap| -> Result<String> {
+        let with_modes = modes.lock().unwrap().display(view);
+        if let Some(ui) = with_modes {
+            return hidden.local(&ui, &serde_json::to_string(&ui)?, catalog, expected);
+        }
+        hidden.local(view, raw, catalog, expected)
+    };
     let publish = |view: &battle::BattleView, catalog: &ships::Catalog, expected: &expected::ExpectedMap| -> Result<String> {
         let battle = serde_json::to_string(view)?;
-        let display = hidden.local(view, &battle, catalog, expected)?;
+        let display = display(view, &battle, catalog, expected)?;
         state.lock().unwrap().battle = Some(display);
         Ok(battle)
     };
     let initial = plan.clone().marked();
     let lineup = first(&initial.players, &catalog, &expected);
-    let battle = hidden.local(&lineup, &serde_json::to_string(&lineup)?, &catalog, &expected)?;
+    let battle = display(&lineup, &serde_json::to_string(&lineup)?, &catalog, &expected)?;
     {
         let mut current = state.lock().unwrap();
         let generation = current.generation.wrapping_add(1);
@@ -475,6 +492,8 @@ where
     let mut answers = Vec::new();
     if let (Some(r), Some(deadline)) = (stats_relay, hedge_deadline) {
         if !relay_slots.is_empty() {
+            #[cfg(test)]
+            let deadline = tests::FIXTURE_DEADLINE.try_with(|end| *end).unwrap_or(deadline);
             let (got, timed_out) = wait_for_slots(&mut relay_slots, asked_at, deadline).await;
             answers = got;
             if !answers.is_empty() {
@@ -500,8 +519,12 @@ where
         }
     }
     let mut changed = false;
-    for (i, row) in shared.shown {
+    for (i, mut row) in shared.shown {
         if plan.need_stats[i] {
+            let prev_clan = plan.players[i].clan.take();
+            if row.clan.is_none() {
+                row.clan = prev_clan;
+            }
             (plan.players[i], plan.need_stats[i]) = (row, false);
             changed = true;
         }
@@ -517,9 +540,8 @@ where
         let p = &fetch_plan.players[*i];
         let need_karma = opts.karma && p.status == fetch::Status::Ready && p.karma.is_none();
         let need_deep = opts.mode == plan_a::Mode::Full && matches!(p.status, fetch::Status::Ready | fetch::Status::Hidden) && p.deep.is_none();
-        let need_clan = opts.mode == plan_a::Mode::Full && matches!(p.status, fetch::Status::Ready | fetch::Status::Hidden) && p.clan.is_none();
         let need_yuyuko = opts.yuyuko && fetch_plan.need_extras[*i];
-        let need_extras = p.account_id.is_some() && (need_karma || need_deep || need_clan || need_yuyuko);
+        let need_extras = p.account_id.is_some() && (need_karma || need_deep || need_yuyuko);
         fetch_plan.need_extras[*i] = need_extras;
         plan.need_extras[*i] = need_extras;
         // as good as a lookup, also over a row of the local cache: kept as one (`keep`), and not refreshed
@@ -730,9 +752,8 @@ where
                         let p = &fallback_plan.players[i];
                         let need_karma = opts.karma && p.status == fetch::Status::Ready && p.karma.is_none();
                         let need_deep = opts.mode == plan_a::Mode::Full && matches!(p.status, fetch::Status::Ready | fetch::Status::Hidden) && p.deep.is_none();
-                        let need_clan = opts.mode == plan_a::Mode::Full && matches!(p.status, fetch::Status::Ready | fetch::Status::Hidden) && p.clan.is_none();
                         let need_yuyuko = opts.yuyuko && fallback_plan.need_extras[i];
-                        let need_extras = p.account_id.is_some() && (need_karma || need_deep || need_clan || need_yuyuko);
+                        let need_extras = p.account_id.is_some() && (need_karma || need_deep || need_yuyuko);
                         fallback_plan.need_extras[i] = need_extras;
                         if need_extras {
                             if !players[i].waits("extras") {
@@ -954,6 +975,9 @@ where
     let mut cn_retry = CnRosterRetry::default();
     let mut fetching = true; // something was on its way at the last look
     let mut clans_pending = false; // decoupled Update::Clan arrivals batched until lookups settle
+    const ROSTER_CLAN_WAIT: Duration = Duration::from_secs(60);
+    let mut roster_clans_applied = roster_ready(&arena, &accounts);
+    let mut lookups_done = false;
     loop {
         let (mut dirty, mut rescore, mut round, was_refreshing) = (false, false, false, refreshing > 0);
         let (mut tables_changed, mut expected_changed, mut full_or_ranked_came, mut clans_flushed, mut full_filled) = (false, false, false, false, false);
@@ -1157,7 +1181,7 @@ where
         }
         if tables_changed { hidden.tables_changed(); }
         maybe_activate_self_prior(&pending_self_prior, &hidden.self_prior, &players, me_idx, self_stats_confirmed);
-        let late = hidden.late();
+        let late = hidden.late() || (want_modes && modes.lock().unwrap().changed);
         if dirty || late {
             let mut view = render(&players, &win, &catalog, &expected);
             // the win rates exist: rows being asked for again must not send the whole panel back to waiting
@@ -1201,7 +1225,10 @@ where
             eprintln!("缓存刷新完 | {:.1}s", secs());
         }
         // shortcut: one roster snapshot misses late recoveries, revisit with the minute-5 fallback policy.
-        if let Some(tx) = full_tx.take_if(|_| rows_settled && clans_settled) {
+        if rows_settled && clans_settled {
+            lookups_done = true;
+        }
+        if let Some(tx) = full_tx.take_if(|_| lookups_done && (roster_clans_applied || feed.is_none() || started.elapsed() >= ROSTER_CLAN_WAIT)) {
             let (clients, players, file, relay) = (clients.clone(), players.clone(), data.join("clans.json"), relay.cloned());
             full_job.spawn(async move { drop(tx.send(full_inputs(&clients, region, &players, opts, file, &fetch::FULL_TRIES, relay).await)) });
         }
@@ -1289,13 +1316,44 @@ where
                 let joint_next = (joint_changed || sunk_changed)
                     .then(|| feed.as_ref().and_then(LiveFeed::joint_display).cloned())
                     .flatten();
-                let mut state = state.lock().unwrap();
-                show_line(&mut state, &mut raw_lines, shown_line, line_str);
-                if frame.is_some() {
-                    state.frames.extend(frame);
-                    state.frames_gen = state.frames_gen.wrapping_add(1);
+                {
+                    let mut state = state.lock().unwrap();
+                    show_line(&mut state, &mut raw_lines, shown_line, line_str);
+                    if frame.is_some() {
+                        state.frames.extend(frame);
+                        state.frames_gen = state.frames_gen.wrapping_add(1);
+                    }
+                    apply_live_joint(&mut state, &hidden, joint_next);
                 }
-                apply_live_joint(&mut state, &hidden, joint_next);
+                if !roster_clans_applied && feed.as_ref().is_some_and(LiveFeed::roster_ready) {
+                    let raw = feed.as_ref().unwrap().roster(&arena.vehicles);
+                    let mut filtered = filter_battle_roster(&arena.vehicles, raw);
+                    if region.is_wg() {
+                        keep_wg_battle_accounts(region, &arena.vehicles, &mut filtered);
+                    } else {
+                        keep_realm_accounts(region, &mut filtered);
+                    }
+                    roster_clans_applied = true;
+                    if apply_roster_clans(&arena, &mut players, &filtered) {
+                        view = render(&players, &win, &catalog, &expected);
+                        view.pending.retain(|what| what != "stats");
+                        let (updated, _) = predict(&view, &session);
+                        win = updated;
+                        view.win = win.clone();
+                        seats = seats_of(&view, &session);
+                        if let Some(feed) = &mut feed {
+                            feed.update(&for_models(&view));
+                        }
+                        battle = publish(&view, &catalog, &expected)?;
+                        if let Some(path) = &log_file {
+                            let live = live_lines(state, &raw_lines, &tail);
+                            match check_log_dir(data, path).and_then(|()| write_log(path, &battle, &seats, &live, &capture.data)) {
+                                Ok(file) => log = Some(file),
+                                Err(e) => eprintln!("留底没更新: {e:#}"),
+                            }
+                        }
+                    }
+                }
             }
             Some(Ok(Poll::Ended)) => {
                 finish(feed.take(), &mut log, &mut tail, false);
@@ -1518,12 +1576,31 @@ async fn wait_for_cache<T>(job: &mut tokio::task::JoinHandle<T>, heard: &mut tok
     }
 }
 
+/// Injects replay-sourced `PlayerClan` onto non-bot seats when present and changed.
+fn apply_roster_clans(arena: &arena::Arena, players: &mut [fetch::RawPlayer], roster: &HashMap<String, Roster>) -> bool {
+    let mut changed = false;
+    for (p, v) in players.iter_mut().zip(&arena.vehicles) {
+        if p.status == fetch::Status::Bot {
+            continue;
+        }
+        let Some(clan) = roster.get(roster_key(&arena.vehicles, v, roster).as_ref()).and_then(Roster::player_clan) else { continue };
+        if p.clan.as_ref() != Some(&clan) {
+            p.clan = Some(clan);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Drops human ids that do not map to `region` (a bot entry of the same name stays); returns how many were dropped.
 fn keep_realm_accounts(region: game::Region, accounts: &mut HashMap<String, Roster>) -> usize {
     let mut dropped = 0;
     for e in accounts.values_mut() {
         if e.human.is_some_and(|id| game::Region::from_account(id) != Some(region)) {
             e.human = None;
+            e.name = None;
+            e.clan_id = None;
+            e.clan_tag = None;
             dropped += 1;
         }
     }
@@ -1553,6 +1630,9 @@ fn keep_wg_battle_accounts(region: game::Region, vehicles: &[arena::Vehicle], ac
     for e in accounts.values_mut() {
         if e.human.is_some_and(|id| !game::Region::from_account(id).is_some_and(game::Region::is_wg)) {
             e.human = None;
+            e.name = None;
+            e.clan_id = None;
+            e.clan_tag = None;
             dropped += 1;
         }
     }
@@ -1857,7 +1937,7 @@ impl CnRosterRetry {
         }
         fetch::Refetch::recovered_by_seat(players, opts, asked, |i, p| {
             let v = arena.vehicles.get(i).filter(|v| v.name == p.name)?;
-            ids.get(roster_key(&arena.vehicles, v, &ids).as_ref())?.human
+            ids.get(roster_key(&arena.vehicles, v, &ids).as_ref())
         })
     }
 }
@@ -2279,7 +2359,7 @@ mod tests {
 
     #[test]
     fn maybe_activate_self_prior_requires_confirmed_matching_hidden_self() {
-        let seat = relay::RecordingSeat { id: 81, class: relay::ShipClass::Bb };
+        let seat = relay::RecordingSeat { id: 599_999_998, class: relay::ShipClass::Bb };
         let make_me = |id: Option<&str>, status: fetch::Status| {
             let mut p = fetch::RawPlayer::new("Me");
             p.account_id = id.map(str::to_owned);
@@ -2290,21 +2370,21 @@ mod tests {
         // 1. Unconfirmed stale Hidden hit must NOT activate self_prior.
         let pending = std::sync::OnceLock::from((seat, 2250));
         let slot = std::sync::OnceLock::new();
-        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Hidden)], Some(0), false);
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("599999998"), fetch::Status::Hidden)], Some(0), false);
         assert!(slot.get().is_none());
 
         // 2. Confirmed Ready (hidden -> public transition) must NOT activate self_prior.
-        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Ready)], Some(0), true);
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("599999998"), fetch::Status::Ready)], Some(0), true);
         assert!(slot.get().is_none());
 
         // 3. Confirmed Hidden with mismatched account id or missing/invalid me_idx must NOT activate.
-        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("82"), fetch::Status::Hidden)], Some(0), true);
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("599999999"), fetch::Status::Hidden)], Some(0), true);
         assert!(slot.get().is_none());
-        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Hidden)], None, true);
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("599999998"), fetch::Status::Hidden)], None, true);
         assert!(slot.get().is_none());
 
         // 4. Confirmed Hidden with unique matching account activates once.
-        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Hidden)], Some(0), true);
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("599999998"), fetch::Status::Hidden)], Some(0), true);
         assert_eq!(slot.get(), Some(&(seat, 2250)));
     }
 
@@ -3583,7 +3663,7 @@ mod tests {
 
     #[test]
     fn roster_ready_requires_non_empty_ids_and_all_non_bot_seats() {
-        let ra = |human: Option<i64>, has_bot: bool| live::replay::RosterAccount { human, has_bot };
+        let ra = |human: Option<i64>, has_bot: bool| live::replay::RosterAccount { human, has_bot, ..Default::default() };
         let all_bots = arena::parse_arena_bytes(
             br#"{"vehicles":[{"id":1,"name":"IDS_BER_TR_1","relation":2,"shipId":1},{"id":2,"name":":Bot:","relation":2,"shipId":1}],"matchGroup":"event","playersPerTeam":12}"#,
         )
@@ -3690,7 +3770,7 @@ mod tests {
         assert_eq!(players[0].account_id.as_deref(), Some("9002"));
         assert!(players[0].karma.is_none());
         assert!(players[0].deep.is_none());
-        assert!(players[0].clan.is_none());
+        assert_eq!(players[0].clan.as_ref(), Some(&clan));
         assert!(players[0].base_xp.is_none());
         assert!(players[0].recent.is_some());
         assert!(aged.is_empty() && urgent.filled.is_empty());
@@ -4236,7 +4316,7 @@ mod tests {
     }
 
     fn ids<const N: usize>(entries: [(String, i64); N]) -> HashMap<String, Roster> {
-        entries.into_iter().map(|(n, id)| (n, Roster { human: (id > 0).then_some(id), has_bot: id <= 0 })).collect()
+        entries.into_iter().map(|(n, id)| (n, Roster { human: (id > 0).then_some(id), has_bot: id <= 0, ..Default::default() })).collect()
     }
 
     fn arena_of(vehicles: &[arena::Vehicle]) -> arena::Arena {
@@ -4448,14 +4528,14 @@ mod tests {
     #[test]
     fn bot_entries_do_not_make_a_roster_stale() {
         let mut vehicles = vec![vehicle("me", 0)];
-        let mut roster = vec![("me".to_string(), Roster { human: Some(2_000_000_910), has_bot: false })];
+        let mut roster = vec![("me".to_string(), Roster { human: Some(2_000_000_910), ..Default::default() })];
         for i in 0..11 {
             let name = format!(":Bot{i}:");
             vehicles.push(vehicle(&name, if i < 5 { 1 } else { 2 }));
-            roster.push((name, Roster { human: None, has_bot: true }));
+            roster.push((name, Roster { has_bot: true, ..Default::default() }));
         }
         let kept = filter_battle_roster(&vehicles, roster.into_iter().collect());
-        assert_eq!(kept.get("me"), Some(&Roster { human: Some(2_000_000_910), has_bot: false }));
+        assert_eq!(kept.get("me"), Some(&Roster { human: Some(2_000_000_910), ..Default::default() }));
         assert_eq!(kept.len(), 12, "bot entries of this battle's seats stay: {kept:?}");
     }
 
@@ -5264,7 +5344,22 @@ mod tests {
         assert!(!relay.resting());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    // Only for tests that start paused and need one specific ordering of the
+    // initial cache exchange. Keep Tokio from auto-advancing while waiting on
+    // loopback. Missing the chosen milestone must fail within a real minute.
+    fn local_cache_phase() -> (impl Fn() + Clone, tokio::task::JoinHandle<()>) {
+        let (release, ready) = std::sync::mpsc::channel();
+        let check = tokio::task::spawn_blocking(move || {
+            ready.recv_timeout(Duration::from_secs(60)).expect("initial cache exchange did not finish");
+        });
+        let resume = move || {
+            tokio::time::resume();
+            release.send(()).expect("initial cache exchange exceeded its real-time limit");
+        };
+        (resume, check)
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn hedge_rest_skips_wait_and_still_uses_late_ticket() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5307,6 +5402,9 @@ mod tests {
         let lookup_replied_s = lookup_replied.clone();
         let upload_done = Arc::new(AtomicBool::new(false));
         let upload_done_s = upload_done.clone();
+        // The signal from the first fetch determines when the reply is late.
+        // Keep the real clock for the subsequent refresh and ticket upload.
+        let (replied, check) = local_cache_phase();
         let srv = tokio::spawn(async move {
             async fn read_http(s: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
                 let mut req = Vec::new();
@@ -5341,6 +5439,7 @@ mod tests {
             let _ = s1.write_all(resp.as_bytes()).await;
             let _ = s1.shutdown().await;
             lookup_replied_s.store(true, Ordering::Release);
+            replied();
 
             // 2. /v1/upload arrives using the late answer's ticket.
             let (mut s2, _) = listener.accept().await.unwrap();
@@ -5441,6 +5540,7 @@ mod tests {
         .unwrap();
 
         let (lookup_path, upload_path, upload_json) = tokio::time::timeout(Duration::from_secs(10), srv).await.expect("upload arrived").unwrap();
+        check.await.unwrap();
         assert!(*lineup_ready_at_fetch.lock().unwrap(), "lineup was not published before own fetches");
         assert_eq!(
             *started_before_lookup_release.lock().unwrap(),
@@ -5481,9 +5581,9 @@ mod tests {
         assert_eq!(wait(None, 300).await, Some(7));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn an_eu_battle_asks_the_cache() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let data = std::env::temp_dir().join(format!("potato-radar-non-asia-hedge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -5518,8 +5618,10 @@ mod tests {
 
         let state = Arc::new(Mutex::new(Served::default()));
         let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
-        let fetched = Arc::new(AtomicBool::new(false));
-        let fetched_f = fetched.clone();
+        // This test is about a prompt disconnect, not a slow cache. Prevent
+        // Tokio from advancing the hedge timer while waiting for local I/O.
+        // Own fetch starts only after the cache outcome has been classified.
+        let (fetched, first_fetch) = local_cache_phase();
         let state_chk = state.clone();
         let mut ticks = 0usize;
 
@@ -5545,10 +5647,10 @@ mod tests {
             },
             fetch::Clients::new().unwrap(),
             move |_clients, _region, plan, _opts, tx, refresh| {
-                let fetched_f = fetched_f.clone();
+                let fetched = fetched.clone();
                 async move {
                     if !refresh {
-                        fetched_f.store(true, Ordering::Release);
+                        fetched();
                     }
                     for (i, p) in plan.players.iter().enumerate().filter(|(i, _)| plan.need_stats[*i]) {
                         let mut p = p.clone();
@@ -5561,7 +5663,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(fetched.load(Ordering::Acquire));
+        first_fetch.await.unwrap();
         assert!(accepted.load(Ordering::Acquire) >= 1, "the EU battle did not ask the cache");
         // a cache that hung up at once is a failed call, not a slow one
         assert!(!relay.hedge_resting());
@@ -6602,6 +6704,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Scoped to this multi-threaded test. The full-input worker calls
+    // block_in_place, so its real clock cannot be paused like the other mocks.
+    tokio::task_local! {
+        pub(super) static FIXTURE_DEADLINE: tokio::time::Instant;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_clan_and_table_updates_preserve_cached_stats_age() {
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
@@ -6746,8 +6854,11 @@ mod tests {
             },
         );
         let players_json_w = dir.join("players.json");
+        // This fixture needs FreshP before the first write, not a race with
+        // the hedge. Keep the existing six-second bound for the entire test.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let battle_fut = FIXTURE_DEADLINE.scope(deadline, battle_fut);
         let observer = async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
             loop {
                 let clan_saved = std::fs::read(&players_json_w)
                     .ok()
@@ -6835,7 +6946,7 @@ mod tests {
         std::fs::write(&path, &old_bytes).unwrap();
         assert!(tail.refresh(&path, false));
         assert_eq!(tail.buf, old_bytes);
-        tail.ids.insert("OldPlayer".into(), Roster { human: Some(1001), has_bot: false });
+        tail.ids.insert("OldPlayer".into(), Roster { human: Some(1001), ..Default::default() });
 
         std::fs::write(&path, &new_bytes).unwrap();
         assert!(tail.refresh(&path, false));
@@ -6850,7 +6961,7 @@ mod tests {
             same_head_new[70] = 0x99;
             same_head_new.extend_from_slice(&[0x33; 32]);
             tail.created = Some(prev);
-            tail.ids.insert("PrevCreated".into(), Roster { human: Some(1002), has_bot: false });
+            tail.ids.insert("PrevCreated".into(), Roster { human: Some(1002), ..Default::default() });
             std::fs::write(&path, &same_head_new).unwrap();
             assert!(tail.refresh(&path, false));
             assert_eq!(tail.buf, same_head_new, "created timestamp change must reset even when leading 64 bytes match");
@@ -6868,7 +6979,7 @@ mod tests {
         let mut lesta_tail = ReplayTail::new();
         std::fs::write(&lesta_path, &p1).unwrap();
         assert!(lesta_tail.refresh(&lesta_path, true));
-        lesta_tail.ids.insert("KeepMe".into(), Roster { human: Some(2001), has_bot: false });
+        lesta_tail.ids.insert("KeepMe".into(), Roster { human: Some(2001), ..Default::default() });
 
         std::fs::write(&lesta_path, &combined).unwrap();
         assert!(lesta_tail.refresh(&lesta_path, true));
@@ -7308,17 +7419,20 @@ mod tests {
 
         let mut http = radar_core::api::Http::new(radar_core::api::ApiConfig { spacing: Duration::ZERO, retry_attempts: 0, ..Default::default() }).unwrap();
         http.answer = Some(Arc::new(move |url: &str| {
-            if url.contains("/clans/") {
-                // Record the initial persisted stats `at` before full_inputs recovers the missing clan.
+            if url.contains("accounts/2000005001/") && !url.contains("/ships/") {
+                // Record the initial persisted stats `at` before full_inputs recovers the missing deep stats.
                 if let Ok(bytes) = std::fs::read(&players_json) {
                     if let Ok(map) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        assert_eq!(map["asia:recoverp"]["full"].as_bool(), Some(false), "initial entry should lack clan");
+                        assert_eq!(map["asia:recoverp"]["full"].as_bool(), Some(false), "initial entry should lack deep");
                         *initial_at_c.lock().unwrap() = map["asia:recoverp"]["at"].as_u64();
                     }
                 }
                 return (
                     Duration::from_millis(1200),
-                    Some(serde_json::json!({"status": "ok", "data": {"clan_id": 888, "role": "private", "joined_at": 1700000000, "clan": {"tag": "REC"}}})),
+                    Some(serde_json::json!({
+                        "status": "ok",
+                        "data": {"2000005001": {"statistics": {"basic": {"created_at": 1700000000}, "pvp": {"battles": 100, "wins": 55, "original_exp": 120000}}}}
+                    })),
                 );
             }
             if url.contains("claninfo/") {
@@ -7359,12 +7473,12 @@ mod tests {
             clients,
             |_clients, _region, plan, _opts, tx, refresh| async move {
                 if !refresh {
-                    // Stats + deep succeed, but opening clan fails/trips -> delegated to full_inputs.
+                    // Stats + replay clan succeed, but deep stats miss -> delegated to full_inputs.
                     let ready = fetch::RawPlayer {
                         account_id: Some("2000005001".into()),
                         status: fetch::Status::Ready,
-                        deep: Some(fetch::DeepStats { has_pvp: true, pvp_battles: 100, ..Default::default() }),
-                        clan: None,
+                        deep: None,
+                        clan: Some(fetch::PlayerClan { clan_id: Some(888), tag: Some("REC".into()), ..Default::default() }),
                         ..plan.players[0].clone()
                     };
                     drop(tx.send((0, fetch::Update::Stats(ready), false)));
@@ -7376,7 +7490,7 @@ mod tests {
 
         let t0 = initial_at.lock().unwrap().expect("initial players.json at recorded before full_inputs recovery");
         let map: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("players.json")).unwrap()).unwrap();
-        assert_eq!(map["asia:recoverp"]["player"]["clan"]["clan_id"].as_i64(), Some(888), "recovered clan must persist to players.json");
+        assert_eq!(map["asia:recoverp"]["player"]["deep"]["pvp_battles"].as_u64(), Some(100), "recovered deep must persist to players.json");
         assert_eq!(map["asia:recoverp"]["full"].as_bool(), Some(true), "Entry::full must flip to true after full_inputs recovery");
         assert_eq!(map["asia:recoverp"]["at"].as_u64(), Some(t0), "full_inputs metadata recovery must preserve original stats age");
     }
@@ -7569,9 +7683,8 @@ mod tests {
             fn can_send(&self) -> bool { true }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
                 Box::pin(async move {
-                    let deep = serde_json::to_value(fetch::DeepStats { has_pvp: true, pvp_battles: 120, ..Default::default() }).unwrap();
                     let rec = serde_json::json!({
-                        "account": {"hidden": false, "pvp": {"battles": 120, "wins": 65, "damage": 6_000_000, "frags": 120, "survived": 50}, "solo": {"battles": 120, "wins": 65, "damage": 6_000_000, "frags": 120, "survived": 50}, "deep": deep},
+                        "account": {"hidden": false, "pvp": {"battles": 120, "wins": 65, "damage": 6_000_000, "frags": 120, "survived": 50}, "solo": {"battles": 120, "wins": 65, "damage": 6_000_000, "frags": 120, "survived": 50}},
                         "ships": {"3248404240": {"battles": 120, "wins": 65, "damage": 6_000_000, "frags": 120, "survived": 50}}
                     });
                     let ans: relay::UrgentAnswer = serde_json::from_value(serde_json::json!({
@@ -7588,12 +7701,6 @@ mod tests {
         let urgent: Arc<dyn UrgentSender> = Arc::new(RuFullUrgent);
         let mut http = radar_core::api::Http::new(radar_core::api::ApiConfig { spacing: Duration::ZERO, retry_attempts: 0, ..Default::default() }).unwrap();
         http.answer = Some(Arc::new(|url: &str| {
-            if url.contains("/clans/") {
-                return (
-                    Duration::ZERO,
-                    Some(serde_json::json!({"status": "ok", "data": {"clan_id": 555, "role": "private", "joined_at": 1700000000, "clan": {"tag": "RUC"}}})),
-                );
-            }
             if url.contains("claninfo/") {
                 return (
                     Duration::ZERO,
@@ -7644,8 +7751,8 @@ mod tests {
                         .unwrap();
                         let pending = battle_json["allies"]["players"][0]["pending"].as_array().unwrap();
                         assert!(pending.iter().any(|v| v == "extras"), "pending must include extras until Update::ExtrasFull lands: {pending:?}");
-                        let clan = fetch::PlayerClan { clan_id: Some(555), tag: Some("RUC".into()), ..Default::default() };
-                        drop(tx.send((0, fetch::Update::ExtrasFull { karma: None, recent: None, deep: None, deep_refresh: None, clan: Some(clan) }, false)));
+                        let deep = fetch::DeepStats { has_pvp: true, pvp_battles: 120, ..Default::default() };
+                        drop(tx.send((0, fetch::Update::ExtrasFull { karma: None, recent: None, deep: Some(deep), deep_refresh: None, clan: None }, false)));
                     }
                 }
             },
@@ -7654,7 +7761,7 @@ mod tests {
         .unwrap();
 
         let map: serde_json::Value = serde_json::from_slice(&std::fs::read(&players_json).unwrap()).unwrap();
-        assert_eq!(map["ru:rufull"]["player"]["clan"]["clan_id"].as_i64(), Some(555));
+        assert_eq!(map["ru:rufull"]["player"]["deep"]["pvp_battles"].as_u64(), Some(120));
         assert_eq!(map["ru:rufull"]["full"].as_bool(), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7968,11 +8075,11 @@ mod tests {
         }
 
         let mut partial = HashMap::new();
-        partial.insert("me".to_string(), Roster { human: Some(2_000_000_001), has_bot: false });
-        partial.insert("Player_001".to_string(), Roster { human: Some(2_000_000_002), has_bot: false });
+        partial.insert("me".to_string(), Roster { human: Some(2_000_000_001), ..Default::default() });
+        partial.insert("Player_001".to_string(), Roster { human: Some(2_000_000_002), ..Default::default() });
         assert!(!roster_wait_done(RosterWait::Aliases, &alias_arena, &partial));
 
-        partial.insert("Player_002".to_string(), Roster { human: Some(2_000_000_003), has_bot: false });
+        partial.insert("Player_002".to_string(), Roster { human: Some(2_000_000_003), ..Default::default() });
         assert!(roster_wait_done(RosterWait::Aliases, &alias_arena, &partial));
     }
 
@@ -8071,6 +8178,31 @@ mod tests {
             calls.iter().any(|(name, id)| name == "Player_002" && id.as_deref() == Some("2000000003")),
             "late replay arrival must recover Player_002 by account_id: {calls:?}"
         );
+    }
+
+    #[test]
+    fn late_roster_keeps_clans_separate_for_wg_namesakes() {
+        use live::decoder::Player;
+        let arena = arena_of(&[vehicle("Same", 0), arena::Vehicle { id: 2, ..vehicle("Same", 2) }]);
+        let seat = |id, account, clan, tag: &str| Player {
+            id, account: Some(account), ship: Some(1), name: Some("Same".into()), clan: Some(clan),
+            clan_tag: Some(tag.into()), ..Default::default()
+        };
+        let rows = [seat(2, 500_000_902, 0, ""), seat(1, 2_000_000_901, 71, "ASIA")];
+        let mut players = [fetch::RawPlayer::new("Same"), fetch::RawPlayer::new("Same")];
+        for n in [1, 2] {
+            let raw = live::replay::accounts_of_for(&rows[..n], &arena.vehicles);
+            let ids = filter_battle_roster(&arena.vehicles, raw);
+            assert!(apply_roster_clans(&arena, &mut players, &ids));
+            assert_eq!(players[1].clan, Some(fetch::PlayerClan::default()));
+            if n == 1 {
+                assert!(players[0].clan.is_none());
+            } else {
+                let clan = players[0].clan.as_ref().unwrap();
+                assert_eq!((clan.clan_id, clan.tag.as_deref()), (Some(71), Some("ASIA")));
+            }
+            assert!(!apply_roster_clans(&arena, &mut players, &ids));
+        }
     }
 
     #[tokio::test]
@@ -8201,7 +8333,7 @@ mod tests {
         assert_eq!(three, vec![(Asia, vec![2_000_000_901]), (Eu, vec![500_000_902]), (Na, vec![1_000_000_003])]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cross_server_wg_battle_issues_per_realm_tickets_only_for_present_realms() {
         use game::Region::Asia;
         let dir = std::env::temp_dir().join(format!("potato-radar-multi-ticket-{}", std::process::id()));
@@ -8252,6 +8384,7 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let head_end = loop {
                     let n = s.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "client disconnected before sending the complete request head");
                     req.extend_from_slice(&buf[..n]);
                     if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
                         break at + 4;
@@ -8261,6 +8394,7 @@ mod tests {
                 let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
                 while req.len() < head_end + len {
                     let n = s.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "client disconnected before sending the complete request body");
                     req.extend_from_slice(&buf[..n]);
                 }
                 let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
@@ -8299,7 +8433,10 @@ mod tests {
         let state = Arc::new(Mutex::new(Served::default()));
         let mut settle = Settle { settler: Settler::new(dir.clone(), dir.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
         let log_dir = dir.join("live-log");
-        one_battle_with(
+        // Both cache replies must reach the plan before deciding which realm
+        // owns the miss. Otherwise a late Asia hit tests a different scenario.
+        let (classified, check) = local_cache_phase();
+        let battle = one_battle_with(
             &file,
             arena::read_arena(&file).unwrap(),
             Asia,
@@ -8316,12 +8453,17 @@ mod tests {
             &mut settle,
             || true,
             clients,
-            |clients, region, plan, opts, tx, _refresh| async move {
-                fetch::fetch_progressive(&clients, region, &plan, opts, |i, u| drop(tx.send((i, u, false)))).await;
+            move |clients, region, plan, opts, tx, refresh| {
+                if !refresh {
+                    classified();
+                }
+                async move {
+                    fetch::fetch_progressive(&clients, region, &plan, opts, |i, u| drop(tx.send((i, u, false)))).await;
+                }
             },
-        )
-        .await
-        .unwrap();
+        );
+        tokio::time::timeout(Duration::from_secs(60), battle).await.expect("realm lookup or upload stalled").unwrap();
+        check.await.unwrap();
 
         let calls = tokio::time::timeout(Duration::from_secs(3), srv).await.unwrap().unwrap();
         let lookups: Vec<_> = calls.iter().filter(|(p, _)| p == "/v1/lookup").map(|(_, b)| b).collect();
@@ -8399,5 +8541,204 @@ mod tests {
         assert_eq!((region2, dropped2), (game::Region::Asia, 1));
         assert!(!kept2.contains_key("ally1"));
         assert_eq!(kept2["enemy1"].human, Some(2_000_000_002));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_shown_preserves_replay_roster_clan_for_full_inputs() {
+        let _guard = UNRECORDED_LOG_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("potato-radar-shown-clan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _clean = CleanDir(dir.clone());
+        std::fs::create_dir_all(dir.join("model/export/defs")).unwrap();
+        std::fs::create_dir_all(dir.join("replays")).unwrap();
+
+        let file = dir.join("replays/tempArenaInfo.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "clientVersionFromXml": "15,11,0,1",
+                "matchGroup": "pvp",
+                "playersPerTeam": 12,
+                "dateTime": "28.12.2026 12:00:00",
+                "mapDisplayName": "00_CO_ocean",
+                "vehicles": [{"id": 10, "name": "ClanAce", "relation": 0, "shipId": 4188976880u64}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("expected.json"), r#"{"data":{"4188976880":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
+
+        let defs = serde_json::json!({
+            "version": "15_11_0",
+            "types": [{"k": "blob"}],
+            "entities": [{"name": "Avatar", "client": [], "internal": [], "base": [], "methods": [{"name": "onArenaStateReceived", "header": 0, "args": [[null, 0], [null, 0], [null, 0]]}]}],
+            "hooks": {"onArenaStateReceived": [0, 1, 2]},
+            "players": {
+                "player": {"0": "id", "1": "name", "2": "accountDBID", "3": "teamId", "4": "avatarId", "5": "shipParamsId", "6": "clanID", "7": "clanTag"},
+                "bot": {"0": "id", "1": "name", "2": "accountDBID"},
+                "observer": {"0": "id", "1": "name", "2": "accountDBID"}
+            }
+        })
+        .to_string();
+        std::fs::write(dir.join("model/export/defs/15_11_0.json"), defs).unwrap();
+
+        let mut pkl = Vec::from(b"((");
+        for (k, v) in [(0i64, 10i64), (2, 2_000_003_001), (3, 0), (4, 10), (5, 4_188_976_880), (6, 2_000_007_496)] {
+            pkl.extend_from_slice(format!("I{k}\nI{v}\n").as_bytes());
+            pkl.push(0x86);
+        }
+        pkl.extend_from_slice(b"I1\nU\x07ClanAce\x86I7\nU\x03ABC\x86ll.");
+        let empty = roster_pickle(&[]);
+        let mut args = Vec::new();
+        push_blob(&mut args, &pkl);
+        push_blob(&mut args, &empty);
+        push_blob(&mut args, &empty);
+        let mut call = Vec::new();
+        call.extend_from_slice(&1u32.to_le_bytes());
+        call.extend_from_slice(&0u32.to_le_bytes());
+        call.extend_from_slice(&(args.len() as u32).to_le_bytes());
+        call.extend_from_slice(&args);
+        let mut stream = Vec::new();
+        push_packet(&mut stream, 0x0, &[1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        let mut create = Vec::new();
+        create.extend_from_slice(&1i32.to_le_bytes());
+        create.extend_from_slice(&1i16.to_le_bytes());
+        create.extend_from_slice(&[0u8; 32]);
+        create.extend_from_slice(&1u32.to_le_bytes());
+        create.push(0u8);
+        push_packet(&mut stream, 0x5, &create);
+        push_packet(&mut stream, 0x8, &call);
+        std::fs::write(dir.join("replays/temp.wowsreplay"), &stream).unwrap();
+
+        let asia_shown = serde_json::json!({
+            "accounts": [{
+                "id": 2000003001u64,
+                "age": 7200,
+                "trusted": true,
+                "data": {
+                    "account": {
+                        "hidden": false,
+                        "pvp": { "battles": 100, "wins": 60, "damage": 5000000, "frags": 80, "survived": 40 },
+                        "solo": { "battles": 100, "wins": 60, "damage": 5000000, "frags": 80, "survived": 40 },
+                        "karma": 5,
+                        "base_xp": null,
+                        "deep": fetch::DeepStats { created_at: Some(1_700_000_000), has_pvp: true, pvp_battles: 100, pvp_xp: 150_000, ..Default::default() }
+                    },
+                    "ships": { "4188976880": { "battles": 100, "wins": 60, "damage": 5000000, "frags": 80, "survived": 40 } }
+                }
+            }],
+            "clans_of": [],
+            "ladders": [],
+            "ticket": "t-shown"
+        })
+        .to_string();
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let asia_shown = asia_shown.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let head_end = loop {
+                        let n = s.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+                    let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+                    while req.len() < head_end + len {
+                        let n = s.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (status, body) = if path == "/v1/lookup" {
+                        ("200 OK", asia_shown.as_str())
+                    } else {
+                        ("204 No Content", "")
+                    };
+                    let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        std::fs::write(dir.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        std::fs::write(dir.join("relay-key.txt"), "1.secret\n").unwrap();
+        let relay = Arc::new(Relay::new_plain_for_test(&dir).unwrap());
+        relay.warm().await;
+
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sent_c = sent.clone();
+        let mut http = radar_core::api::Http::new(radar_core::api::ApiConfig { spacing: Duration::ZERO, retry_attempts: 0, ..Default::default() }).unwrap();
+        http.answer = Some(Arc::new(move |url: &str| {
+            sent_c.lock().unwrap().push(url.to_string());
+            if url.contains("claninfo/") {
+                return (
+                    Duration::ZERO,
+                    Some(serde_json::json!({"clanview": {"clan": {"tag": "ABC"}, "wows_ladder": {"league": 1, "division": 2, "public_rating": 1400}}})),
+                );
+            }
+            if url.contains("accounts/2000003001/") {
+                return (
+                    Duration::ZERO,
+                    Some(serde_json::json!({
+                        "status": "ok",
+                        "data": {"2000003001": {"name": "ClanAce", "statistics": {"basic": {"karma": 5}, "pvp": {"battles": 100, "wins": 60, "damage_dealt": 5000000, "frags": 80, "survived_battles": 40}}}}
+                    })),
+                );
+            }
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {}})))
+        }));
+        let mut clients = fetch::Clients::new().unwrap();
+        clients.vortex = http.clone();
+        clients.wg = http.clone();
+        clients.yuyuko = http.clone();
+        clients.clans = http;
+
+        let state = Arc::new(Mutex::new(Served::default()));
+        let mut settle = Settle { settler: Settler::new(dir.clone(), dir.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
+        let log_dir = dir.join("live-log");
+        let sent_done = sent.clone();
+        let battle = one_battle_with(
+            &file,
+            arena::read_arena(&file).unwrap(),
+            game::Region::Asia,
+            RegionSource::Detected,
+            &dir,
+            fetch::Options { mode: plan_a::Mode::Full, ..Default::default() },
+            false,
+            None,
+            Some(&relay),
+            None,
+            &[],
+            &state,
+            &log_dir,
+            &mut settle,
+            move || sent_done.lock().unwrap().iter().any(|u| u.contains("claninfo/")),
+            clients,
+            |clients, region, plan, opts, tx, refresh| async move {
+                fetch::fetch_progressive(&clients, region, &plan, opts, |i, u| drop(tx.send((i, u, refresh)))).await;
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(15), battle).await.expect("shown clan battle stalled").unwrap();
+        srv.abort();
+
+        let map: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("players.json")).unwrap()).unwrap();
+        assert_eq!(map["asia:clanace"]["player"]["clan"]["clan_id"].as_i64(), Some(2_000_007_496), "players.json={map}, sent={:?}", *sent.lock().unwrap());
+        assert!(
+            sent.lock().unwrap().iter().any(|u| u.contains("clanbase/2000007496/claninfo/")),
+            "relay shown hit must preserve replay clan for Full claninfo fetch: sent={:?}, players.json={map}",
+            *sent.lock().unwrap()
+        );
     }
 }

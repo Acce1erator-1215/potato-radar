@@ -1140,29 +1140,48 @@ pub(crate) mod tests {
         let (key, exe) = (pair(1), b"the new program".to_vec());
         let public = key.public_key().as_ref().to_vec();
         let meta = "/releases/latest/download/latest.json";
-        // `serve` delays `/late/...` by 300 ms; set grace = 0.08 s (< 300 ms) so any premature grace trigger from a
-        // fast stale/intermediate line would deterministically miss `/late`.
-        let (at, _) = serve(vec![
-            (format!("/stale{meta}"), latest(&key, "0.1.15", &exe, &["旧缓存"]).into_bytes()),
-            (format!("/mid{meta}"), latest(&key, "0.1.15", &exe, &["中间版"]).into_bytes()),
-            (format!("/late{meta}"), latest(&key, "0.1.16", &exe, &["新版"]).into_bytes()),
-        ]);
-        let lines = |names: &[&str]| names.iter().map(|n| if *n == "dead" { "http://127.0.0.1:9".to_owned() } else { format!("{at}/{n}") }).collect::<Vec<_>>();
+        let stale = latest(&key, "0.1.15", &exe, &["旧缓存"]);
+        let mid = latest(&key, "0.1.15", &exe, &["中间版"]);
+        let new = latest(&key, "0.1.16", &exe, &["新版"]);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let pace = Pace { answer: 1.5, probe: 0.2, slow: 1e6, stall: 1.5, grace: 0.08 };
         block(async {
-            // 1. Startup/manual check on 0.1.15: fast stale mirror (0.1.15) + dead lines must NOT cut off slower 0.1.16.
-            let (order, r) = ask(&client, &lines(&["dead", "stale", "dead", "late"]), &public, pace, "0.1.15", None).await.unwrap();
-            assert_eq!(r.version, "0.1.16");
-            assert_eq!(order[0], 3, "fastest line with 0.1.16 must be first: {order:?}");
+            use radar_core::test_http::Server;
+            let mut fast = Server::start().await;
+            let mut late = Server::start().await;
+            tokio::join!(fast.ready(&client), late.ready(&client));
+            let (a, b) = (fast.addr, late.addr);
+            let lines = |names: &[&str]| names.iter().map(|n| match *n {
+                "dead" => "http://127.0.0.1:9".to_owned(),
+                "late" => format!("http://{b}/late"),
+                _ => format!("http://{a}/{n}"),
+            }).collect::<Vec<_>>();
+            let serve = async {
+                for (name, body) in [("stale", &stale), ("stale", &stale), ("mid", &mid)] {
+                    let (first, last) = tokio::join!(fast.next(), late.next());
+                    assert_eq!(first.path(), format!("/{name}{meta}"));
+                    assert_eq!(last.path(), format!("/late{meta}"));
+                    first.respond("200 OK", body.as_bytes());
+                    // Delay the newer answer beyond the 80 ms grace, after both lines have been queried.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    last.respond("200 OK", new.as_bytes());
+                }
+            };
+            let check = async {
+                // 1. Startup/manual check on 0.1.15: fast stale mirror (0.1.15) + dead lines must NOT cut off slower 0.1.16.
+                let (order, r) = ask(&client, &lines(&["dead", "stale", "dead", "late"]), &public, pace, "0.1.15", None).await.unwrap();
+                assert_eq!(r.version, "0.1.16");
+                assert_eq!(order[0], 3, "fastest line with 0.1.16 must be first: {order:?}");
 
-            // 2. Even GitHub itself (index 0) returning stale 0.1.15 must NOT break early before a mirror returns 0.1.16.
-            let (_, r) = ask(&client, &lines(&["stale", "late"]), &public, pace, "0.1.15", None).await.unwrap();
-            assert_eq!(r.version, "0.1.16");
+                // 2. Even GitHub itself (index 0) returning stale 0.1.15 must NOT break early before a mirror returns 0.1.16.
+                let (_, r) = ask(&client, &lines(&["stale", "late"]), &public, pace, "0.1.15", None).await.unwrap();
+                assert_eq!(r.version, "0.1.16");
 
-            // 3. Running 0.1.14 with server hint 0.1.16: fast intermediate 0.1.15 must NOT cut off slower 0.1.16.
-            let (_, r) = ask(&client, &lines(&["dead", "mid", "late"]), &public, pace, "0.1.14", Some("0.1.16")).await.unwrap();
-            assert_eq!(r.version, "0.1.16");
+                // 3. Running 0.1.14 with server hint 0.1.16: fast intermediate 0.1.15 must NOT cut off slower 0.1.16.
+                let (_, r) = ask(&client, &lines(&["dead", "mid", "late"]), &public, pace, "0.1.14", Some("0.1.16")).await.unwrap();
+                assert_eq!(r.version, "0.1.16");
+            };
+            tokio::join!(check, serve);
         })
         .unwrap();
     }
@@ -1231,27 +1250,50 @@ pub(crate) mod tests {
         let (meta, files) = ("/releases/latest/download/latest.json", "/releases/download/v0.2.0");
         let mut bent = zip.clone();
         bent[40] ^= 1;
-        let (at, _) = serve(vec![
-            (format!("/a{meta}"), packed(&key, "0.2.0", &exe, &["压缩包"], &zip).into_bytes()),
-            (format!("/a{files}/potato-radar-v0.2.0-windows-x64.zip"), bent),
-            (format!("/b{files}/potato-radar-v0.2.0-windows-x64.zip"), zip.clone()),
-            (format!("/old{meta}"), latest(&key, "0.2.0", &exe, &["只有 exe"]).into_bytes()),
-            (format!("/old{files}/radar-app.exe"), exe.clone()),
-        ]);
+        let current = packed(&key, "0.2.0", &exe, &["压缩包"], &zip);
+        let old = latest(&key, "0.2.0", &exe, &["只有 exe"]);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let pace = Pace { answer: 2.0, probe: 0.2, slow: 1e6, stall: 2.0, grace: 0.3 };
         let dir = scratch("zipline");
         let to = dir.join("app.zip");
         block(async {
-            let lines = vec![format!("{at}/a"), format!("{at}/b")];
-            let (order, r) = ask(&client, &lines, &public, pace, "0.1.0", None).await.unwrap();
-            // the first line hands over a zip that is off by a bit: the second's is taken
-            assert_eq!(download(&client, &lines, &order, &r, &to, pace, &|_| {}).await, Ok(()));
-            assert_eq!(std::fs::read(&to).unwrap(), zip);
-            let lines = vec![format!("{at}/old")];
-            let (order, r) = ask(&client, &lines, &public, pace, "0.1.0", None).await.unwrap();
-            assert_eq!(download(&client, &lines, &order, &r, &to, pace, &|_| {}).await, Ok(()));
-            assert_eq!(std::fs::read(&to).unwrap(), exe);
+            use radar_core::test_http::Server;
+            let mut a = Server::start().await;
+            let mut b = Server::start().await;
+            tokio::join!(a.ready(&client), b.ready(&client));
+            let (at, other) = (format!("http://{}", a.addr), format!("http://{}", b.addr));
+            let serve = async {
+                let (release, missing) = tokio::join!(a.next(), b.next());
+                assert_eq!(release.path(), format!("/a{meta}"));
+                assert_eq!(missing.path(), format!("/b{meta}"));
+                missing.respond("404 Not Found", "");
+                release.respond("200 OK", current);
+                let file = format!("{files}/potato-radar-v0.2.0-windows-x64.zip");
+                let broken = a.next().await;
+                assert_eq!(broken.path(), format!("/a{file}"));
+                broken.respond("200 OK", bent);
+                let retry = b.next().await;
+                assert_eq!(retry.path(), format!("/b{file}"));
+                retry.respond("200 OK", zip.clone());
+                let legacy = a.next().await;
+                assert_eq!(legacy.path(), format!("/old{meta}"));
+                legacy.respond("200 OK", old);
+                let program = a.next().await;
+                assert_eq!(program.path(), format!("/old{files}/radar-app.exe"));
+                program.respond("200 OK", exe.clone());
+            };
+            let check = async {
+                let lines = vec![format!("{at}/a"), format!("{other}/b")];
+                let (order, r) = ask(&client, &lines, &public, pace, "0.1.0", None).await.unwrap();
+                // the first line hands over a zip that is off by a bit: the second's is taken
+                assert_eq!(download(&client, &lines, &order, &r, &to, pace, &|_| {}).await, Ok(()));
+                assert_eq!(std::fs::read(&to).unwrap(), zip);
+                let lines = vec![format!("{at}/old")];
+                let (order, r) = ask(&client, &lines, &public, pace, "0.1.0", None).await.unwrap();
+                assert_eq!(download(&client, &lines, &order, &r, &to, pace, &|_| {}).await, Ok(()));
+                assert_eq!(std::fs::read(&to).unwrap(), exe);
+            };
+            tokio::join!(check, serve);
         })
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

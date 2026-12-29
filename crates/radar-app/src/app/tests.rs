@@ -1,6 +1,6 @@
 use super::*;
 use crate::view::Foot;
-use crate::view::tests::{Flat, answer, logged, replayed};
+use crate::view::tests::{Flat, answer, just_opened, logged, replayed};
 use std::time::Duration;
 
 /// Run alone with an isolated LOCALAPPDATA and RADAR_TEST_APP pointing at a built radar-app.
@@ -419,17 +419,26 @@ fn a_folder_picked_by_hand_is_listed_and_followed() {
 }
 
 #[test]
-fn a_replay_opens_at_its_first_swing_and_goes_wherever_it_is_dragged_or_sent() {
+fn a_replay_opens_at_its_start_and_goes_wherever_it_is_dragged_or_sent() {
     let mut r = radar(1600.0);
+    r.view.why = Some(view::WhyTab::Origin);
     r.go(Tab::Settings);
     r.settle();
+    // Replay is the last row. Scroll to the actual end, independent of the row count.
+    if let Some(pane) = r.bars.get()[0] {
+        r.view.pane.fit(pane.area.h, pane.content);
+        r.view.pane.jump(pane.content);
+        r.frame();
+    }
     assert!(r.at(Hit::Replay).is_some());
-    r.show_replay(replayed());
+    r.show_replay(just_opened());
     r.settle();
     let sec = |r: &Radar| r.model().frame.as_ref().and_then(|f| f.sec).unwrap();
     let shown = |r: &Radar| r.model().swings.len();
-    // opened at the first swing after the opening minutes: the page is the window of that second
-    assert_eq!((r.view.tab, r.playback.as_ref().unwrap().at, shown(&r)), (Tab::Focus, 200.0, 1));
+    // opened at the start of the battle, and not on a page of 胜率解读 it has not
+    assert_eq!((r.view.tab, r.playback.as_ref().unwrap().at, shown(&r), r.view.why), (Tab::Focus, 0.0, 0, None));
+    r.press(Hit::Node(0));
+    assert_eq!((r.playback.as_ref().unwrap().at, shown(&r)), (200.0, 1));
     assert!(sec(&r) <= 200.0 && sec(&r) > 180.0, "{}", sec(&r));
     // a chip: to its second
     r.press(Hit::Node(1));
@@ -449,6 +458,154 @@ fn a_replay_opens_at_its_first_swing_and_goes_wherever_it_is_dragged_or_sent() {
     // back to 设置, and the replay is gone
     r.press(Hit::Back);
     assert_eq!((r.view.tab, r.playback.is_none(), r.lists().playback.is_none()), (Tab::Settings, true, true));
+}
+
+/// 录像回放 of a finished battle: ← goes back to it as it was, and from there to the list. What comes for it meanwhile
+/// is not lost, and one that comes after the user has left does not pull them back.
+#[test]
+fn a_replay_opened_from_a_battle_goes_back_to_it_as_it_was() {
+    use crate::battle::Outcome;
+    let b = crate::view::tests::fixture();
+    let (id, other) = (b.id().unwrap(), "20250101_120000");
+    let past = |id: &str, result| Past { replay_id: None, recovery: None, id: id.into(), battle: b.clone(), result, duration: None, account: None };
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 1500.0);
+    r.history = Some(vec![past(&id, None), past(other, None)]);
+    r.live = Model { battle: Some(b.clone()), ended: true, ..Default::default() };
+    let hear = |r: &mut Radar, news: News| {
+        tell.send(news).unwrap();
+        r.woken();
+        r.settle();
+    };
+    let ready = || News::Replay(Ok((replayed(), "已打开，1 人没查到".into())));
+
+    // the live battle, over: asked for on 重点, the user is on 阵容 and has scrolled when it comes
+    r.go(Tab::Focus);
+    r.settle();
+    r.press(Hit::ReplayBattle);
+    assert_eq!(r.replay_target.as_ref(), Some(&id));
+    r.go(Tab::Roster);
+    r.view.size.1 = 440.0;
+    r.settle();
+    r.click(Hit::Player(false, 1));
+    r.settle();
+    r.view.pane.jump(60.0);
+    r.settle();
+    let was = (Tab::Roster, r.view.pane.offset(), Some((false, 1)));
+    assert!(was.1 > 0.0);
+    hear(&mut r, News::Replaying(48));
+    hear(&mut r, ready());
+    assert_eq!((r.view.tab, r.view.replay_from, r.replay_at, r.view.pane.offset()), (Tab::Focus, view::ReplayFrom::After, None, 0.0));
+    assert!(r.lists().playback.is_some());
+    assert_eq!(r.replay, "已打开，1 人没查到", "not left at 补算中");
+    r.press(Hit::Back);
+    assert!(r.opened.is_none() && r.playback.is_none() && r.replay_return.is_none());
+    assert_eq!((r.view.tab, r.view.pane.offset(), r.view.open), was);
+    assert_eq!(r.view.replay_from, view::ReplayFrom::Settings);
+
+    // one from 历史
+    r.view.size.1 = 1500.0;
+    r.go(Tab::History);
+    r.settle();
+    r.open(Id::of(&id));
+    r.settle();
+    r.press(Hit::ReplayBattle);
+    hear(&mut r, ready());
+    assert_eq!((r.opened.as_ref().unwrap().0.as_str(), r.view.replay_from), (REPLAY, view::ReplayFrom::Detail));
+    // its curve and its result come while the playback is over it
+    hear(&mut r, News::Curve(id.clone(), vec![(0.0, 0.5), (60.0, 0.6)]));
+    hear(&mut r, News::History(0, Some(vec![past(&id, Some(Outcome::Win)), past(other, None)])));
+    assert!(r.playback.is_some());
+    r.press(Hit::Back);
+    let (on, m) = r.opened.as_ref().unwrap();
+    assert_eq!((on, m.curve.len(), m.past), (&id, 2, Some((Some(Outcome::Win), None))));
+    assert_eq!((r.view.tab, r.view.from, r.playback.is_none()), (Tab::Focus, Tab::History, true));
+    r.press(Hit::Back);
+    assert!(r.opened.is_none() && r.replay_return.is_none());
+    assert_eq!((r.view.tab, r.view.stats.flash), (Tab::History, Some(Id::of(&id))));
+
+    // asked for on the live page, there when the same battle is open from 历史: the way back names what it leads to
+    r.go(Tab::Focus);
+    r.settle();
+    r.press(Hit::ReplayBattle);
+    r.go(Tab::History);
+    r.open(Id::of(&id));
+    r.settle();
+    hear(&mut r, ready());
+    assert_eq!(r.view.replay_from, view::ReplayFrom::Detail);
+    r.press(Hit::Back);
+    assert_eq!(r.opened.as_ref().unwrap().0, id);
+
+    // left meanwhile: for a list, for another battle, on the way out, or by the next battle
+    let dropped = |r: &mut Radar, why: &str| {
+        hear(r, ready());
+        assert!(r.playback.is_none() && r.replay_return.is_none() && r.replay_target.is_none(), "{why}");
+        assert_eq!(r.replay, "", "{why}");
+    };
+    let ask = |r: &mut Radar| {
+        r.go(Tab::Focus);
+        r.settle();
+        r.press(Hit::ReplayBattle);
+    };
+    ask(&mut r);
+    r.go(Tab::Settings);
+    dropped(&mut r, "设置");
+    assert_eq!(r.view.tab, Tab::Settings);
+    r.go(Tab::History);
+    r.open(Id::of(&id));
+    ask(&mut r);
+    r.go(Tab::History);
+    r.open(Id::of(other));
+    dropped(&mut r, "another battle");
+    assert_eq!(r.opened.as_ref().unwrap().0, other);
+    r.settle();
+    r.press(Hit::ReplayBattle);
+    r.click(Hit::Back);
+    dropped(&mut r, "going back");
+    assert_eq!(r.view.tab, Tab::History);
+    ask(&mut r);
+    r.live = Model { battle: Some(Battle { date_time: "01.01.2027 12:00:00".into(), ..b.clone() }), ..Default::default() };
+    dropped(&mut r, "the next battle");
+    assert!(r.opened.is_none());
+}
+
+#[test]
+fn why_a_battle_did_not_replay_is_said_of_that_battle_only() {
+    let b = crate::view::tests::fixture();
+    let (id, other) = (b.id().unwrap(), "20250101_120000");
+    let past = |id: &str| Past { replay_id: None, recovery: None, id: id.into(), battle: b.clone(), result: None, duration: None, account: None };
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 1500.0);
+    r.history = Some(vec![past(&id), past(other)]);
+    r.go(Tab::History);
+    r.open(Id::of(&id));
+    r.settle();
+    r.press(Hit::ReplayBattle);
+    let why = "没打开：找不到这局的录像和记录";
+    for news in [News::Replaying(48), News::Replay(Err(why.into()))] {
+        tell.send(news).unwrap();
+        r.woken();
+    }
+    r.settle();
+    assert_eq!((r.lists().battle_replay_err, r.replay.as_str(), r.replay_at), (why, "", None));
+    r.go(Tab::History);
+    assert_eq!(r.lists().battle_replay_err, "", "the live page, with no battle");
+    r.open(Id::of(other));
+    assert_eq!(r.lists().battle_replay_err, "", "another battle");
+    // the same battle as the live one: said once it is over
+    r.go(Tab::History);
+    r.go(Tab::Focus);
+    r.live = Model { battle: Some(b.clone()), ..Default::default() };
+    assert_eq!(r.lists().battle_replay_err, "");
+    r.live.ended = true;
+    r.bump_scene();
+    r.settle();
+    assert_eq!(r.lists().battle_replay_err, why);
+    // a new attempt takes it away
+    r.press(Hit::ReplayBattle);
+    assert_eq!(r.lists().battle_replay_err, "");
 }
 
 /// 战绩 over the saved /recent, in a window `h` high, asking nothing of a server.
@@ -987,6 +1144,35 @@ fn checked_older_release_does_not_downgrade_verified_newer_release() {
     assert_eq!(r.view.update, Update::Found);
 }
 
+#[test]
+fn ship_same_div_preserves_the_roster_until_details_arrive() {
+    use crate::battle::{ShipModes, ShipModeCombat};
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    let who = &mut b.enemies.players[0];
+    let key = (who.account_id.clone().unwrap(), who.ship.id.clone());
+    let modes = |wins| ShipModes { solo: ShipModeCombat { battles: 24., wins, damage: 0. }, ..Default::default() };
+    who.ship_modes = Some(modes(11.));
+    r.live.battle = Some(b);
+    let wins = |r: &Radar| r.live.battle.as_ref().unwrap().enemies.players[0].ship_modes.as_ref().map(|s| s.solo.wins);
+    r.sevens_in();
+    assert_eq!(wins(&r), Some(11.));
+    r.ship_modes.insert(key, modes(12.));
+    r.sevens_in();
+    assert_eq!(wins(&r), Some(12.));
+    // An older direct response must not discard updated or additional groups from the relay.
+    let current = r.live.battle.as_mut().unwrap().enemies.players[0].ship_modes.as_mut().unwrap();
+    current.solo = ShipModeCombat { battles: 25., wins: 13., ..Default::default() };
+    current.div2 = ShipModeCombat { battles: 10., wins: 6., ..Default::default() };
+    r.sevens_in();
+    assert_eq!(wins(&r), Some(13.));
+    assert_eq!(r.live.battle.as_ref().unwrap().enemies.players[0].ship_modes.as_ref().unwrap().div2.wins, 6.);
+    r.live.battle.as_mut().unwrap().enemies.players[0].status = "hidden".into();
+    r.sevens_in();
+    assert_eq!(wins(&r), None);
+}
+
 /// 近7天 is asked for when a live row is opened, once a battle, and the answer outlives the server's next lineups.
 #[test]
 fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
@@ -1002,7 +1188,7 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     r.click(Hit::Player(true, 0));
     assert_eq!(r.asking.len(), 1);
     let recent = crate::battle::Recent { battles: 12.0, win_rate: 58.3, avg_damage: 61_000.0, ..Default::default() };
-    let query = SevenQuery { battle: r.seven_battle, id: "2001".into(), ship_id: None, yuyuko: true };
+    let query = SevenQuery { generation: r.lineup_generation, id: "2001".into(), ship_id: None, yuyuko: true };
     tell.send(News::Seven(query, Some(Some(recent)), None)).unwrap();
     r.woken();
     assert!(r.asking.is_empty() && !first(&r).waits("seven") && first(&r).recent.as_ref().unwrap().battles == 12.0);
@@ -1010,7 +1196,8 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     r.woken();
     assert_eq!(first(&r).recent.unwrap().battles, 12.0);
     // a failed ask keeps nothing; the next battle asks again
-    let query = SevenQuery { battle: r.seven_battle, id: "2002".into(), ship_id: None, yuyuko: true };
+    let previous = r.lineup_generation;
+    let query = SevenQuery { generation: previous, id: "2002".into(), ship_id: None, yuyuko: true };
     tell.send(News::Seven(query, None, None)).unwrap();
     tell.send(News::Battle(r.live_starts(), b.clone(), Vec::new())).unwrap();
     r.woken();
@@ -1019,9 +1206,17 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     r.view.prefs.yuyuko = false;
     r.click(Hit::Player(true, 0));
     assert!(r.asking.is_empty());
-    let query = SevenQuery { battle: r.seven_battle, id: "2001".into(), ship_id: Some(b.enemies.players[0].ship.id.clone()), yuyuko: false };
-    tell.send(News::Seven(query, None, Some(crate::battle::ShipModes::default()))).unwrap();
+    let key = ("2001".to_owned(), b.enemies.players[0].ship.id.clone());
+    let response = |generation| {
+        let query = SevenQuery { generation, id: key.0.clone(), ship_id: Some(key.1.clone()), yuyuko: false };
+        News::Seven(query, None, Some(crate::battle::ShipModes::default()))
+    };
+    tell.send(response(previous)).unwrap();
     r.woken();
+    assert!(r.asking_modes.contains(&key) && !r.ship_modes.contains_key(&key));
+    tell.send(response(r.lineup_generation)).unwrap();
+    r.woken();
+    assert!(!r.asking_modes.contains(&key) && r.ship_modes.contains_key(&key));
     assert!(!r.sevens.contains_key("2001"), "ship-only response must not insert None into sevens");
     r.view.prefs.yuyuko = true;
     r.click(Hit::Player(true, 0)); // closes
@@ -1080,7 +1275,7 @@ fn roster_update_only_asks_when_the_open_player_becomes_identifiable() {
     r.woken();
     assert_eq!(r.view.open, Some((true, 1)));
     assert!(r.asking.contains(&id) && r.asking_modes.contains(&(id.clone(), ship.clone())));
-    let query = SevenQuery { battle: r.seven_battle, id, ship_id: Some(ship), yuyuko: true };
+    let query = SevenQuery { generation: r.lineup_generation, id, ship_id: Some(ship), yuyuko: true };
     tell.send(News::Seven(query, None, None)).unwrap();
     tell.send(News::Update(r.live_starts(), b.clone())).unwrap();
     r.woken();
@@ -1120,12 +1315,12 @@ fn a_previous_battles_answer_cannot_finish_or_overwrite_this_battles_requests() 
     let b = crate::view::tests::fixture();
     let id = b.enemies.players[0].account_id.clone().unwrap();
     let ship = b.enemies.players[0].ship.id.clone();
-    let query = |battle, yuyuko| SevenQuery { battle, id: id.clone(), ship_id: Some(ship.clone()), yuyuko };
+    let query = |generation, yuyuko| SevenQuery { generation, id: id.clone(), ship_id: Some(ship.clone()), yuyuko };
     let open = |r: &mut Radar| {
         tell.send(News::Battle(r.live_starts(), b.clone(), vec![])).unwrap();
         r.woken();
         r.click(Hit::Player(true, 0));
-        r.seven_battle
+        r.lineup_generation
     };
     let old = open(&mut r);
     let current = open(&mut r);
@@ -1532,6 +1727,42 @@ fn a_new_opacity_is_taken_over_and_kept_by_the_migration() {
 }
 
 #[test]
+fn account_first_is_for_new_installs_only() {
+    use crate::view::Fig::*;
+    let account = [Battles, Win, Pr, ShipBattles, ShipWin, ShipDamage].map(Some);
+    let ship = [ShipBattles, ShipWin, ShipDamage, Battles, Win, Xp].map(Some);
+    let fresh = Saved::default();
+    assert_eq!(fresh.prefs.shown(false), account);
+    assert_eq!(fresh.prefs.shown(true), account);
+    assert_eq!(Layout::default().figs, account);
+    let old: Saved = serde_json::from_str(r#"{"prefs":{"personal":true}}"#).unwrap();
+    assert_eq!(old.upgraded().prefs.figs, ship);
+    assert_eq!(serde_json::from_str::<Saved>("{}").unwrap().prefs.figs, ship);
+    let old: Layout = serde_json::from_str(r#"{"ape":true}"#).unwrap();
+    assert_eq!(old.figs, ship);
+    let old: Layout = serde_json::from_str(r#"{"figs":[],"figs_live":["Hp"]}"#).unwrap();
+    assert_eq!(old.figs, [None; 6]);
+    assert_eq!(old.figs_live.unwrap()[0], Some(Hp));
+}
+
+#[test]
+fn dark_mode_and_custom_roster_survive_each_others_updates() {
+    let layout: Layout = serde_json::from_str(
+        r#"{"ape":false,"group":false,"figs":["Win",null,"Pr"],"figs_live":["Hp"],"mini":["Goal"],"mini_opacity":41}"#,
+    ).unwrap();
+    let mut r = radar(900.0);
+    r.click(Hit::Toggle(Toggle::Dark));
+    r.apply_layout(None, Some(layout));
+    assert!(r.view.prefs.dark);
+    r.click(Hit::Toggle(Toggle::Dark));
+    let p = r.view.prefs;
+    assert!(!p.dark);
+    assert_eq!(p.shown(false), layout.figs);
+    assert_eq!(p.shown(true), layout.figs_live.unwrap());
+    assert_eq!((p.ape, p.group, p.mini, p.mini_opacity), (layout.ape, layout.group, layout.mini, layout.mini_opacity));
+}
+
+#[test]
 fn ape_default_migration_runs_once_and_preserves_custom_layout() {
     use crate::view::{Band, Fig};
     // fresh install defaults to 海猴式 with divisions grouped (`ape: true, group: None`, `together() == true`)
@@ -1731,8 +1962,8 @@ fn review_mt1_6_history_before_recent_does_not_hijack_default_random_mode() {
     let mut rb = crate::view::tests::fixture();
     rb.mode = "ranked".into();
     rb.date_time = "11.12.2026 18:00:00".into();
-    let ranked_only = vec![Past { id: "20261211_180000".into(), battle: rb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0), account: None }];
-    tell.send(News::History(ranked_only)).unwrap();
+    let ranked_only = vec![Past { replay_id: None, recovery: None, id: "20261211_180000".into(), battle: rb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0), account: None }];
+    tell.send(News::History(0, Some(ranked_only))).unwrap();
     r.woken();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp, "News::History before /recent must keep default 随机");
     let full = crate::view::tests::answer().answer;
@@ -1762,12 +1993,12 @@ fn review_mt1_7_account_click_with_two_account_history_falls_back_mode() {
     pb.mode = "pvp".into();
     pb.date_time = "12.12.2026 04:29:00".into();
     let hist = vec![
-        Past { id: "20261211_190000".into(), account: Some(acc_a.id), battle: cb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
-        Past { id: "20261212_042900".into(), account: Some(acc_b.id), battle: pb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
+        Past { replay_id: None, recovery: None, id: "20261211_190000".into(), account: Some(acc_a.id), battle: cb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
+        Past { replay_id: None, recovery: None, id: "20261212_042900".into(), account: Some(acc_b.id), battle: pb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
     ];
     r.account = Some(acc_a.id);
     r.chosen_account.store(acc_a.id, Ordering::Relaxed);
-    tell.send(News::History(hist)).unwrap();
+    tell.send(News::History(0, Some(hist))).unwrap();
     tell.send(News::Recent(Some(ans_a))).unwrap();
     r.woken();
     r.go(Tab::History);
@@ -3271,7 +3502,6 @@ fn audit_b0116_3_the_two_windows_leave_each_other_alone() {
     assert!(r.saved.mini && !changed(&mut r));
     r.hotkey(HK_TOGGLE);
     r.hotkey(HK_TOGGLE);
-    r.click(Hit::Big);
     assert!(r.saved.mini && !changed(&mut r));
 
     // the padlock is the mini window's: none in the tab bar, and all of the big window still answers
@@ -3284,6 +3514,63 @@ fn audit_b0116_3_the_two_windows_leave_each_other_alone() {
     // and closing one leaves the other, and the lock, as they were
     r.press(Hit::Mini);
     assert!(!r.saved.mini && r.saved.locked && r.view.tab == Tab::Roster && !changed(&mut r));
+}
+
+#[test]
+fn roster_layout_button_press_rebounds_without_moving_the_target() {
+    let mut r = radar(720.0);
+    r.view.size.0 = 1060.0;
+    r.go(Tab::Roster);
+    r.settle();
+    let rect = r.at(Hit::Figs).unwrap();
+    r.pointer(Pointer::Down, rect.x + 8.0, rect.y + 12.0);
+    r.frame();
+    assert!(r.scene().items.iter().any(|i| matches!(i.kind, kit::scene::Kind::PushGroup { scale, .. } if scale < 1.0)));
+    assert_eq!(r.at(Hit::Figs), Some(rect));
+    // Release outside the button so the test never opens the browser.
+    r.pointer(Pointer::Up, 0.0, 0.0);
+    r.settle();
+    assert_eq!(r.at(Hit::Figs), Some(rect));
+    assert!(!r.scene().items.iter().any(|i| matches!(i.kind, kit::scene::Kind::PushGroup { scale, .. } if scale != 1.0)));
+}
+
+#[test]
+fn nav_theme_switch_shares_the_setting_and_survives_overflow() {
+    let mut r = radar(720.0);
+    r.view.size.0 = 1200.0;
+    r.go(Tab::Settings);
+    r.settle();
+    let settings = r.at(Hit::Tab(Tab::Settings)).unwrap();
+    let mini = r.at(Hit::Mini).unwrap();
+    let middle = (settings.right() + mini.x) / 2.0;
+    let theme = r.hit(middle, mini.y + mini.h / 2.0).expect("theme button between Settings and Mini");
+    let button = r.at(theme).unwrap();
+    assert!(button.x >= settings.right() && button.right() <= mini.x);
+    assert!(!r.view.prefs.dark);
+    r.press(theme);
+    assert!(r.view.prefs.dark && r.saved.prefs.dark);
+    assert_eq!(r.view.tab, Tab::Settings);
+    r.press(Hit::Toggle(Toggle::Dark));
+    assert!(!r.view.prefs.dark && !r.saved.prefs.dark);
+    // A 720-wide Chinese window has room for every link. No menu just for the theme.
+    r.view.size.0 = 720.0;
+    r.view.prefs.lang = Lang::Zh;
+    r.settle();
+    assert!(r.at(Hit::NavMore).is_none());
+    r.press(theme);
+    assert!(r.view.prefs.dark && r.saved.prefs.dark);
+
+    // A short landscape window keeps the sidebar and needs a menu for other links.
+    r.view.size = (640.0, 540.0);
+    r.settle();
+    assert!(r.at(theme).is_none());
+    r.press(Hit::NavMore);
+    assert!(r.at(theme).unwrap().y > mini.bottom());
+    assert!(r.at(Hit::Tab(Tab::Help)).unwrap().y > mini.bottom());
+    r.press(theme);
+    assert!(!r.view.nav_menu);
+    assert!(!r.view.prefs.dark && !r.saved.prefs.dark);
+    assert_eq!(r.view.tab, Tab::Settings);
 }
 
 #[test]
@@ -3769,13 +4056,13 @@ fn m8_lesta_poll_friends_and_news_preserve_unsupported_link() {
     assert_eq!(r.lists().friends, Some(Link::Unsupported));
 
     // Background poll_friends worker must not report a bogus change erasing Link::Unsupported when streamer == false.
-    assert!(check_friends_change(Some(game.clone()), false, r.friends_epoch, r.friends.0, r.mod_in, false).is_none());
+    assert!(check_friends_change(Some(game.clone()), false, false, r.friends_epoch, r.friends.0, r.mod_in, false).is_none());
     r.drop_failed = true;
-    assert!(check_friends_change(Some(game.clone()), false, r.friends_epoch, r.friends.0, r.mod_in, true).is_none());
+    assert!(check_friends_change(Some(game.clone()), false, false, r.friends_epoch, r.friends.0, r.mod_in, true).is_none());
 
     // When the leftover mod is removed, News::Friends updates mod_in/drop_failed while preserving Link::Unsupported.
     std::fs::remove_dir_all(&ours).unwrap();
-    let msg = check_friends_change(Some(game.clone()), false, r.friends_epoch, r.friends.0, r.mod_in, r.drop_failed)
+    let msg = check_friends_change(Some(game.clone()), false, false, r.friends_epoch, r.friends.0, r.mod_in, r.drop_failed)
         .expect("removing leftover mod must emit News::Friends");
     tell.send(msg).unwrap();
     r.woken();
@@ -3872,7 +4159,7 @@ fn the_running_battle_opened_from_the_history_keeps_its_sunk_grey() {
     let id = running.id().unwrap();
     let old = "20250101_120000";
     let next = Battle { date_time: "01.01.2027 12:00:00".into(), ..running.clone() };
-    let past = |id: &str, result, duration| Past { id: id.into(), battle: running.clone(), result, duration, account: None };
+    let past = |id: &str, result, duration| Past { replay_id: None, recovery: None, id: id.into(), battle: running.clone(), result, duration, account: None };
     let account = running.allies.players[0].account_id.as_ref().unwrap().parse().unwrap();
     let did = vec![PlayerNow { account, damage: 50_000.0, exact: true, band: Some(3), sunk: Some(200.0), ..Default::default() }];
     // the page as the window paints it: is the block of the sunk one grey?
@@ -3887,7 +4174,7 @@ fn the_running_battle_opened_from_the_history_keeps_its_sunk_grey() {
     (ended.live.p, ended.live.sec, ended.clock) = (None, None, ended.clock + 1.0);
     // how the page of the running battle gets its colour: the battle ends, the next one takes its place (left early), or
     // the list has its result or its length without a live end frame
-    let listed = |result, duration| News::History(vec![past(&id, result, duration)]);
+    let listed = |result, duration| News::History(0, Some(vec![past(&id, result, duration)]));
     for over in [News::Frame(1, ended), News::Battle(1, next, Vec::new()), listed(Some(Outcome::Win), None), listed(None, Some(600.0))] {
         let (tell, news) = channel();
         let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
@@ -4190,6 +4477,62 @@ fn a_stream_that_stands_still_is_noticed() {
 }
 
 #[test]
+fn settlement_refreshes_open_history_and_ignores_a_stale_list() {
+    let (tell, news) = channel();
+    let mut radar = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    radar.go(Tab::History);
+    let mut got = answer();
+    let mut past = logged(&got).pop().unwrap();
+    past.result = None;
+    tell.send(News::History(0, Some(vec![past.clone()]))).unwrap();
+    radar.woken();
+    radar.open(Id::of(&past.id));
+    got.answer.history_revision = 1;
+    tell.send(News::Recent(Some(got.answer))).unwrap();
+    radar.woken();
+    assert_eq!(radar.history_revision, Some(1));
+    past.result = Some(crate::battle::Outcome::Win);
+    tell.send(News::History(1, Some(vec![past]))).unwrap();
+    tell.send(News::History(0, Some(vec![]))).unwrap();
+    radar.woken();
+    assert_eq!(radar.history.as_ref().unwrap().len(), 1);
+    assert_eq!(radar.opened.as_ref().unwrap().1.past.unwrap().0, Some(crate::battle::Outcome::Win));
+}
+
+#[test]
+fn settlement_open_uses_replay_for_figures_and_log_for_detail() {
+    for late in [false, true] {
+        let (tell, news) = channel();
+        let mut radar = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        let got = answer();
+        let mut past = logged(&got).pop().unwrap();
+        let replay = past.id.clone();
+        past.replay_id = Some(replay.clone());
+        past.id = "20261212_041500".into();
+        radar.history = Some(vec![past]);
+        if !late {
+            radar.recent = Some(got);
+        }
+        radar.open(Id::of("20261212_041500"));
+        if late {
+            tell.send(News::Recent(Some(answer().answer))).unwrap();
+            radar.woken();
+        }
+        let (id, m) = radar.opened.as_ref().unwrap();
+        assert_eq!(id, "20261212_041500");
+        assert_eq!(m.brief.as_ref().unwrap().id, replay);
+
+        // A later settlement can add support to the replay row while the live log is still open.
+        let mut fresh = answer().answer;
+        let line = fresh.battles.get_mut(&replay).unwrap();
+        line.support = Some(radar_core::support::Support { cap: 120.0, ..Default::default() });
+        tell.send(News::Recent(Some(fresh))).unwrap();
+        radar.woken();
+        assert_eq!(radar.opened.as_ref().unwrap().1.brief.as_ref().unwrap().support.unwrap().cap, 120.0);
+    }
+}
+
+#[test]
 fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
     let (tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
@@ -4221,6 +4564,24 @@ fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
     tell.send(recent(true)).ok().unwrap();
     r.woken();
     assert!(!wants(&r) && r.live.brief.is_some());
+
+    // The recent row can be present before the verified support arrives in the settlement.
+    let mut told = crate::review::Review { settled: true, ..Default::default() };
+    told.awards = Some(crate::review::Awards { personal_support: true, ..Default::default() });
+    tell.send(News::Review(id.clone(), told)).unwrap();
+    r.woken();
+    assert!(wants(&r));
+    let mut fresh = without.clone();
+    let mut line = r.live.brief.clone().unwrap();
+    line.v = "support".into();
+    line.support = Some(radar_core::support::Support { cap: 120.0, ..Default::default() });
+    fresh.battles.insert(id.clone(), line);
+    let requests = r.asked.borrow().len();
+    tell.send(News::Recent(Some(fresh))).unwrap();
+    r.woken();
+    assert_eq!(r.live.brief.as_ref().unwrap().v, "support");
+    assert!(!wants(&r));
+    assert_eq!(requests, r.asked.borrow().len(), "refresh must not request the review again");
 
     // a battle that never gets one is given up on
     r.live.brief = None;
@@ -6185,4 +6546,201 @@ fn update_modal_without_release_does_not_claim_modal_or_cover_replies() {
         assert!(r.key_down(0x1B, 0), "Esc must close replies_open when {ghost_update:?} has release=None");
         assert!(!r.view.replies_open && !r.replies[0].just_read);
     }
+}
+
+#[test]
+fn store_version_hides_sponsor_links_privacy_and_never_touches_game_folder() {
+    use crate::view::Ask;
+    let root = std::env::temp_dir().join(format!("potato-radar-store-compliance-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let game = root.join("game");
+    let data = root.join("data");
+    let pnf = game.join(r"bin\13699633\res_mods\PnFMods");
+    std::fs::create_dir_all(&pnf).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default().for_store());
+    r.view.store = true;
+    r.view.size = (1060.0, 900.0);
+    r.open_hook = true;
+    r.data_dir_override = Some(data.clone());
+    r.games = vec![Found { path: game.clone(), source: Source::GameCenter, played: None }];
+
+    // 1. Sponsor tabs & donation links are ignored in Store mode.
+    r.go(Tab::Help);
+    r.settle();
+    r.click(Hit::HelpTab(view::HelpTab::Sponsor));
+    assert_eq!(r.view.help_tab, view::HelpTab::Help);
+    r.click(Hit::SponsorAfdian);
+    r.click(Hit::SponsorBmc);
+    assert!(r.opened_urls.borrow().is_empty());
+
+    // 2. Privacy Policy link opens the locale-matched Cloudflare Pages URL.
+    for (lang, expected) in [
+        (crate::lang::Lang::Zh, "https://potatoradar.pages.dev/privacy"),
+        (crate::lang::Lang::Tw, "https://potatoradar.pages.dev/zh-tw/privacy"),
+        (crate::lang::Lang::En, "https://potatoradar.pages.dev/en/privacy"),
+        (crate::lang::Lang::Ja, "https://potatoradar.pages.dev/ja/privacy"),
+    ] {
+        r.click(Hit::Lang(lang));
+        r.click(Hit::Privacy);
+        assert_eq!(r.opened_urls.borrow().last().map(String::as_str), Some(expected));
+    }
+    r.click(Hit::Lang(crate::lang::Lang::Zh));
+    r.opened_urls.borrow_mut().clear();
+
+    // 3. Streamer mode & Notes import stage to data/friends-mod without ever writing/deleting in game dir.
+    let ours = pnf.join(radar_core::contacts::MOD);
+    r.go(Tab::Settings);
+    r.settle();
+    r.press(Hit::Toggle(Toggle::Streamer));
+    assert_eq!(r.view.mod_ask, Some(Ask::Streamer));
+    assert_eq!(r.mod_at, pnf.display().to_string());
+    r.press(Hit::ModYes);
+    assert!(r.view.prefs.streamer && r.view.mod_ask.is_none());
+    assert!(!ours.exists(), "Store mode must not create mod in game dir");
+    let staged = data.join("friends-mod");
+    assert!(staged.join(radar_core::contacts::MOD).join("Main.py").is_file());
+    assert!(staged.join("PnFModsLoader.py").is_file());
+    assert!(staged.join("README.txt").is_file());
+    assert_eq!(r.opened_urls.borrow().as_slice(), &[staged.display().to_string()]);
+
+    r.opened_urls.borrow_mut().clear();
+    r.press(Hit::OpenModFolder);
+    assert_eq!(r.opened_urls.borrow().as_slice(), &[staged.display().to_string()]);
+
+    // Notes import also stages instead of writing to game dir.
+    r.opened_urls.borrow_mut().clear();
+    r.go(Tab::Notebook);
+    r.settle();
+    r.press(Hit::Contacts);
+    assert_eq!(r.view.mod_ask, Some(Ask::Notes));
+    r.press(Hit::ModYes);
+    assert!(!ours.exists(), "Store Notes import must not create mod in game dir");
+    assert_eq!(r.opened_urls.borrow().as_slice(), &[staged.display().to_string()]);
+
+    // When the user manually copies the mod & game writes friends.json, Store mode reads it and never deletes it.
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::copy(staged.join(radar_core::contacts::MOD).join("Main.py"), ours.join("Main.py")).unwrap();
+    std::fs::write(ours.join("friends.json"), r#"{"time": 1, "friends": [1], "names": [[1, "alice"]], "groups": [], "how": "hub", "error": ""}"#).unwrap();
+    r.look_at_friends();
+    assert!(r.mod_in);
+    r.press(Hit::Contacts);
+    assert_eq!(r.found.len(), 1);
+    assert!(ours.join("Main.py").is_file(), "Store mode must not delete manually installed mod after import");
+    r.click(Hit::Toggle(Toggle::Streamer));
+    assert!(!r.view.prefs.streamer && ours.join("Main.py").is_file(), "turning off Streamer must not delete mod");
+    r.click(Hit::DropMod);
+    assert!(ours.join("Main.py").is_file(), "Hit::DropMod must be a no-op in Store mode");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn store_upgrade_detects_missing_latest_mod_and_keeps_open_folder_link() {
+    use crate::view::Ask;
+    let root = std::env::temp_dir().join(format!("potato-radar-store-upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let game = root.join("game");
+    let data = root.join("data");
+    let old = game.join(r"bin\100\res_mods\PnFMods\PotatoRadarFriends");
+    let latest_bin = game.join(r"bin\200");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&latest_bin).unwrap();
+    std::fs::write(old.join("Main.py"), "# old build mod").unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default().for_store());
+    r.view.store = true;
+    r.view.size = (1060.0, 900.0);
+    r.open_hook = true;
+    r.data_dir_override = Some(data.clone());
+    r.games = vec![Found { path: game, source: Source::GameCenter, played: None }];
+    r.look_at_friends();
+    assert!(!r.mod_in, "Store mode must only treat newest build's mod as active");
+
+    r.go(Tab::Settings);
+    r.settle();
+    r.press(Hit::Toggle(Toggle::Streamer));
+    assert_eq!(r.view.mod_ask, Some(Ask::Streamer));
+    assert!(matches!(r.lists().friends, Some(radar_core::streamer::Link::Missing) | None));
+    r.press(Hit::ModYes);
+    let staged = data.join("friends-mod");
+    assert_eq!(r.opened_urls.borrow().as_slice(), &[staged.display().to_string()]);
+    assert!(staged.join(radar_core::contacts::MOD).join("Main.py").is_file());
+    let scene = r.lists();
+    let page = crate::view::page(&r.live, &scene, &r.view, &Flat);
+    assert!(page.hits.iter().any(|h| h.1 == Hit::OpenModFolder), "Settings must offer 打开插件文件夹 after upgrade");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn opened_live_history_switches_from_pr_to_live_when_battle_starts() {
+    use crate::battle::{Frame, Past};
+    use kit::scene::Kind;
+    let texts_of = |p: &crate::view::Page| -> Vec<String> {
+        p.scene.items.iter().filter_map(|i| match &i.kind {
+            Kind::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        }).collect()
+    };
+    let mut running = crate::view::tests::fixture();
+    running.allies.players[1].score = Some(2347.0);
+    let id = running.id().unwrap();
+    let past = Past { replay_id: None, recovery: None, id: id.clone(), battle: running.clone(), result: None, duration: None, account: None };
+    let account: i64 = running.allies.players[0].account_id.as_ref().unwrap().parse().unwrap();
+
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.starts_override = Some(1);
+    r.view.size = (1060.0, 900.0);
+    r.history = Some(vec![past]);
+
+    tell.send(News::Battle(1, running, vec![])).unwrap();
+    r.woken();
+    r.open(Id::of(&id));
+    r.view.tab = Tab::Roster;
+    let before = texts_of(&crate::view::page(r.model(), &r.lists(), &r.view, &Flat));
+    assert!(before.iter().any(|s| s == "评分") && before.iter().any(|s| s == "2,347") && !before.iter().any(|s| s == "本局"), "pre-start opened battle must show PR: {before:?}");
+
+    let frame: Frame = serde_json::from_value(serde_json::json!({
+        "clock": 30.0,
+        "live": {
+            "stage": 0,
+            "sec": 30.0,
+            "p": 0.52,
+            "score": [null, null],
+            "ship_weights": [],
+            "zone_weights": [],
+            "players": [{ "account": account, "damage": 12000.0, "exact": true, "credit": 0.0 }]
+        }
+    }))
+    .unwrap();
+    tell.send(News::Frame(1, frame)).unwrap();
+    r.woken();
+    assert!(!r.opened.as_ref().unwrap().1.did.is_empty(), "opened live history must sync live did when battle starts");
+    let after = texts_of(&crate::view::page(r.model(), &r.lists(), &r.view, &Flat));
+    assert!(after.iter().any(|s| s == "本局") && !after.iter().any(|s| s == "评分"), "started live battle must flip opened history page to 本局: {after:?}");
+    assert!(after.iter().any(|s| s == "1.2w"), "started live battle must render live damage: {after:?}");
+
+    let frame2: Frame = serde_json::from_value(serde_json::json!({
+        "clock": 35.0,
+        "live": {
+            "stage": 0,
+            "sec": 35.0,
+            "p": 0.54,
+            "score": [null, null],
+            "ship_weights": [],
+            "zone_weights": [],
+            "players": [{ "account": account, "damage": 25000.0, "exact": true, "credit": 0.0 }]
+        }
+    }))
+    .unwrap();
+    tell.send(News::Frame(1, frame2)).unwrap();
+    r.woken();
+    let after2 = texts_of(&crate::view::page(r.model(), &r.lists(), &r.view, &Flat));
+    assert!(after2.iter().any(|s| s == "2.5w"), "subsequent frames must update opened live damage: {after2:?}");
 }

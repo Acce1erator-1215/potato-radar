@@ -169,9 +169,22 @@ impl LiveFeed {
         Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0, joint: None, damage: None, opening: Default::default(), stake_buf: Vec::new() })
     }
 
+    /// True once the stream's roster packet has populated combatants' account ids (and clan fields).
+    pub(crate) fn roster_ready(&self) -> bool {
+        radar_core::live::replay::roster_complete(self.follower.decoder.players())
+    }
+
+    /// Decoded roster entries keyed by `vehicles[].name` (matching unique entity id first, surviving StreamerMode).
+    pub(crate) fn roster(&self, vehicles: &[arena::Vehicle]) -> HashMap<String, radar_core::live::replay::RosterAccount> {
+        radar_core::live::replay::accounts_of_for(self.follower.decoder.players(), vehicles)
+    }
+
     /// Before the first byte.
     pub(crate) fn enable_joint(&mut self, cfg: crate::joint::JointConfig, arena: &arena::Arena) {
         self.follower.decoder.enable_research();
+        if cfg.region.is_wg() && cfg.battle_meta_base["source_kind"] == "live" && cfg.battle_meta_base["service"] == "wg" {
+            self.follower.decoder.enable_opening_loadout(arena);
+        }
         // its tables know WG's ships and shells
         self.damage = damage::live::Live::new(arena.match_group.as_deref(), damage::live::strategy_from_env()).filter(|_| !self.follower.lesta);
         if self.damage.is_some() {
@@ -516,6 +529,86 @@ mod tests {
     use super::*;
     use crate::fetch::RawPlayer;
     use radar_core::{game::Region, ships::Catalog};
+
+    /// Compare two runs of the same local WG replay with the cache frozen before either run.
+    #[test]
+    #[ignore = "RADAR_P20_REPLAYS, RADAR_DEFS and a populated local player cache"]
+    fn p20_is_display_only_through_replay() {
+        use crate::{capture, joint::JointConfig, one_battle::prediction};
+        use radar_core::{cache::PlayerCache, p20};
+        use serde_json::json;
+
+        let data = radar_core::data::dir();
+        let defs = PathBuf::from(std::env::var_os("RADAR_DEFS").unwrap());
+        let file = data.join("expected.json");
+        let expected = expected::cached(&file).unwrap();
+        let cache = PlayerCache::load(Some(data.join("players.json")));
+        let cat = Catalog::load(None);
+        let mut paths = std::fs::read_dir(std::env::var_os("RADAR_P20_REPLAYS").unwrap()).unwrap()
+            .flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wowsreplay")).collect::<Vec<_>>();
+        paths.sort();
+        for path in paths.iter().rev() {
+            let Ok((raw, stream)) = live::replay::read(path) else { continue };
+            let Ok(arena) = arena::parse_arena_bytes(&serde_json::to_vec(&raw).unwrap()) else { continue };
+            if arena.lesta() || arena.match_group.as_deref() != Some("pvp") || arena.vehicles.len() != 24 { continue; }
+            let names = arena.vehicles.iter().map(|v| v.name.clone()).collect::<Vec<_>>();
+            let raws = cache.plan(Region::Asia, &names, fetch::Options::default(), u64::MAX).players;
+            let original = battle::build(&arena, Region::Asia, raws.clone(), &cat, &expected);
+            let mut changed = original.clone();
+            let mut rated = 0;
+            for p in changed.allies.players.iter_mut().chain(&mut changed.enemies.players) {
+                if let Some(card) = p.p20.as_mut() {
+                    rated += 1;
+                    *card = if card.band == 6 { p20::Card { band: 4, display: 2098 } } else { p20::Card { band: 6, display: 2450 } };
+                }
+            }
+            if rated == 0 { continue; }
+            let run = |view: &battle::BattleView| {
+                let mode = Some(plan_a::Mode::Full);
+                let session = seat::Session::default();
+                let seats = serde_json::to_string(&seat::plan_view(view, &session)).unwrap();
+                let opening = prediction(mode, view, &view.map, &session, None);
+                let fallback = prediction(None, view, &view.map, &session, None);
+                assert!(opening.0.margin.is_some() && fallback.0.margin.is_some());
+                let mut cap = capture::Capture::new(&arena, Region::Asia, "live", mode, false, &cat, &expected);
+                cap.snapshot(&seats, capture::history(&raws, &arena, &cat), opening.0.margin, None, 0, opening.1);
+                assert_eq!(cap.data["inputs"].as_array().unwrap().len(), 1);
+                // Capture::snapshot stamps live inputs with wall time. Replay both at the same instant.
+                cap.data["inputs"][0]["applied_utc_ms"] = json!(1_798_000_000_000_u64);
+                let mut feed = LiveFeed::open(&arena, view, defs.parent().unwrap(), None, &file, None).unwrap();
+                feed.enable_joint(JointConfig::new(Region::Asia, Some(1_798_000_000), &cap.data["battle_meta"], &arena), &arena);
+                let (mut pos, mut from, mut due) = (0, 0, 1.0);
+                let mut frames = Vec::new();
+                while let Some(packet) = live::replay::next_packet(&stream, &mut pos) {
+                    if packet.time < due && pos < stream.len() { continue; }
+                    due = packet.time.floor() + 1.0;
+                    let piece = &stream[from..pos];
+                    from = pos;
+                    let Poll::Line(line) = feed.push(piece).unwrap() else { continue };
+                    feed.advance_joint(&line, &cat, &cap, view);
+                    let players = live::model::frame_players(&feed.follower.decoder).into_iter().map(|p|
+                        (p.id, p.account, p.team, p.division, p.ship, p.max_hp, p.vehicle, p.name, p.sunk, p.credit)).collect::<Vec<_>>();
+                    let joint = feed.joint_display().unwrap();
+                    frames.push((players, line["live"]["p"].clone(), joint.p, joint.display_p));
+                }
+                assert!(frames.iter().any(|f| f.0.len() >= 24 && f.2.is_some()));
+                (json!([seats, opening, fallback, cap.data["inputs"]]), frames)
+            };
+            let (before, a) = run(&original);
+            let (after, b) = run(&changed);
+            for (i, label) in ["plan_view", "opening", "fallback", "Capture"].iter().enumerate() {
+                assert!(before[i] == after[i], "{label}");
+            }
+            assert_eq!(a.len(), b.len());
+            for (idx, (left, right)) in a.iter().zip(&b).enumerate() {
+                assert!(left.0 == right.0, "frame_players at frame {idx}");
+                assert_eq!((&left.1, left.2, left.3), (&right.1, right.2, right.3), "probabilities at frame {idx}");
+            }
+            eprintln!("P20 rated={rated} frames={} joint={} branch={}", a.len(), a.iter().filter(|f| f.2.is_some()).count(), before[1][1]);
+            return;
+        }
+        panic!("no cached 12v12 random replay");
+    }
 
     struct TempDir(PathBuf);
 

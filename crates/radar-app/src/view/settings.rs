@@ -21,7 +21,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // (zh_sg converted to Traditional vs zh_tw) while its maps stay English
     let ship_names = matches!(lang, Lang::Zh | Lang::Tw | Lang::Ja);
     let map_names = matches!(lang, Lang::Zh | Lang::Ja);
-    let display_rows = 5 + usize::from(ship_names) + usize::from(map_names);
+    let display_rows = 6 + usize::from(ship_names) + usize::from(map_names);
     let top = card(pen, y, "显示", display_rows);
     let mut n = 0;
     let mut next = |pen: &mut Pen| {
@@ -49,25 +49,39 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         choices(pen, row, shown.into_iter().map(|(which, text)| (Hit::Maps(which), text, on(which))), v.hover);
     }
     let row = next(pen);
+    toggle(pen, row, Toggle::Dark, "深色模式", v.prefs.dark, "set_dark");
+    let row = next(pen);
     toggle(pen, row, Toggle::Karma, "显示人品", v.prefs.karma, "set_karma");
     let row = next(pen);
     toggle(pen, row, Toggle::Yuyuko, "近7天战绩", v.prefs.yuyuko, "set_recent");
     let row = next(pen);
-    // 删除 mod right of 主播模式's name, its hit before the row's (the first hit wins) and its tip after (the last wins)
-    // shown while a delete is said to have failed too: the red text sends the user here (Gemini's second review)
-    let drop = (d.mod_in || d.drop_failed).then(|| {
-        let ink = choice(16.0, false, v.hover == Some(Hit::DropMod));
-        let x = left + 32.0 + pen.width("主播模式", (18.0, 400, INK));
-        let r = Rect::new(x - 8.0, row, pen.width("删除 mod", ink) + 16.0, 48.0);
-        pen.hit(r, Hit::DropMod);
-        (r, x, ink)
-    });
-    toggle(pen, row, Toggle::Streamer, "主播模式", v.prefs.streamer, "set_streamer");
-    if let Some((r, x, ink)) = drop {
-        pen.tip(r, "set_drop_mod");
-        pen.text("删除 mod", x, row + 12.0 + base(24.0, 16.0), Align::Left, ink);
+    // Store builds never write or delete game files: offer "打开插件文件夹 ›" when Streamer Mode is on without the mod,
+    let action_hit = if v.store {
+        (v.prefs.streamer && !d.mod_in).then(|| {
+            let ink = choice(16.0, false, v.hover == Some(Hit::OpenModFolder));
+            let label = "打开插件文件夹 ›";
+            let x = left + 32.0 + pen.width("主播模式", (18.0, 400, INK));
+            let r = Rect::new(x - 8.0, row, pen.width(label, ink) + 16.0, 48.0);
+            pen.hit(r, Hit::OpenModFolder);
+            (r, x, ink, label, "set_open_mod_store")
+        })
+    } else {
+        (d.mod_in || d.drop_failed).then(|| {
+            let ink = choice(16.0, false, v.hover == Some(Hit::DropMod));
+            let label = "删除 mod";
+            let x = left + 32.0 + pen.width("主播模式", (18.0, 400, INK));
+            let r = Rect::new(x - 8.0, row, pen.width(label, ink) + 16.0, 48.0);
+            pen.hit(r, Hit::DropMod);
+            (r, x, ink, label, "set_drop_mod")
+        })
+    };
+    toggle(pen, row, Toggle::Streamer, "主播模式", v.prefs.streamer, if v.store { "set_streamer_store" } else { "set_streamer" });
+    if let Some((r, x, ink, label, tip)) = action_hit {
+        pen.tip(r, tip);
+        pen.text(label, x, row + 12.0 + base(24.0, 16.0), Align::Left, ink);
     }
-    friends(pen, row, d.friends, d.drop_failed, drop.map_or(left + 148.0, |(r, ..)| r.right() + 16.0));
+    let friends_link = d.friends.filter(|l| !(v.store && *l == Link::Missing));
+    friends(pen, row, friends_link, !v.store && d.drop_failed, action_hit.map_or(left + 148.0, |(r, ..)| r.right() + 16.0));
     let row = next(pen);
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_scale");
     label(pen, "界面缩放", row);
@@ -84,34 +98,47 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // 2. 备份与录像, right under 显示 so that 导入录像, its first row, is on show without scrolling when a first start
     // jumps here (user, 2026-12-18: "3要加入clippy当bug来修"; checked by `a_first_start_sees_import_unscrolled`).
     // Not called 数据, which is the 数据 tab's name and its translation.
-    let top = card(pen, top + pitch * display_rows as f32 - pen.hair, "备份与录像", 3);
+    let importing = d.recent.and_then(|g| g.answer.import.as_ref());
+    let rows = if importing.is_some() { 3 } else { 4 };
+    let top = card(pen, top + pitch * display_rows as f32 - pen.hair, "备份与录像", rows);
     let room = right - left - 32.0 - 110.0;
     for (i, (text, hit, tip, idle)) in [("导出数据", Hit::Export, "set_export", "存成一个 zip ›"), ("导入数据", Hit::ImportData, "set_import_data", "从备份里合并 ›")].into_iter().enumerate() {
-        let row = slot(pen, top, i + 1);
+        let row = slot(pen, top, i + rows - 2);
         pen.hit(Rect::new(left, row, right - left, 48.0), hit);
         pen.tip(Rect::new(left, row, right - left, 48.0), tip);
         label(pen, text, row);
         let note = if d.backup[i].is_empty() { idle } else { d.backup[i] };
         pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), room, Align::Right, choice(16.0, false, v.hover == Some(hit)));
     }
-    // 导入录像: pull the last 30 days' replays into the history
+    // Keep the action first so a new install can always reach it without scrolling.
+    let days = v.import_days.unwrap_or(30);
     let row = slot(pen, top, 0);
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_import");
     label(pen, "导入录像", row);
     let import_room = (right - left - 48.0 - pen.width("导入录像", (18.0, 400, INK))).max(0.0);
-    if let Some(import) = d.recent.and_then(|g| g.answer.import.as_ref()) {
+    if let Some(import) = importing {
         pen.ell(&recent::import_progress(import), right - 16.0, row + 12.0 + base(24.0, 16.0), import_room, Align::Right, (16.0, 400, MUTE));
     } else {
         pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Import);
         let done = d.recent.and_then(|g| g.answer.import_last.as_ref()).map(recent::import_done);
         // a new install has not read the older replays: said in bold until they are asked for
         let unread = done.is_none() && d.recent.is_some_and(|g| g.answer.unread_before.is_some());
-        let say = done.as_deref().unwrap_or(if unread { UNREAD } else { "补近 30 天的历史 ›" });
+        let say = match days {
+            7 => "补近 7 天的历史 ›",
+            90 => "补近 90 天的历史 ›",
+            _ => done.as_deref().unwrap_or(if unread { UNREAD } else { "补近 30 天的历史 ›" }),
+        };
         pen.ell(say, right - 16.0, row + 12.0 + base(24.0, 16.0), import_room, Align::Right, choice(16.0, unread, v.hover == Some(Hit::Import)));
+
+        let row = slot(pen, top, 1);
+        label(pen, "导入范围", row);
+        pen.tip(Rect::new(left, row, right - left, 48.0), "set_import");
+        let ranges = [(7, "7 天"), (30, "30 天"), (90, "90 天")];
+        choices(pen, row, ranges.into_iter().map(|(n, text)| (Hit::ImportDays(n), crate::lang::t(text), days == n)), v.hover);
     }
 
     // 3. 游戏目录
-    let y = games(pen, d, v, top + pitch * 3.0 - pen.hair);
+    let y = games(pen, d, v, top + pitch * rows as f32 - pen.hair);
 
     let y = if v.store {
         let top = card(pen, y, "代查与统计", 2);
@@ -142,8 +169,8 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     toggle_row(pen, top, 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
     toggle_row(pen, top, 2, Toggle::PersonalOperator, "共享个人修正", v.prefs.personal_operator, "set_personal_operator");
 
-    // 6. 更新与反馈; the Store version has the running version alone, nothing to switch or click
-    let rows = if v.store { 3 } else { 4 };
+    // 6. 更新与反馈; the Store version shows the running version (no self-update) and a direct Privacy Policy link
+    let rows = 4;
     let top = card(pen, top + pitch * 3.0 - pen.hair, "更新与反馈", rows);
     if v.store {
         let row = slot(pen, top, 0);
@@ -178,13 +205,21 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, !stuck && v.hover == Some(Hit::Check)));
     }
     // 导出诊断日志: the log as a text file, to send along with a report
-    let row = slot(pen, top, rows - 2);
+    let row = slot(pen, top, if v.store { 1 } else { 2 });
     pen.hit(Rect::new(left, row, right - left, 48.0), Hit::ExportLog);
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_export_log");
     label(pen, "导出诊断日志", row);
     let note = if d.log_note.is_empty() { "存成一个 txt ›" } else { d.log_note };
     let note_room = (right - left - 48.0 - pen.width("导出诊断日志", (18.0, 400, INK))).max(0.0);
     pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), note_room, Align::Right, choice(16.0, false, v.hover == Some(Hit::ExportLog)));
+    if v.store {
+        let row = slot(pen, top, 2);
+        pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Privacy);
+        pen.tip(Rect::new(left, row, right - left, 48.0), "set_privacy");
+        label(pen, "隐私政策", row);
+        let privacy_room = (right - left - 48.0 - pen.width("隐私政策", (18.0, 400, INK))).max(0.0);
+        pen.ell("potatoradar.pages.dev/privacy ›", right - 16.0, row + 12.0 + base(24.0, 16.0), privacy_room, Align::Right, choice(16.0, false, v.hover == Some(Hit::Privacy)));
+    }
     // GitHub: the project's page, in the browser; after an update failed, the newest exe over a mirror beside it
     let row = slot(pen, top, rows - 1);
     let link = "Simohara/potato-radar ›";
@@ -273,9 +308,10 @@ fn slot(pen: &mut Pen, top: f32, i: usize) -> f32 {
 }
 
 /// Choices at the right of a row, as they are written: the one in use dark and underlined.
-fn choices(pen: &mut Pen, row: f32, list: impl DoubleEndedIterator<Item = (Hit, &'static str, bool)>, hover: Option<Hit>) {
+fn choices(pen: &mut Pen, row: f32, list: impl DoubleEndedIterator<Item = (Hit, impl AsRef<str>, bool)>, hover: Option<Hit>) {
     let mut x = pen.pane.1 - 16.0;
     for (hit, text, on) in list.rev() {
+        let text = text.as_ref();
         let ink = choice(16.0, on, hover == Some(hit));
         let w = pen.wide(text, ink);
         pen.put(text, x, row + 12.0 + base(24.0, 16.0), Align::Right, ink);

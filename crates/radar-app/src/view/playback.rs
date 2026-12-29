@@ -21,6 +21,18 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let r = Rect::new(x0, top + 22.0, x1 - x0, 54.0);
     let end = p.end.max(1.0);
     let at_x = |sec: f64| r.x + (sec / end) as f32 * r.w;
+    if b.allies_only() {
+        // Preserve the same seek range as the interactive curve, without its probabilities or swings.
+        let mid = top + STRIP / 2.0;
+        let x = at_x(p.at);
+        pen.fill(x0, mid, x1 - x0, 2.0, 0.0, AHEAD);
+        pen.fill(x0, mid, x - x0, 2.0, 0.0, INK);
+        pen.fill(x - 5.0, mid - 4.0, 10.0, 10.0, 5.0, GOLD);
+        pen.hit(Rect::new(x0 - 8.0, mid - 20.0, x1 - x0 + 16.0, 40.0), Hit::Scrub);
+        pen.text(&mmss(p.at), x0, mid + 32.0, Align::Left, (16.0, 600, INK));
+        pen.text(&mmss(p.end), x1, mid + 32.0, Align::Right, (16.0, 400, MUTE));
+        return;
+    }
     let at_y = |q: f64| r.y + (1.0 - q) as f32 * r.h;
     pen.item(Kind::Line { points: vec![(r.x, at_y(0.5)), (r.right(), at_y(0.5))], width: 1.0, color: Color { a: 0.6, ..DEAD }, dash: Some((4.0, 4.0)) });
     let points = |keep: &dyn Fn(f64) -> bool| p.curve.iter().filter(|(s, _)| keep(*s)).map(|(s, q)| (at_x(*s), at_y(*q))).collect::<Vec<_>>();
@@ -72,9 +84,9 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
 
     // why it moved at the swing on show
     let line = top + 134.0 + base(24.0, 16.0);
-    let tag_ink = (13.0, 400, MUTE);
-    let tag = "录像回放 · 实验";
-    pen.text(tag, x1, line, Align::Right, tag_ink);
+    let (tag, tag_ink) = if p.no_replay { ("原录像已不在 · 按当时记录回放", (13.0, 600, WARN)) } else { ("录像回放 · 实验", (13.0, 400, MUTE)) };
+    // in the narrowest window the time of a swing and what it moved keep their 190
+    let tag_w = pen.ell(tag, x1, line, x1 - x0 - 190.0, Align::Right, tag_ink) + 12.0;
     let Some(s) = current.map(|i| &p.swings[i]) else {
         pen.text("还没有拐点", x0, line, Align::Left, (16.0, 400, MUTE));
         return;
@@ -85,7 +97,6 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let why = why(s, b, v.prefs.zh);
     let change = format!("{} → {}", pct(Some(s.p0 * 100.0), 1), pct(Some(s.p1 * 100.0), 1));
     let change_ink = (16.0, 600, if s.p1 > s.p0 { US } else { THEM });
-    let tag_w = pen.width(tag, tag_ink) + 12.0;
     let change_w = pen.width(&change, change_ink);
     let room = (x1 - tag_w - x - change_w - 14.0).max(0.0);
     if room > 0.0 {

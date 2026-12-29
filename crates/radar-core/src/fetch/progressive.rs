@@ -1,16 +1,17 @@
 //! The roster's lookups, reported player by player as they land.
 use super::evidence;
-use super::parse::{is_hidden, karma_of, parse_ids, parse_search, parse_vortex_ships};
-use super::requests::{account_list, accounts, checked_wg_clan_account, ship_stats, vortex_clan, wg_account_clans, yuyuko_recent};
-use super::{Clients, Combat, Options, Plan, PlayerClan, RawPlayer, Status, Update, MAX_VORTEX_CLANS};
+use super::parse::{is_hidden, karma_of, parse_ids, parse_search};
+use super::requests::{account_list, accounts, ship_stats, yuyuko_recent};
+use super::{Clients, Combat, Options, Plan, RawPlayer, Status, Update};
 use crate::api::{self, vortex_base, wg_base};
 use crate::game::Region;
 use crate::plan_a::Mode;
 use anyhow::{Context, Result};
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
+use relay_proto::vortex::ShipSnapshot;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -32,7 +33,7 @@ const LESTA_TURNS: usize = 3;
 const WIRE_TICK: Duration = Duration::from_millis(100);
 
 /// The account, its timestamp, its ships, and ship evidence; None when nobody has that name. Clan membership is fetched independently.
-type Found = Result<Option<(Value, Option<u64>, HashMap<String, Combat>, evidence::ShipEvidence)>>;
+type Found = Result<Option<(Value, Option<u64>, ShipSnapshot, evidence::ShipEvidence)>>;
 
 struct Vortex<'a> {
     clients: &'a Clients,
@@ -116,7 +117,7 @@ impl Vortex<'_> {
     /// With `one` (his ships from before and the ship he plays now) only that one ship is asked for at first
     /// (`/{id}/ships/{ship}/pvp/`, ~2 KB against 100-700 KB): kept with the rest when the account's totals add up, and
     /// sent up as a `ShipDelta`; else every ship after all.
-    async fn player(&self, name: &str, mut id: Option<String>, ship_id: Option<u64>, before: Option<HashMap<String, Combat>>) -> (Option<String>, Found) {
+    async fn player(&self, name: &str, mut id: Option<String>, ship_id: Option<u64>, before: Option<ShipSnapshot>) -> (Option<String>, Found) {
         let base = vortex_base(self.region);
         let search_url = if id.is_none() {
             let Some(url) = vortex_search_url(base, name) else { return (None, Ok(None)) };
@@ -147,14 +148,15 @@ impl Vortex<'_> {
                 let ((account, at), (mut response, mut ship_at)) = tokio::try_join!(timed_acc, timed_ships(&ships_first))?;
                 let record = relay_proto::Account::from_vortex(&account);
                 let n = id.parse::<u64>().ok();
-                let ships_of = |v: &Value| parse_vortex_ships(&v["data"][id]).context("战绩服务返回了未知内容");
+                let ships_of = |v: &Value| ShipSnapshot::from_vortex(&v["data"][id]).context("战绩服务返回了未知内容");
                 let mut delta = None;
                 let ships = if is_hidden(&account) {
-                    HashMap::new()
+                    ShipSnapshot::default()
                 } else if let Some((before, ship)) = one {
                     let merged = record.as_ref().zip(n).and_then(|(record, n)| {
-                        let d = relay_proto::ShipDelta { id: n, account: record.clone(), ship: ships_of(&response).ok()?.remove_entry(&ship.to_string()) };
-                        relay_proto::check::merge_single_ship(&relay_proto::Stats { account: record.clone(), ships: before }, &d).map(|m| (m.ships, d))
+                        let d = ships_of(&response).ok()?.into_delta(n, record.clone(), ship);
+                        let merged = relay_proto::check::merge_single_ship(&before.into_stats(record.clone()), &d)?;
+                        Some((ShipSnapshot { ships: merged.ships, base_xp: merged.ship_base_xp }, d))
                     });
                     match merged {
                         Some((ships, d)) => {
@@ -180,7 +182,7 @@ impl Vortex<'_> {
                     match delta {
                         Some(d) => sink.deltas.push(d),
                         None if !sink.stats.iter().any(|(existing, _)| *existing == n) => {
-                            sink.stats.push((n, relay_proto::Stats { account: record, ships: ships.clone() }));
+                            sink.stats.push((n, ships.clone().into_stats(record)));
                         }
                         None => {}
                     }
@@ -216,7 +218,7 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
 }
 
 /// Opening lookup for a live battle: cached rows scheduled for background refresh (`refreshing[i] == true`) skip
-/// opening account/clan extras so they are fetched once during refresh instead of twice.
+/// opening account extras so they are fetched once during refresh instead of twice.
 pub async fn fetch_opening(clients: &Clients, region: Region, plan: &Plan, opts: Options, refreshing: &[bool], on: impl FnMut(usize, Update)) {
     fetch_progressive_inner(clients, region, plan, opts, refreshing, on).await;
 }
@@ -227,42 +229,25 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
         /// The public API's answers for the players in `listing` and in `asking`.
         Ids(Result<Value>),
         Accounts(Result<(Value, Option<u64>)>),
-        WgClans(Vec<(usize, String)>, Result<Value>),
         Ships(usize, Result<(HashMap<String, Combat>, evidence::ShipEvidence)>),
         Extras(usize, Update),
-        Clan(usize, String, Option<PlayerClan>, bool, bool),
     }
     let Clients { vortex, wg, yuyuko, .. } = clients;
     let turns = if region == Region::Ru { LESTA_TURNS.min(vortex.config.concurrency) } else { vortex.config.concurrency };
     let vortex = &Vortex { clients, region, turns: Semaphore::new(turns), failures: AtomicU32::new(0), patience: if api::wg_base(region).is_some() { VORTEX_PATIENCE } else { ALONE_PATIENCE } * clients.patience, sink: clients.sink.clone() };
     let full = opts.mode == Mode::Full;
-    // Lesta: the clans wait for `fetch_full_inputs`, after the stats, which then have `http`'s slots to themselves
-    let clan_now = full && region != Region::Ru;
     let mut players = plan.players.clone();
     let mut extras_left = plan.need_extras.clone();
-    let mut stats_emitted: Vec<bool> = plan.need_stats.iter().map(|need| !*need).collect();
     let mut work: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
     // Players vortex failed for, by what is asked of the public API: waiting for the next call, and in the one under way.
     let (mut unnamed, mut listing): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     let (mut waiting, mut asking): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-    // Decoupled clan queues: bounded Vortex clan lookups with a battle-shared concurrency semaphore and independent
-    // failure breaker, plus buffered WG clan replies waiting for their row's Stats.
-    let (clan_slots, clan_failures) = match &clients.battle {
-        Some(b) => (b.clan_slots.clone(), b.clan_failures.clone()),
-        None => (Arc::new(Semaphore::new(MAX_VORTEX_CLANS)), Arc::new(AtomicU32::new(0))),
-    };
-    let mut vortex_clan_queue: VecDeque<(usize, String, bool)> = VecDeque::new();
-    let mut vortex_clan_seen: HashSet<(Region, String)> = HashSet::new();
-    let mut vortex_clans_in_flight: usize = 0;
-    let mut pending_wg_clans: HashMap<usize, (String, PlayerClan)> = HashMap::new();
 
     let extras_job = |i: usize, p: &RawPlayer| {
-        // a player whose stats are being fetched (or refreshed right after prebattle) gets account/clan there;
-        // clan lookups for non-deferred extras rows are routed through the bounded `vortex_clan_queue` below.
+        // a player whose stats are being fetched (or refreshed right after prebattle) gets account extras there
         let deferred = refreshing.get(i).copied().unwrap_or(false);
         let karma = opts.karma && !plan.need_stats[i] && !deferred && p.status == Status::Ready && p.karma.is_none();
         let need_deep = full && !plan.need_stats[i] && !deferred && p.deep.is_none() && matches!(p.status, Status::Ready | Status::Hidden);
-        let _ = clan_now;
         let id = p.account_id.clone().unwrap_or_default();
         async move {
             let account = async {
@@ -319,55 +304,8 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
         // players whose stats came from the cache already have an account id
         if extras_left[i] && p.account_id.is_some() {
             work.push(extras_job(i, p));
-            let deferred = refreshing.get(i).copied().unwrap_or(false);
-            if clan_now && !plan.need_stats[i] && !deferred && p.clan.is_none() && matches!(p.status, Status::Ready | Status::Hidden) {
-                if let Some(aid) = p.account_id.clone() {
-                    if clan_failures.load(Ordering::Relaxed) < VORTEX_GIVE_UP && vortex_clan_seen.insert((region, aid.clone())) {
-                        vortex_clan_queue.push_back((i, aid, false));
-                    }
-                }
-            }
         }
     }
-    while vortex_clans_in_flight < MAX_VORTEX_CLANS && clan_failures.load(Ordering::Relaxed) < VORTEX_GIVE_UP {
-        let Some((i, id, can_upload)) = vortex_clan_queue.pop_front() else { break };
-        vortex_clans_in_flight += 1;
-        let url = format!("{}{id}/clans/", vortex_base(region));
-        let patience = vortex.patience;
-        let slots = clan_slots.clone();
-        let failures = clan_failures.clone();
-        work.push(
-            async move {
-                let _permit = slots.acquire().await.expect("clan semaphore closed");
-                if failures.load(Ordering::Relaxed) >= VORTEX_GIVE_UP {
-                    return Step::Clan(i, id, None, can_upload, false);
-                }
-                let res = match tokio::time::timeout(patience, clients.vortex.wg_json(&url)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(api::busy("军团查询超时")),
-                };
-                let transient_err = res.as_ref().is_err_and(api::transient);
-                let clan = vortex_clan(region, res);
-                Step::Clan(i, id, clan, can_upload, transient_err)
-            }
-            .boxed(),
-        );
-    }
-
-    let emit_stats = |i: usize,
-                      players: &mut [RawPlayer],
-                      stats_emitted: &mut [bool],
-                      pending_wg_clans: &mut HashMap<usize, (String, PlayerClan)>,
-                      on: &mut dyn FnMut(usize, Update)| {
-        stats_emitted[i] = true;
-        on(i, Update::Stats(players[i].clone()));
-        if let Some((cid, clan)) = pending_wg_clans.remove(&i) {
-            if matches!(players[i].status, Status::Ready | Status::Hidden) && players[i].account_id.as_deref() == Some(cid.as_str()) {
-                players[i].clan = Some(clan.clone());
-                on(i, Update::Clan { account_id: cid, clan });
-            }
-        }
-    };
 
     while let Some(step) = work.next().await {
         // the player whose stats lookup this step ended
@@ -385,15 +323,8 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     (Ok(Some((account, at, ships, ship))), _) if p.read_account(&account, opts) => {
                         p.evidence.account(&account, "vortex", at);
                         p.evidence.ships(ship);
-                        p.ships = ships;
-                        if clan_now && p.clan.is_none() && clan_failures.load(Ordering::Relaxed) < VORTEX_GIVE_UP {
-                            if let Some(aid) = p.account_id.clone() {
-                                if vortex_clan_seen.insert((region, aid.clone())) {
-                                    let can_upload = clients.sink.is_some() && relay_proto::Account::from_vortex(&account).is_some() && aid.parse::<u64>().is_ok();
-                                    vortex_clan_queue.push_back((i, aid, can_upload));
-                                }
-                            }
-                        }
+                        p.ships = ships.ships;
+                        p.ship_base_xp = ships.base_xp;
                         Some(i)
                     }
                     (Ok(None), _) => {
@@ -430,7 +361,7 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     players[i].evidence.source = Some("wg");
                     fail(&mut players[i], &e);
                     players[i].evidence.received_at = evidence::now();
-                    emit_stats(i, &mut players, &mut stats_emitted, &mut pending_wg_clans, &mut on);
+                    on(i, Update::Stats(players[i].clone()));
                 }
                 None
             }
@@ -443,7 +374,7 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     if p.account_id.is_none() {
                         p.not_found();
                         p.evidence.received_at = evidence::now();
-                        emit_stats(i, &mut players, &mut stats_emitted, &mut pending_wg_clans, &mut on);
+                        on(i, Update::Stats(p.clone()));
                         continue;
                     }
                     if extras_left[i] {
@@ -457,7 +388,7 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                 for i in asking.drain(..) {
                     players[i].evidence.source = Some("wg");
                     fail(&mut players[i], &e);
-                    emit_stats(i, &mut players, &mut stats_emitted, &mut pending_wg_clans, &mut on);
+                    on(i, Update::Stats(players[i].clone()));
                 }
                 None
             }
@@ -478,30 +409,16 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                         continue;
                     }
                     players[i].evidence.received_at = evidence::now();
-                    emit_stats(i, &mut players, &mut stats_emitted, &mut pending_wg_clans, &mut on);
+                    on(i, Update::Stats(players[i].clone()));
                 }
                 None
             }
-            Step::WgClans(pairs, Ok(clans)) => {
-                for (i, id) in pairs {
-                    let Some(clan) = checked_wg_clan_account(&clans, &id) else { continue };
-                    if stats_emitted[i] {
-                        if matches!(players[i].status, Status::Ready | Status::Hidden) && players[i].account_id.as_deref() == Some(id.as_str()) {
-                            players[i].clan = Some(clan.clone());
-                            on(i, Update::Clan { account_id: id, clan });
-                        }
-                    } else {
-                        pending_wg_clans.insert(i, (id, clan));
-                    }
-                }
-                None
-            }
-            Step::WgClans(_, Err(_)) => None,
             Step::Ships(i, ships) => {
                 players[i].evidence.source = Some("wg");
                 match ships {
                     Ok((ships, ship)) => {
                         players[i].evidence.ships(ship);
+                        players[i].ship_base_xp.clear();
                         (players[i].ships, players[i].status) = (ships, Status::Ready);
                     }
                     Err(e) => fail(&mut players[i], &e),
@@ -513,33 +430,10 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                 on(i, update);
                 None
             }
-            Step::Clan(i, id, clan, can_upload, transient_err) => {
-                vortex_clans_in_flight = vortex_clans_in_flight.saturating_sub(1);
-                if let Some(clan) = clan {
-                    if can_upload {
-                        if let (Some(sink), Ok(n)) = (&clients.sink, id.parse::<u64>()) {
-                            let mut sink = sink.lock().unwrap();
-                            if !sink.clans.iter().any(|(existing, _)| *existing == n) {
-                                sink.clans.push((n, clan.clone()));
-                            }
-                        }
-                    }
-                    if matches!(players[i].status, Status::Ready | Status::Hidden) && players[i].account_id.as_deref() == Some(id.as_str()) {
-                        players[i].clan = Some(clan.clone());
-                        on(i, Update::Clan { account_id: id, clan });
-                    }
-                } else if transient_err {
-                    let count = clan_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count >= VORTEX_GIVE_UP {
-                        vortex_clan_queue.clear();
-                    }
-                }
-                None
-            }
         };
         if let Some(i) = done {
             players[i] = report_stats(&players[i]);
-            emit_stats(i, &mut players, &mut stats_emitted, &mut pending_wg_clans, &mut on);
+            on(i, Update::Stats(players[i].clone()));
         }
         // one call of each kind at a time: whoever fails meanwhile shares the next one
         if listing.is_empty() && !unnamed.is_empty() {
@@ -548,7 +442,7 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                 if !wg_listable(&players[i].name) {
                     players[i].not_found();
                     players[i] = report_stats(&players[i]);
-                    emit_stats(i, &mut players, &mut stats_emitted, &mut pending_wg_clans, &mut on);
+                    on(i, Update::Stats(players[i].clone()));
                 } else if listing.len() < MAX_WG_BATCH {
                     listing.push(i);
                 } else {
@@ -564,37 +458,8 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
         if asking.is_empty() && !waiting.is_empty() {
             let take = waiting.len().min(MAX_WG_BATCH);
             asking = waiting.drain(..take).collect();
-            let pairs: Vec<(usize, String)> = asking.iter().filter_map(|&i| Some((i, players[i].account_id.clone()?))).collect();
-            let ids = pairs.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>().join(",");
-            let ids_acc = ids.clone();
-            work.push(async move { Step::Accounts(accounts(wg, region, &ids_acc, full).await.map(|v| (v, evidence::now()))) }.boxed());
-            if full && !pairs.is_empty() {
-                work.push(async move { Step::WgClans(pairs, wg_account_clans(wg, region, &ids).await) }.boxed());
-            }
-        }
-        while vortex_clans_in_flight < MAX_VORTEX_CLANS && clan_failures.load(Ordering::Relaxed) < VORTEX_GIVE_UP {
-            let Some((i, id, can_upload)) = vortex_clan_queue.pop_front() else { break };
-            vortex_clans_in_flight += 1;
-            let url = format!("{}{id}/clans/", vortex_base(region));
-            let patience = vortex.patience;
-            let slots = clan_slots.clone();
-            let failures = clan_failures.clone();
-            work.push(
-                async move {
-                    let _permit = slots.acquire().await.expect("clan semaphore closed");
-                    if failures.load(Ordering::Relaxed) >= VORTEX_GIVE_UP {
-                        return Step::Clan(i, id, None, can_upload, false);
-                    }
-                    let res = match tokio::time::timeout(patience, clients.vortex.wg_json(&url)).await {
-                        Ok(r) => r,
-                        Err(_) => Err(api::busy("军团查询超时")),
-                    };
-                    let transient_err = res.as_ref().is_err_and(api::transient);
-                    let clan = vortex_clan(region, res);
-                    Step::Clan(i, id, clan, can_upload, transient_err)
-                }
-                .boxed(),
-            );
+            let ids = asking.iter().filter_map(|i| players[*i].account_id.clone()).collect::<Vec<_>>().join(",");
+            work.push(async move { Step::Accounts(accounts(wg, region, &ids, full).await.map(|v| (v, evidence::now()))) }.boxed());
         }
     }
 
@@ -692,7 +557,7 @@ mod tests {
         http.answer = Some(Arc::new(move |url: &str| {
             seen.lock().unwrap().push(url.to_string());
             let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
-            let v = serde_json::json!({"battles_count": 11, "wins": 5, "damage_dealt": 11_000, "frags": 3, "survived": 2});
+            let v = serde_json::json!({"battles_count": 11, "wins": 5, "damage_dealt": 11_000, "frags": 3, "survived": 2, "original_exp": 11237, "premium_exp": 14022});
             let data = match (id.as_str(), url.ends_with("/ships/pvp/")) {
                 ("3", _) => return (Duration::ZERO, None),
                 ("2", _) => serde_json::json!({"hidden_profile": true}),
@@ -703,6 +568,8 @@ mod tests {
         }));
         let got = paused().block_on(pull_for_cache(&clients(http), Region::Cn, &[1, 2, 3, 4]));
         assert_eq!(got.iter().map(|(id, s)| (*id, s.account.hidden, s.account.pvp.battles, s.ships.len())).collect::<Vec<_>>(), [(1, false, 11, 1), (2, true, 0, 0)]);
+        assert_eq!(got[0].1.ship_base_xp["99"], 11237);
+        assert!(got[1].1.ship_base_xp.is_empty());
         let log = log.lock().unwrap();
         assert!(log.iter().all(|u| u.starts_with(vortex_base(Region::Cn))) && !log.iter().any(|u| u.contains("/4/")), "{log:?}");
     }
@@ -719,7 +586,7 @@ mod tests {
             let mut http = Http::new(ApiConfig::vortex()).unwrap();
             http.answer = Some(Arc::new(move |url: &str| {
                 seen.lock().unwrap().push(url.to_string());
-                let v = |b: u64| serde_json::json!({"battles_count": b, "wins": b, "damage_dealt": b * 1_000, "frags": b, "survived": b});
+                let v = |b: u64| serde_json::json!({"battles_count": b, "wins": b, "damage_dealt": b * 1_000, "frags": b, "survived": b, "original_exp": b * 1100});
                 let data = if url.ends_with("/ships/99/pvp/") {
                     serde_json::json!({"1": {"statistics": {"99": {"pvp": v(11)}}}})
                 } else if url.ends_with("/ships/pvp/") {
@@ -735,7 +602,10 @@ mod tests {
             let mut cl = clients(http);
             cl.begin_battle(Vec::new());
             let vortex = Vortex { clients: &cl, region: Region::Asia, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE, sink: Some(sink.clone()) };
-            let before = HashMap::from([("99".to_string(), c(10)), ("98".to_string(), c(5))]);
+            let before = ShipSnapshot {
+                ships: HashMap::from([("99".to_string(), c(10)), ("98".to_string(), c(5))]),
+                base_xp: [("99".into(), 11000), ("98".into(), 5500)].into(),
+            };
             let (_, found) = paused().block_on(vortex.player("p1", Some("1".into()), Some(99), Some(before)));
             let (_, at, ships, ship) = found.unwrap().unwrap();
             assert!(at.is_some());
@@ -744,12 +614,16 @@ mod tests {
             assert_eq!(raw["xp"].as_u64(), (account == 17).then_some(1234));
             let sink = std::mem::take(&mut *sink.lock().unwrap());
             let urls = log.lock().unwrap().clone();
-            (ships, sink, urls)
+            assert_eq!(ships.base_xp["99"], 12100);
+            assert_eq!(ships.base_xp["98"], (account - 11) * 1100);
+            (ships.ships, sink, urls)
         };
         // 10 + 5 before, one more in 99: the one ship is enough
         let (ships, sink, urls) = run(16);
         assert_eq!((ships["99"].battles, ships["98"].battles), (11, 5));
         assert!(!urls.iter().any(|u| u.ends_with("/ships/pvp/")), "{urls:?}");
+        assert_eq!(urls.len(), 2, "account + one ship");
+        assert_eq!(sink.deltas[0].ship_base_xp, Some(12100));
         assert_eq!((sink.deltas.len(), sink.stats.len()), (1, 0));
         assert_eq!(sink.deltas[0].ship.as_ref().map(|(id, c)| (id.as_str(), c.battles)), Some(("99", 11)));
         // one more in 98 too: every ship after all, sent up whole
@@ -757,6 +631,8 @@ mod tests {
         assert_eq!((ships["99"].battles, ships["98"].battles), (11, 6));
         assert!(urls.iter().any(|u| u.ends_with("/ships/pvp/")), "{urls:?}");
         assert_eq!((sink.deltas.len(), sink.stats.len()), (0, 1));
+        assert_eq!(urls.len(), 3, "account + one ship + the existing full fallback");
+        assert_eq!(sink.stats[0].1.ship_base_xp, [("99".into(), 12100), ("98".into(), 6600)].into());
     }
 
     /// Fetches players p1..=pN (ids 1..=N) from servers that fail every URL containing one of `down`. Returns the
@@ -998,7 +874,7 @@ mod tests {
             duration: None,
         };
         let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
-        plan.know(&arena, &HashMap::from([("p1".to_string(), crate::live::replay::RosterAccount { human: Some(1), has_bot: false }), ("p2".to_string(), crate::live::replay::RosterAccount { human: Some(2), has_bot: false })]));
+        plan.know(&arena, &HashMap::from([("p1".to_string(), crate::live::replay::RosterAccount { human: Some(1), ..Default::default() }), ("p2".to_string(), crate::live::replay::RosterAccount { human: Some(2), ..Default::default() })]));
         let mut rows = plan.players.clone();
         paused().block_on(fetch_progressive(&clients, Region::Asia, &plan, Options::default(), |i, u| rows[i].apply(u)));
         assert!(rows.iter().all(|p| p.status == Status::Ready));
@@ -1043,7 +919,7 @@ mod tests {
                 duration: None,
             };
             let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
-            plan.know(&arena, &ids.iter().map(|(n, id)| (n.to_string(), crate::live::replay::RosterAccount { human: Some(*id), has_bot: false })).collect());
+            plan.know(&arena, &ids.iter().map(|(n, id)| (n.to_string(), crate::live::replay::RosterAccount { human: Some(*id), ..Default::default() })).collect());
             let mut rows = plan.players.clone();
             paused().block_on(fetch_progressive(&clients(http), region, &plan, Options::default(), |i, u| rows[i].apply(u)));
             let sent = log.lock().unwrap().clone();
@@ -1090,7 +966,7 @@ mod tests {
                 duration: None,
             };
             let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
-            plan.know(&arena, &(1..=24).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), has_bot: false })).collect());
+            plan.know(&arena, &(1..=24).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), ..Default::default() })).collect());
             let mut rows = plan.players.clone();
             paused().block_on(fetch_progressive(&clients(http), region, &plan, Options::default(), |i, u| rows[i].apply(u)));
             rows
@@ -1102,8 +978,8 @@ mod tests {
         assert!(rows.iter().all(|p| p.status != Status::Ready), "{rows:?}");
     }
 
-    /// Lesta (user, 2026-12-19: "莱服客户端下载参数改一下"): three players' stats at once, their clans left for later, and
-    /// a lookup's 30 s do not run while its requests queue behind those of the 24 players from the cache.
+    /// Lesta: three players' stats at once, never requesting per-player `/clans/`, and a lookup's 30 s do not run while
+    /// its requests queue behind those of the 24 players from the cache.
     #[test]
     fn lesta_looks_three_players_up_at_once_and_does_not_time_their_queueing() {
         const TOOK: Duration = Duration::from_secs(14);
@@ -1476,7 +1352,7 @@ mod tests {
             let opts = Options { mode: Mode::Full, ..Options::default() };
             let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, opts, crate::cache::KEEP_SECS);
             if known_ids {
-                plan.know(&arena, &(1..=110).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), has_bot: false })).collect());
+                plan.know(&arena, &(1..=110).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), ..Default::default() })).collect());
             }
             let (mut rows, mut updates) = (plan.players.clone(), vec![0usize; names.len()]);
             paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, opts, |i, u| {
@@ -1489,10 +1365,9 @@ mod tests {
             assert!(rows.iter().all(|p| p.status == Status::Ready), "known_ids={known_ids}: not all ready");
             let sent = log.lock().unwrap().clone();
             let infos: Vec<&String> = sent.iter().filter(|u| u.contains("account/info")).collect();
-            let clans: Vec<&String> = sent.iter().filter(|u| u.contains("clans/accountinfo")).collect();
+            assert!(!sent.iter().any(|u| u.contains("clans/accountinfo")), "{sent:?}");
             assert!(infos.len() >= 3, "known_ids={known_ids}: expected >= 3 chunked account/info calls, got {}", infos.len());
-            assert!(clans.len() >= 3, "known_ids={known_ids}: expected >= 3 chunked clans/accountinfo calls, got {}", clans.len());
-            for u in infos.into_iter().chain(clans) {
+            for u in infos {
                 let count = query_ids(u, "account_id");
                 assert!(count > 0 && count <= MAX_WG_BATCH, "known_ids={known_ids}: batch exceeded {MAX_WG_BATCH}: {count} in {u}");
             }
@@ -1510,281 +1385,10 @@ mod tests {
     }
 
     #[test]
-    fn slow_vortex_clan_does_not_delay_stats() {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen = log.clone();
-        let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(move |url: &str| {
-            seen.lock().unwrap().push(url.to_string());
-            let pvp = serde_json::json!({"battles": 10, "wins": 5});
-            if url.contains("/clans/") {
-                return (
-                    Duration::from_secs(12),
-                    Some(serde_json::json!({"status": "ok", "data": {"clan_id": 700, "role": "private", "joined_at": "2024-01-01T00:00:00", "clan": {"tag": "SLOW"}}})),
-                );
-            }
-            if url.contains("/ships/pvp/") {
-                return (Duration::from_millis(200), Some(serde_json::json!({"status": "ok", "data": {"1": {"statistics": {"99": {"pvp": pvp}}}}})));
-            }
-            (Duration::from_millis(200), Some(serde_json::json!({"status": "ok", "data": {"1": {"statistics": {"pvp": pvp, "pvp_solo": pvp}}}})))
-        }));
-        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["p1".into()], Options { mode: Mode::Full, ..Default::default() }, crate::cache::KEEP_SECS);
-        plan.players[0].account_id = Some("1".into());
-        let mut rows = plan.players.clone();
-        let mut stats_at = None;
-        let mut clan_at = None;
-        paused().block_on(async {
-            let t0 = tokio::time::Instant::now();
-            fetch_progressive(&clients(http), Region::Asia, &plan, Options { mode: Mode::Full, ..Default::default() }, |i, u| {
-                match &u {
-                    Update::Stats(_) => stats_at = Some(t0.elapsed()),
-                    Update::Clan { .. } => clan_at = Some(t0.elapsed()),
-                    _ => {}
-                }
-                rows[i].apply(u);
-            })
-            .await;
-        });
-        assert!(stats_at.unwrap() < Duration::from_secs(1), "stats delayed by slow clan: {stats_at:?}");
-        assert_eq!(rows[0].status, Status::Ready);
-        // 12s exceeds VORTEX_PATIENCE (10s): clan timed out cleanly without triggering WG fallback for stats!
-        assert!(clan_at.is_none());
-        let sent = log.lock().unwrap().clone();
-        assert!(!sent.iter().any(|u| u.contains("account/info") || u.contains("ships/stats")), "slow clan must not trigger WG fallback: {sent:?}");
-    }
-
-    #[test]
-    fn slow_wg_clan_does_not_delay_stats() {
-        let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(move |url: &str| {
-            let pvp = serde_json::json!({"battles": 10, "wins": 5});
-            if url.contains("vortex") {
-                return (Duration::ZERO, None);
-            }
-            if url.contains("clans/accountinfo") {
-                return (Duration::from_secs(8), Some(serde_json::json!({"status": "ok", "data": {"1": {"clan_id": 88, "role": "private", "joined_at": 100}}})));
-            }
-            if url.contains("account/info") {
-                return (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": {"1": {"statistics": {"pvp": pvp, "pvp_solo": pvp}}}})));
-            }
-            (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": {"1": [{"ship_id": 99, "pvp": pvp}]}})))
-        }));
-        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["p1".into()], Options { mode: Mode::Full, ..Default::default() }, crate::cache::KEEP_SECS);
-        plan.players[0].account_id = Some("1".into());
-        let mut rows = plan.players.clone();
-        let (mut stats_at, mut clan_at) = (None, None);
-        paused().block_on(async {
-            let t0 = tokio::time::Instant::now();
-            fetch_progressive(&clients(http), Region::Asia, &plan, Options { mode: Mode::Full, ..Default::default() }, |i, u| {
-                match &u {
-                    Update::Stats(_) => stats_at = Some(t0.elapsed()),
-                    Update::Clan { .. } => clan_at = Some(t0.elapsed()),
-                    _ => {}
-                }
-                rows[i].apply(u);
-            })
-            .await;
-        });
-        assert!(stats_at.unwrap() < Duration::from_secs(1), "WG stats delayed by slow WG clan: {stats_at:?}");
-        assert!(clan_at.unwrap() >= Duration::from_secs(8));
-        assert_eq!(rows[0].clan.as_ref().and_then(|c| c.clan_id), Some(88));
-    }
-
-    #[test]
-    fn clan_timeout_does_not_trip_stats_breaker() {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen = log.clone();
-        let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(move |url: &str| {
-            seen.lock().unwrap().push(url.to_string());
-            let pvp = serde_json::json!({"battles": 10, "wins": 5});
-            let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default();
-            if url.contains("/clans/") {
-                return (Duration::from_secs(20), None);
-            }
-            if url.contains("/ships/pvp/") {
-                return (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"99": {"pvp": pvp}}}}})));
-            }
-            (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": pvp, "pvp_solo": pvp}}}})))
-        }));
-        let names: Vec<String> = (1..=5).map(|n| format!("p{n}")).collect();
-        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options { mode: Mode::Full, ..Default::default() }, crate::cache::KEEP_SECS);
-        for (i, p) in plan.players.iter_mut().enumerate() {
-            p.account_id = Some((i + 1).to_string());
-        }
-        let mut rows = plan.players.clone();
-        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options { mode: Mode::Full, ..Default::default() }, |i, u| rows[i].apply(u)));
-        assert!(rows.iter().all(|p| p.status == Status::Ready));
-        let sent = log.lock().unwrap().clone();
-        assert!(!sent.iter().any(|u| u.contains("api.worldofwarships")), "clan timeouts must not trip Vortex stats breaker: {sent:?}");
-    }
-
-    #[test]
     fn clan_update_does_not_clear_seven_day_pending() {
         let mut p = RawPlayer { status: Status::Ready, account_id: Some("10".into()), pending: vec!["extras".into()], ..RawPlayer::new("p1") };
-        p.apply(Update::Clan { account_id: "10".into(), clan: PlayerClan { clan_id: Some(123), tag: Some("ABC".into()), ..Default::default() } });
+        p.apply(Update::Clan { account_id: "10".into(), clan: crate::fetch::PlayerClan { clan_id: Some(123), tag: Some("ABC".into()), ..Default::default() } });
         assert_eq!(p.clan.as_ref().and_then(|c| c.clan_id), Some(123));
         assert!(p.waits("extras"), "Update::Clan must not clear pending extras");
-    }
-
-    #[test]
-    fn hidden_player_can_still_receive_clan() {
-        let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(move |url: &str| {
-            if url.contains("/clans/") {
-                return (Duration::from_millis(50), Some(serde_json::json!({"status": "ok", "data": {"clan_id": 456, "role": "private", "joined_at": "2024-01-01T00:00:00", "clan": {"tag": "HID"}}})));
-            }
-            if url.contains("/ships/pvp/") {
-                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"55": {"statistics": {}}}})));
-            }
-            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"55": {"hidden_profile": true, "statistics": {"basic": {"created_at": 1_700_000_000}}}}})))
-        }));
-        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["HiddenOne".into()], Options { mode: Mode::Full, ..Default::default() }, crate::cache::KEEP_SECS);
-        plan.players[0].account_id = Some("55".into());
-        let mut rows = plan.players.clone();
-        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options { mode: Mode::Full, ..Default::default() }, |i, u| rows[i].apply(u)));
-        assert_eq!(rows[0].status, Status::Hidden);
-        assert_eq!(rows[0].clan.as_ref().and_then(|c| c.clan_id), Some(456));
-    }
-
-    #[test]
-    fn wg_clan_is_never_uploaded_to_relay() {
-        let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(move |url: &str| {
-            let pvp = serde_json::json!({"battles": 10, "wins": 5});
-            if url.contains("vortex") {
-                return (Duration::ZERO, None);
-            }
-            if url.contains("clans/accountinfo") {
-                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"1": {"clan_id": 999, "role": "private", "joined_at": 100}}})));
-            }
-            if url.contains("account/info") {
-                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"1": {"statistics": {"pvp": pvp, "pvp_solo": pvp}}}})));
-            }
-            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"1": [{"ship_id": 99, "pvp": pvp}]}})))
-        }));
-        let sink = Arc::new(std::sync::Mutex::new(crate::relay::Sink::default()));
-        let mut c = clients(http);
-        c.sink = Some(sink.clone());
-        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["p1".into()], Options { mode: Mode::Full, ..Default::default() }, crate::cache::KEEP_SECS);
-        plan.players[0].account_id = Some("1".into());
-        let mut rows = plan.players.clone();
-        paused().block_on(fetch_progressive(&c, Region::Asia, &plan, Options { mode: Mode::Full, ..Default::default() }, |i, u| rows[i].apply(u)));
-        assert_eq!(rows[0].clan.as_ref().and_then(|c| c.clan_id), Some(999));
-        let got = sink.lock().unwrap();
-        assert!(got.stats.is_empty());
-        assert!(got.clans.is_empty(), "WG clan must never enter relay sink");
-    }
-
-    #[test]
-    fn vortex_clan_breaker_cuts_short_stalled_queue_without_tripping_stats() {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen = log.clone();
-        let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(move |url: &str| {
-            seen.lock().unwrap().push(url.to_string());
-            let pvp = serde_json::json!({"battles": 10, "wins": 5});
-            let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default();
-            if url.contains("/clans/") {
-                return (Duration::from_secs(20), None);
-            }
-            if url.contains("/ships/pvp/") {
-                return (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"99": {"pvp": pvp}}}}})));
-            }
-            (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": pvp, "pvp_solo": pvp}}}})))
-        }));
-        let names: Vec<String> = (1..=24).map(|n| format!("p{n}")).collect();
-        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options { mode: Mode::Full, ..Default::default() }, crate::cache::KEEP_SECS);
-        for (i, p) in plan.players.iter_mut().enumerate() {
-            p.account_id = Some((i + 1).to_string());
-        }
-        let mut rows = plan.players.clone();
-        let took = paused().block_on(async {
-            let t0 = tokio::time::Instant::now();
-            fetch_progressive(&clients(http), Region::Asia, &plan, Options { mode: Mode::Full, ..Default::default() }, |i, u| rows[i].apply(u)).await;
-            t0.elapsed()
-        });
-        assert!(rows.iter().all(|p| p.status == Status::Ready), "all 24 stats must still succeed on Vortex");
-        let sent = log.lock().unwrap().clone();
-        let clan_reqs = sent.iter().filter(|u| u.contains("/clans/")).count();
-        assert!(clan_reqs <= 4, "clan breaker must stop stalled queue early, got {clan_reqs} requests");
-        assert!(took < Duration::from_secs(30), "24 stalled clans must not stall 120s, took {took:?}");
-        assert!(!sent.iter().any(|u| u.contains("api.worldofwarships")), "stalled clans must not trip Vortex stats breaker");
-    }
-
-    #[test]
-    fn battle_clan_budget_caps_overlapping_opening_and_refresh_clans_at_two() {
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let active_c = active.clone();
-        let peak_c = peak.clone();
-        let mut http = quick_http();
-        // Use a real HTTP answer with delay to observe concurrent clan requests across opening + refresh.
-        http.answer = Some(Arc::new(move |url: &str| {
-            let pvp = serde_json::json!({"battles": 10, "wins": 5});
-            let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default();
-            if url.contains("/clans/") {
-                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
-                peak_c.fetch_max(cur, Ordering::SeqCst);
-                return (
-                    Duration::from_millis(200),
-                    Some(serde_json::json!({"status": "ok", "data": {"clan_id": 700, "role": "private", "joined_at": "2024-01-01T00:00:00", "clan": {"tag": "CAP"}}})),
-                );
-            }
-            if url.contains("/ships/pvp/") {
-                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"99": {"pvp": pvp}}}}})));
-            }
-            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": pvp, "pvp_solo": pvp}}}})))
-        }));
-
-        let mut c = clients(http);
-        c.begin_battle(Vec::new());
-        let full = Options { mode: Mode::Full, ..Default::default() };
-        // Opening plan: 4 shared-fresh rows needing clan extras.
-        let open_plan = Plan {
-            players: (1..=4)
-                .map(|n| RawPlayer { account_id: Some(n.to_string()), status: Status::Ready, ..RawPlayer::new(&format!("open{n}")) })
-                .collect(),
-            need_stats: vec![false; 4],
-            need_extras: vec![true; 4],
-            roster_human: vec![false; 4],
-            bases: Vec::new(),
-            ship_ids: Vec::new(),
-        };
-        // Refresh plan: 4 cached rows needing stats + clans.
-        let ref_plan = Plan {
-            players: (5..=8)
-                .map(|n| RawPlayer { account_id: Some(n.to_string()), ..RawPlayer::new(&format!("ref{n}")) })
-                .collect(),
-            need_stats: vec![true; 4],
-            need_extras: vec![false; 4],
-            roster_human: vec![false; 4],
-            bases: Vec::new(),
-            ship_ids: Vec::new(),
-        };
-
-        let mut open_players = open_plan.players.clone();
-        let mut ref_players = ref_plan.players.clone();
-        let c2 = c.clone();
-        let active_dec1 = active.clone();
-        let active_dec2 = active.clone();
-        paused().block_on(async {
-            let f1 = fetch_opening(&c, Region::Asia, &open_plan, full, &[], |i, u| {
-                if matches!(u, Update::Clan { .. }) {
-                    active_dec1.fetch_sub(1, Ordering::SeqCst);
-                }
-                open_players[i].apply(u);
-            });
-            let f2 = fetch_progressive(&c2, Region::Asia, &ref_plan, full, |i, u| {
-                if matches!(u, Update::Clan { .. }) {
-                    active_dec2.fetch_sub(1, Ordering::SeqCst);
-                }
-                ref_players[i].apply(u);
-            });
-            tokio::join!(f1, f2);
-        });
-        assert!(open_players.iter().all(|p| p.clan.as_ref().and_then(|c| c.clan_id) == Some(700)));
-        assert!(ref_players.iter().all(|p| p.clan.as_ref().and_then(|c| c.clan_id) == Some(700)));
-        assert!(peak.load(Ordering::SeqCst) <= MAX_VORTEX_CLANS, "peak concurrent clans across opening+refresh was {}", peak.load(Ordering::SeqCst));
     }
 }

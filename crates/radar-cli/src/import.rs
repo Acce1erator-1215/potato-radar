@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-/// How far back a click on 「导入录像」 reaches (the user, 2026-12-13: "导入最近一个月的").
+/// How far back the default for 「导入录像」 reaches (the user, 2026-12-13: "导入最近一个月的").
 const DAYS: i64 = 30;
 /// The full mode's clans and deep stats: asked for at once and once more, not four times as a battle being played does.
 const FULL_TRIES: [Duration; 2] = [Duration::ZERO, Duration::from_secs(3)];
@@ -47,6 +47,8 @@ pub(crate) struct Cfg {
 /// How far the import is, for /recent.
 #[derive(Default)]
 pub(crate) struct Status {
+    relay: Option<Arc<relay::Relay>>,
+    budget: Mutex<LookupBudget>,
     /// 0 = none running, 1 = the replays are being read into rows, 2 = the logs are being filled.
     phase: AtomicU8,
     done: AtomicUsize,
@@ -68,7 +70,27 @@ enum Ended {
     Interrupted,
 }
 
+// Both background queues share this allowance. Even two adjacent bursts fit inside the server's
+// initial 10 requests / 600 ids, leaving room for live battles. Never wait for it on the slow path.
+#[derive(Default)]
+struct LookupBudget(Vec<(Instant, usize)>);
+
+impl LookupBudget {
+    fn take(&mut self, now: Instant, ids: usize) -> bool {
+        self.0.retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(300));
+        if ids == 0 || self.0.len() >= 4 || ids > 80 - self.0.iter().map(|(_, n)| n).sum::<usize>() {
+            return false;
+        }
+        self.0.push((now, ids));
+        true
+    }
+}
+
 impl Status {
+    pub(crate) fn new(relay: Option<Arc<relay::Relay>>) -> Self {
+        Self { relay, ..Default::default() }
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.phase.load(Ordering::Relaxed) != 0
     }
@@ -186,7 +208,12 @@ fn resumes(data: &Path) -> bool {
 
 /// Default start cutoff for 「导入录像」 (`DAYS` days before `local_now()`).
 pub(crate) fn default_since() -> i64 {
-    since_from(&local_now().replace(['-', ':'], "").replace('T', "_"))
+    since_for(DAYS)
+}
+
+fn since_for(days: i64) -> i64 {
+    let now = local_now().replace(['-', ':'], "").replace('T', "_");
+    history::parse_battle_time(&now).unwrap_or_default() - days * 86_400
 }
 
 /// `DAYS` days before `now`, a `replay_id`.
@@ -205,9 +232,9 @@ fn marked(data: &Path) -> std::io::Result<Option<i64>> {
     Ok(since.filter(|s| history::format_battle_time(*s).and_then(|id| history::parse_battle_time(&id)) == Some(*s)))
 }
 
-/// Ensures `import.json` exists with a `since` cutoff (preserving an in-progress run's existing start) and returns it.
+/// Ensures `import.json` exists with a `since` cutoff (preserving the saved start on resume) and returns it.
 /// Where there is none, or a damaged one, it is written with the start `new`, so that whoever reads it next takes the same.
-fn ensure_marker(data: &Path, new: i64) -> std::io::Result<i64> {
+fn ensure_marker(data: &Path, new: i64, replace: bool) -> std::io::Result<i64> {
     let path = marker(data);
     if !radar_core::own::absent(&path) && !radar_core::own::file(&path) {
         return Err(std::io::Error::new(
@@ -215,7 +242,7 @@ fn ensure_marker(data: &Path, new: i64) -> std::io::Result<i64> {
             format!("{} is not a file of the radar's own", path.display()),
         ));
     }
-    if let Some(since) = marked(data)? {
+    if let Some(since) = marked(data)?.filter(|_| !replace) {
         return Ok(since);
     }
     cache::replace(&path, json!({ "since": new }).to_string())?;
@@ -227,8 +254,12 @@ fn ensure_marker(data: &Path, new: i64) -> std::io::Result<i64> {
 /// a marker that was not there before is taken away again, or the import refused here would run at the next start. `new`
 /// is the start of an import that has none yet. Whenever this leaves an import waiting on disk, `recent` holds its start.
 fn begin(data: &Path, new: i64, recent: &Recent) -> std::io::Result<i64> {
+    begin_range(data, new, recent, false)
+}
+
+fn begin_range(data: &Path, new: i64, recent: &Recent, replace: bool) -> std::io::Result<i64> {
     let fresh = radar_core::own::absent(&marker(data));
-    let since = ensure_marker(data, new)?;
+    let since = ensure_marker(data, new, replace)?;
     let cutoff = history::format_battle_time(since);
     let bound = cutoff.as_deref().map_or(Ok(()), |c| store::move_unread_earlier(data, c));
     if fresh && bound.is_err() {
@@ -245,7 +276,13 @@ fn begin(data: &Path, new: i64, recent: &Recent) -> std::io::Result<i64> {
 /// `begin`, for a click and for `run`: an import goes ahead only with its bound on disk, and the window is told when it
 /// does not. Returns the import's start.
 pub(crate) fn go(data: &Path, status: &Status, recent: &Recent) -> Option<i64> {
-    match begin(data, default_since(), recent) {
+    request(data, status, recent, None)
+}
+
+/// An explicit choice replaces a previous unfinished run. A restart or legacy click resumes its saved cutoff.
+pub(crate) fn request(data: &Path, status: &Status, recent: &Recent, days: Option<i64>) -> Option<i64> {
+    let since = days.map_or_else(default_since, since_for);
+    match begin_range(data, since, recent, days.is_some()) {
         Ok(since) => {
             status.begin();
             Some(since)
@@ -287,7 +324,7 @@ pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Ser
             return;
         }
         resume = false;
-        // one that left battles for later keeps its start: a click then goes on with the same month
+        // one that left battles for later keeps its start: the worker uses the same cutoff on resume
         let Some(since) = go(&cfg.data, &status, &recent) else {
             status.phase.store(0, Ordering::Relaxed);
             continue;
@@ -344,17 +381,27 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     let since_id = (since > 0).then(|| history::format_battle_time(since)).flatten();
     {
         let (recent, replays, logs) = (recent.clone(), cfg.replays.clone(), logs.clone());
-        // On failure the snapshot may still be empty. Keep import.json for the next run.
-        tokio::task::spawn_blocking(move || recent.sync_now_since(&replays, &logs, since_id.as_deref())).await??;
+        let (data, defs) = (cfg.data.clone(), cfg.models.join("defs"));
+        // Leave the current frame to Settle::poll, which also publishes it to /live.
+        let current = state.lock().unwrap().battle.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .and_then(|b| crate::serve::parse_replay_stamp(b["date_time"].as_str()?)).unwrap_or_default();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            // A failed sync leaves the snapshot incomplete. Keep import.json and defer recovery.
+            recent.sync_now_since(&replays, &logs, since_id.as_deref())?;
+            recent.recovery.sync(&recent, &data, &replays, &defs, crate::recovery::Scan::Import { since: since_id.as_deref(), current: &current });
+            Ok(())
+        }).await??;
     }
     let mut files = Vec::new();
     for dir in &cfg.replays {
         store::replays(dir, &mut files);
     }
     let files: HashMap<String, PathBuf> = files.into_iter().filter_map(|f| Some((store::replay_id(f.file_name()?.to_str()?)?.to_string(), f))).collect();
+    let matched = recent.recovery.aliases();
     let mut todo: Vec<(String, PathBuf)> = recent
         .rows()
         .iter()
+        .filter(|r| !matched.contains(&r.id))
         .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked") && history::parse_battle_time(&r.id).is_some_and(|t| t >= since) && ["jsonl", "pack"].iter().all(|x| radar_core::own::absent(&logs.join(format!("{}.{x}", r.id)))))
         .filter_map(|r| Some((r.id.clone(), files.get(&r.id)?.clone())))
         .collect();
@@ -511,6 +558,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
                         self.committed_past.push(pb);
                     }
                     self.recent.relog(&id, log);
+                    self.recent.recovery.revision.fetch_add(1, Ordering::Release);
                     // Only persist this battle's result into history-results.json (O(1) instead of rescanning all logs).
                     let _held = self.cfg.listing.lock().unwrap_or_else(|e| e.into_inner());
                     history::record_result_for(&self.cfg.data.join("history-results.json"), &self.cfg.replays, &self.cfg.models.join("defs"), &id, outcome, recorder);
@@ -596,7 +644,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
                     c.shared_cache = None;
                 }
             }
-            match prepare(cfg, &clients, &id, &file, read, true, None, None, Some(&mut c.shared_cache)).await.map(Job::complete) {
+            match prepare(cfg, &clients, &id, &file, read, true, Some(Lookup::Background(status)), None, Some(&mut c.shared_cache)).await.map(Job::complete) {
                 Ok(Some(mut job)) => {
                     c.dirty_cache += 1;
                     if c.dirty_cache >= 10 {
@@ -695,7 +743,7 @@ async fn prepare(
     file: &Path,
     read: &Arc<Read>,
     only_random: bool,
-    viewing: Option<Viewing<'_>>,
+    source: Option<Lookup<'_>>,
     preloaded: Option<(Value, Vec<u8>)>,
     mut shared_cache: Option<&mut Option<cache::PlayerCache>>,
 ) -> Result<Job> {
@@ -736,6 +784,7 @@ async fn prepare(
     };
     let plan = cache.roster_plan(region, &arena, opts, &ids);
     let before = clients.vortex.started();
+    let mut ages = Vec::new();
     let (mut players, asked) = if cw && !cw::all_in_region(&arena, &plan.players, region) {
         let mut players = plan.players.clone();
         let asked = cw::fetch_plan(clients, region, &plan, opts, |i, u| players[i].apply(u)).await;
@@ -745,7 +794,9 @@ async fn prepare(
         let asked = cw::fetch_wg_plan(clients, region, &plan, opts, |i, u| players[i].apply(u)).await;
         (players, asked)
     } else {
-        lookup(clients, region, &plan, opts, id, viewing).await
+        let (players, asked, hits) = lookup(clients, region, &plan, opts, id, source).await;
+        ages = hits;
+        (players, asked)
     };
     let mut full = None;
     if opts.mode == Mode::Full {
@@ -762,6 +813,9 @@ async fn prepare(
             cache.store_wg_clan(&plan, &players, opts, true);
         } else {
             cache.store(region, &plan, &players, opts, true);
+        }
+        for (i, age) in ages {
+            cache.backdate(region, &players[i].name, age);
         }
         if !use_shared {
             let save_res = tokio::task::spawn_blocking(move || {
@@ -924,7 +978,7 @@ pub(crate) async fn seats_for_learning(cfg: Arc<Cfg>, recent: Arc<Recent>, state
             continue; // an import gave it a log meanwhile
         }
         let seats = async {
-            let Some(job) = prepare(&cfg, &clients, &id, &file, &read, true, None, None, None).await?.complete() else { return Ok(false) };
+            let Some(job) = prepare(&cfg, &clients, &id, &file, &read, true, Some(Lookup::Background(&status)), None, None).await?.complete() else { return Ok(false) };
             let (arena, _) = replay::read(&job.file)?;
             let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
             // the tables as they are on disk now (the startup's updates of them may have landed meanwhile), the realm's
@@ -969,9 +1023,12 @@ fn inside(file: &Path, dir: &Path) -> bool {
         || file.parent().and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.starts_with(&d))
 }
 
-/// The lookups of 录像回放: through the shared cache when there is one, and counted into `VIEWED`.
+/// Only interactive viewing updates the window progress. Background work shares one budget.
 #[derive(Clone, Copy)]
-struct Viewing<'a>(Option<&'a relay::Relay>);
+enum Lookup<'a> {
+    View(Option<&'a relay::Relay>),
+    Background(&'a Status),
+}
 
 /// How much of the 录像回放 being prepared is done, in percent. One is prepared at a time (`Cfg::view_busy`).
 static VIEWED: AtomicU64 = AtomicU64::new(0);
@@ -981,32 +1038,55 @@ pub(crate) fn viewed() -> u64 {
     VIEWED.load(Ordering::Relaxed)
 }
 
-/// As in a live battle, a fresh shared row saves the direct lookup (录像回放 only).
-async fn lookup(clients: &fetch::Clients, region: game::Region, plan: &fetch::Plan, opts: fetch::Options, id: &str, viewing: Option<Viewing<'_>>) -> (Vec<fetch::RawPlayer>, usize) {
-    let mut players = plan.players.clone();
-    let mut fetch_plan = plan.clone();
-    if let Some(answer) = match viewing.and_then(|v| v.0) {
-        Some(r) => r.lookup(region, relay::ids(&plan.players).into_iter().map(|(_, id)| id).collect(), Vec::new(), Vec::new(), 0).await,
-        None => None,
-    } {
-        let fresh = relay::round(&answer, &plan.players, opts).fresh;
-        eprintln!("{id}: 共享缓存给了 {} 人", fresh.len());
-        for (i, row, _) in fresh {
-            fetch_plan.need_stats[i] = false;
-            players[i].apply(fetch::Update::Stats(row));
+async fn shared_lookup(source: Lookup<'_>, region: game::Region, plan: &mut fetch::Plan, opts: fetch::Options) -> Vec<(usize, u64)> {
+    let mut ids = relay::ids(&plan.players);
+    let server = match source {
+        Lookup::View(server) => server,
+        Lookup::Background(status) => {
+            ids.retain(|(i, _)| plan.need_stats[*i]);
+            status.relay.as_deref().filter(|_| status.budget.lock().unwrap().take(Instant::now(), ids.len()))
         }
+    };
+    let Some(server) = server else { return Vec::new() };
+    let accounts = ids.into_iter().map(|(_, id)| id).collect();
+    let Some(answer) = server.lookup(region, accounts, Vec::new(), Vec::new(), 0).await else { return Vec::new() };
+    let hits = match source {
+        Lookup::View(_) => relay::round(&answer, &plan.players, opts).fresh,
+        Lookup::Background(_) => relay::historical(&answer, &plan.players, opts),
+    };
+    let mut ages = Vec::new();
+    for (i, row, age) in hits {
+        if matches!(source, Lookup::Background(_)) && !plan.need_stats[i] {
+            continue;
+        }
+        plan.need_stats[i] = false;
+        plan.players[i].apply(fetch::Update::Stats(row));
+        ages.push((i, age));
     }
+    ages
+}
+
+async fn lookup(clients: &fetch::Clients, region: game::Region, plan: &fetch::Plan, opts: fetch::Options, id: &str, source: Option<Lookup<'_>>) -> (Vec<fetch::RawPlayer>, usize, Vec<(usize, u64)>) {
+    let mut fetch_plan = plan.clone();
+    let ages = match source {
+        Some(source) => shared_lookup(source, region, &mut fetch_plan, opts).await,
+        None => Vec::new(),
+    };
+    if !ages.is_empty() {
+        eprintln!("{id}: 共享缓存给了 {} 人", ages.len());
+    }
+    let mut players = fetch_plan.players.clone();
     let asked = fetch_plan.need_stats.iter().filter(|n| **n).count();
     let mut came = 0;
     fetch::fetch_progressive(clients, region, &fetch_plan, opts, |i, update| {
-        if viewing.is_some() && matches!(update, fetch::Update::Stats(_)) {
+        if matches!(source, Some(Lookup::View(_))) && matches!(update, fetch::Update::Stats(_)) {
             came += 1;
             VIEWED.store((30 * came / asked.max(1)).min(30) as u64, Ordering::Relaxed);
         }
         players[i].apply(update)
     })
     .await;
-    (players, asked)
+    (players, asked, ages)
 }
 
 // The window uses this id only to locate the scratch log. Replace one copy across successive repairs.
@@ -1124,7 +1204,7 @@ fn repair_history(cfg: &Cfg, relay: Option<&relay::Relay>, id: &str, header: &Va
         let own = viewing_relay(&cfg.data, relay, false);
         let clients = fetch::Clients::new()?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let (players, asked) = runtime.block_on(lookup(&clients, region, &plan, opts, id, Some(Viewing(own.as_ref()))));
+        let (players, asked, _) = runtime.block_on(lookup(&clients, region, &plan, opts, id, Some(Lookup::View(own.as_ref()))));
         eprintln!("{id}: 国服回放缺 {} 人，录像能补编号 {} 人，直查 {asked} 人", missing.len(), subset.vehicles.len());
         Ok(players)
     })?;
@@ -1138,11 +1218,71 @@ fn repair_history(cfg: &Cfg, relay: Option<&relay::Relay>, id: &str, header: &Va
     Ok(true)
 }
 
+const VIEW_BUSY: &str = "上一次回放还在准备";
+
+/// The id of battle `id`'s replay, which can differ by seconds from its log's. Just after a battle the link between them
+/// may not be made yet: with no replay of that very id, they are paired once more (`ready`: the startup check is over).
+pub(crate) fn replay_of(cfg: &Cfg, recent: &Recent, ready: bool, id: &str) -> String {
+    let linked = recent.recovery.replay_id(id);
+    if linked != id || !ready || !history::is_id(id) || radar_core::upload::find_replay(&cfg.replays, id).is_some() {
+        return linked;
+    }
+    // not at the last playback's percentage meanwhile
+    if cfg.view_busy.try_lock().is_ok() {
+        VIEWED.store(0, Ordering::Relaxed);
+    }
+    recent.recovery.sync(recent, &cfg.data, &cfg.replays, &cfg.models.join("defs"), crate::recovery::Scan::Login);
+    recent.recovery.replay_id(id)
+}
+
+/// 录像回放 of the battle whose log is `id`, from its replay `replay_id` (`replay_of`). Without a replay that can be
+/// shown, the log alone, marked `no_replay` where there is no replay or it cannot be read.
+pub(crate) fn view_by_id(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, replay_id: &str, id: &str) -> String {
+    let error = |e: &str| json!({ "error": e }).to_string();
+    if !history::is_id(id) {
+        return error("对局编号无效");
+    }
+    let Some(cfg) = cfg else { return error("后台还没准备好，稍等再试") };
+    let logs = cfg.data.join("live-log");
+    let framed = |id: &str| history::read_log(&logs, id).is_some_and(|log| has_frames(&log));
+    let (mut why, mut no_replay) = ("找不到这局的录像和记录".to_string(), true);
+    if let Some(file) = radar_core::upload::find_replay(&cfg.replays, replay_id) {
+        let found = view_logged(Some(cfg), relay, &file, Some(id));
+        why = match found["error"].as_str() {
+            Some(VIEW_BUSY) => return error(VIEW_BUSY),
+            Some(e) => e.to_string(),
+            // a header by itself would be a playback of no length
+            None if found["dir"] == json!(logs) && !framed(found["id"].as_str().unwrap_or_default()) => "录像里没有结算：对局没打完".into(),
+            None => return found.to_string(),
+        };
+        no_replay = replay::read(&file).is_err();
+        if no_replay {
+            why = "录像读不了，也没有这局的记录".into();
+        }
+        eprintln!("{id}: 录像回放不了，改用历史记录: {}", found["error"].as_str().unwrap_or(&why));
+    }
+    if framed(id) {
+        let mut found = json!({ "dir": logs, "id": id });
+        if no_replay {
+            found["no_replay"] = json!(true);
+        }
+        found.to_string()
+    } else {
+        error(&why)
+    }
+}
+
 /// 录像回放 (实验): where the log of one replay is, as {"dir", "id"}, or {"error"}. A battle with a log in the history is
 /// shown from that log (CN can repair missing rows in a copy); any other is run through the live pipeline into `replay-view` beside
 /// live-log, which the next one empties: it never goes into the history or the stats. So is a battle whose log has
 /// nobody's record as of then, for the joint models alone: the page still shows the log.
 pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &Path) -> String {
+    view_logged(cfg, relay, file, None).to_string()
+}
+
+/// `view`, with the id of the battle's log in the history where it is not the replay's own (CN and WG clan battles are
+/// matched by their exact time and never use it).
+fn view_logged(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &Path, log_id: Option<&str>) -> Value {
     // held to the end: the joint models read the log in `replay-view`
     let mut _busy = None;
     let mut answer = || -> Result<Value> {
@@ -1150,7 +1290,7 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
         _busy = Some(match cfg.view_busy.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => anyhow::bail!("上一次回放还在准备"),
+            Err(std::sync::TryLockError::WouldBlock) => anyhow::bail!(VIEW_BUSY),
         });
         VIEWED.store(0, Ordering::Relaxed);
         let name = file.file_name().and_then(|n| n.to_str()).filter(|_| replay::is_replay(file)).context("不是对局录像")?;
@@ -1226,9 +1366,11 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
                 (id, copy)
             }
         };
-        let old = history::read_log(&logs, &id).filter(|_| !cn && !wg_clan);
-        if old.as_ref().is_some_and(|old| has_inputs(old) || replay::results(&stream).is_none()) {
-            return Ok(json!({ "dir": logs, "id": id }));
+        let log_id = log_id.unwrap_or(&id);
+        let old = history::read_log(&logs, log_id).filter(|_| !cn && !wg_clan);
+        let framed = old.as_ref().is_some_and(|old| has_frames(old));
+        if old.as_ref().is_some_and(|old| framed && has_inputs(old) || replay::results(&stream).is_none()) {
+            return Ok(json!({ "dir": logs, "id": log_id }));
         }
         if !cn {
             replay::results(&stream).context("录像里没有结算：对局没打完")?;
@@ -1236,9 +1378,11 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
         let file = file.as_path();
         let rerun = || rerun(cfg, relay, &stage, &id, file, (arena, stream));
         if old.is_some() {
-            let mut found = json!({ "dir": logs, "id": id });
+            let mut found = json!({ "dir": logs, "id": log_id });
             match rerun() {
-                Ok(missed) => (found["joint_dir"], found["missed"]) = (json!(stage), json!(missed)),
+                Ok(missed) if framed => (found["joint_at"], found["missed"]) = (json!([stage, id]), json!(missed)),
+                // a header by itself would be a playback of no length: the run is shown instead
+                Ok(missed) => return Ok(json!({ "missed": missed, "dir": stage, "id": id })),
                 Err(e) => eprintln!("{id}: 旧局的新模型补算不了，按记录回放: {e:#}"),
             }
             return Ok(found);
@@ -1247,9 +1391,9 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
     };
     let mut found = answer().unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
     // the joint models' numbers beside the log, which has the original model's alone
-    let from = found.as_object_mut().and_then(|f| f.remove("joint_dir")).unwrap_or_else(|| found["dir"].clone());
+    let from = found.as_object_mut().and_then(|f| f.remove("joint_at")).unwrap_or_else(|| json!([found["dir"], found["id"]]));
     let joint = || {
-        let (cfg, log) = (cfg?, history::read_log(Path::new(from.as_str()?), found["id"].as_str()?)?);
+        let (cfg, log) = (cfg?, history::read_log(Path::new(from[0].as_str()?), from[1].as_str()?)?);
         let (header, stream) = replay::read(file).ok()?;
         let before = viewed();
         let tell = |part: f64| VIEWED.store(before + ((100 - before) as f64 * part) as u64, Ordering::Relaxed);
@@ -1258,7 +1402,7 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
     if let Some(joint) = joint() {
         found["joint"] = joint;
     }
-    found.to_string()
+    found
 }
 
 /// Builds a dedicated relay client for replay viewing, preserving `ask_only` under MSIX builds.
@@ -1271,6 +1415,11 @@ fn viewing_relay(data: &Path, relay: Option<&relay::Relay>, log_err: bool) -> Op
     #[cfg(feature = "msix")]
     let own = own.map(relay::Relay::ask_only);
     own
+}
+
+/// Whether a log has anything after its header.
+fn has_frames(log: &[u8]) -> bool {
+    log.split(|&b| b == b'\n').skip(1).any(|line| !line.trim_ascii().is_empty())
 }
 
 /// Whether a log has the players' records as they were known in its battle (`Capture::recall`).
@@ -1304,7 +1453,7 @@ fn rerun(cfg: &Cfg, relay: Option<&relay::Relay>, stage: &Path, id: &str, file: 
         }
     });
     // shown with whoever was found: a replay view goes nowhere, and a later one looks the rest up again
-    let job = runtime.block_on(prepare(cfg, &clients, id, file, &read, false, Some(Viewing(own.as_ref())), Some(loaded), None))?;
+    let job = runtime.block_on(prepare(cfg, &clients, id, file, &read, false, Some(Lookup::View(own.as_ref())), Some(loaded), None))?;
     let missed = job.missed.clone();
     drop(runtime);
     VIEWED.store(40, Ordering::Relaxed);
@@ -1444,6 +1593,77 @@ mod tests {
 
     fn packet(time: f32) -> Vec<u8> {
         [&3u32.to_le_bytes()[..], &8u32.to_le_bytes(), &time.to_le_bytes(), b"abc"].concat()
+    }
+
+    #[test]
+    fn background_lookup_leaves_room_for_openings() {
+        let start = Instant::now();
+        let mut budget = LookupBudget::default();
+        assert!(!budget.take(start, 0));
+        for _ in 0..3 {
+            assert!(budget.take(start, 24));
+        }
+        assert!(!budget.take(start, 9));
+        assert!(budget.take(start, 1));
+        assert!(!budget.take(start + Duration::from_secs(299), 1));
+        assert!(budget.take(start + Duration::from_secs(300), 24));
+    }
+
+    #[tokio::test]
+    async fn background_lookup_only_asks_for_missing_ids_and_keeps_their_age() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let (cfg, _, _) = folder("background-cache");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(cfg.data.join(relay::PLACE_FILE), json!({"urls":[format!("http://{addr}")],"ca":"","issued":1,"public":false}).to_string()).unwrap();
+        std::fs::write(cfg.data.join("relay-key.txt"), "1.secret\n").unwrap();
+        let status = Status::new(Some(Arc::new(relay::Relay::new_plain_for_test(&cfg.data).unwrap())));
+        let server = tokio::spawn(async move {
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(conn.read_line(&mut head).await.unwrap() > 0);
+            }
+            assert!(head.starts_with("POST /v1/lookup "));
+            let size = head.lines().find_map(|s| s.to_ascii_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap();
+            let mut body = vec![0; size];
+            conn.read_exact(&mut body).await.unwrap();
+            let request: Value = serde_json::from_slice(&relay::gunzip_for_test(&body).unwrap()).unwrap();
+            let combat = json!({"battles":0,"wins":0,"damage":0,"frags":0,"survived":0});
+            let hit = |id| json!({"id":id,"age":7200,"trusted":true,"data":{"account":{"hidden":true,"pvp":combat,"solo":combat},"ships":{}}});
+            let response = json!({"accounts":[hit(2000000001),hit(2000000002)],"clans_of":[],"ladders":[],"ticket":null,"task":null}).to_string();
+            conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+            request
+        });
+        let region = game::Region::Asia;
+        let opts = fetch::Options::default();
+        let names = ["Local".to_owned(), "Missing".to_owned()];
+        let mut cache = cache::PlayerCache::load(None);
+        let mut plan = cache.plan(region, &names, opts, 0);
+        plan.players[0].account_id = Some("2000000001".into());
+        plan.players[0].status = fetch::Status::Ready;
+        plan.players[1].account_id = Some("2000000002".into());
+        plan.need_stats[0] = false;
+        let source = Lookup::Background(&status);
+        let mut direct = plan.clone();
+        let hits = shared_lookup(source, region, &mut direct, opts).await;
+        let request = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert_eq!(request["accounts"], json!([2000000002]));
+        assert_eq!(request["help"], false);
+        assert_eq!(request["most_tasks"].as_u64().unwrap_or(0), 0);
+        assert_eq!(hits, [(1, 7200)]);
+        assert_eq!(direct.need_stats, [false, false]);
+        let (i, age) = hits[0];
+        let players = direct.players;
+        assert_eq!(players[0].status, fetch::Status::Ready);
+        assert_eq!(players[i].status, fetch::Status::Hidden);
+        cache.store(region, &plan, &players, opts, true);
+        cache.backdate(region, &players[i].name, age);
+        assert!(cache.plan(region, &names, opts, 3600).need_stats[i]);
+        assert!(!cache.plan(region, &names, opts, 86400).need_stats[i]);
+        // The listener closed after the first lookup. A failed request leaves the direct plan intact.
+        assert!(shared_lookup(source, region, &mut plan, opts).await.is_empty());
+        assert_eq!(plan.need_stats, [false, true]);
     }
 
     #[test]
@@ -2706,6 +2926,44 @@ mod tests {
         out
     }
 
+    #[tokio::test]
+    async fn recovery_import_preserves_live_prediction_across_a_second_boundary() {
+        let (cfg, recent, ids) = folder("one-second");
+        let file = cfg.replays[0].join(format!("{}_x.wowsreplay", ids[0]));
+        let live = ids[0].replace("_000001", "_000000");
+        let stamp = format!("{}.{}.{} 00:00:", &live[6..8], &live[4..6], &live[..4]);
+        let me = json!({"is_self":true,"name":"Player_01","account_id":"7","ship":{"id":"4279154384"}});
+        let foe = json!({"name":"Player_02","account_id":"8","ship":{"id":"4279154384"}});
+        let battle = json!({"date_time":format!("{stamp}00"),"map":"Test","mode":"pvp","win":{"margin":0.64},
+            "allies":{"players":[me]}, "enemies":{"players":[foe]}});
+        let arena = json!({"dateTime":format!("{stamp}01"),"mapDisplayName":"Test","mapName":"spaces/Test","mapId":13,
+            "matchGroup":"pvp","playersPerTeam":12,"playerName":"Player_01","vehicles":[
+            {"id":1,"name":"Player_01","relation":0,"shipId":4279154384u64},
+            {"id":2,"name":"Player_02","relation":2,"shipId":4279154384u64}]});
+        std::fs::write(&file, make_replay(&arena, None)).unwrap();
+        let log = cfg.data.join("live-log").join(format!("{live}.jsonl"));
+        let content = format!("{}\n", json!({"battle":battle}));
+        std::fs::write(&log, &content).unwrap();
+        let mut rows = recent.rows();
+        let first = rows.iter_mut().find(|r| r.id == ids[0]).unwrap();
+        first.account = Some(7);
+        first.ship = "4279154384".into();
+        first.map = "Test".into();
+        std::fs::write(cfg.data.join("recent.jsonl"), rows.iter().map(|r| format!("{}\n",json!(r))).collect::<String>()).unwrap();
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        assert_eq!(replay_of(&cfg, &recent, false, &live), live, "the startup check is not over");
+        assert_eq!(replay_of(&cfg, &recent, true, &live), ids[0], "linked on demand");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            once(&cfg,&recent,&Mutex::new(Served::default()),&Arc::new(Status::default()),0,
+                &read(ids[1].clone()),&filler(usize::MAX,seen.clone())).await.unwrap();
+            assert!(!seen.lock().unwrap().contains(&ids[0]), "a second log would split this battle");
+            assert_eq!(recent.rows().iter().find(|r| r.id == ids[0]).unwrap().log.margin, Some(0.64));
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), content);
+        }
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
     #[test]
     fn view_rejects_bad_date_time_and_stages_long_renamed_replay_short() {
         let (cfg, _, _) = folder("view_dt");
@@ -2984,6 +3242,74 @@ mod tests {
         std::fs::write(logs.join("20261212_185724.jsonl"), "{\"battle\":{}}\n").unwrap();
         let answer: Value = serde_json::from_str(&view(Some(&cfg), None, &file)).unwrap();
         assert_eq!(answer, json!({ "dir": logs, "id": "20261212_185724" }));
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    fn by_id(cfg: &Arc<Cfg>, replay_id: &str, id: &str) -> Value {
+        serde_json::from_str(&view_by_id(Some(cfg), None, replay_id, id)).unwrap()
+    }
+
+    #[test]
+    fn view_by_id_refuses_what_is_no_id_or_has_nothing_to_show() {
+        let (cfg, _, _) = folder("view_id_bad");
+        let outside = cfg.data.join("live-log").join("20261218_100000").to_string_lossy().into_owned();
+        for bad in ["", "../evil", "20261228_10000a", outside.as_str()] {
+            assert_eq!(by_id(&cfg, bad, bad), json!({ "error": "对局编号无效" }), "{bad}");
+        }
+        let id = "20261218_100000";
+        assert_eq!(by_id(&cfg, id, id), json!({ "error": "找不到这局的录像和记录" }));
+        // a header by itself would be a playback of no length
+        std::fs::write(cfg.data.join("live-log").join(format!("{id}.jsonl")), "{\"battle\":{}}\n\n").unwrap();
+        assert_eq!(by_id(&cfg, id, id), json!({ "error": "找不到这局的录像和记录" }));
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[test]
+    fn view_by_id_shows_the_log_without_a_readable_replay_and_under_its_own_id() {
+        let (cfg, _, _) = folder("view_id_log");
+        let (logs, id, later) = (cfg.data.join("live-log"), "20261218_100000", "20261218_100001");
+        std::fs::write(logs.join(format!("{id}.jsonl")), "{\"battle\":{}}\n{\"clock\":1.0,\"live\":{}}\n").unwrap();
+        let alone = json!({ "dir": logs, "id": id, "no_replay": true });
+        assert_eq!(by_id(&cfg, id, id), alone, "no replay");
+        let replay = |id: &str| cfg.replays[0].join(format!("{id}_x.wowsreplay"));
+        std::fs::write(replay(id), "broken").unwrap();
+        assert_eq!(by_id(&cfg, id, id), alone, "corrupt replay");
+        {
+            let _held = cfg.view_busy.lock().unwrap();
+            assert_eq!(by_id(&cfg, id, id), json!({ "error": VIEW_BUSY }));
+        }
+        let header = |time: &str| json!({ "dateTime": time, "matchGroup": "pvp", "clientVersionFromXml": "15,11,0,1",
+            "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }] });
+        std::fs::write(replay(id), make_replay(&header("18.12.2026 10:00:00"), None)).unwrap();
+        assert_eq!(by_id(&cfg, id, id), json!({ "dir": logs, "id": id }));
+        std::fs::remove_file(replay(id)).unwrap();
+        std::fs::write(replay(later), make_replay(&header("18.12.2026 10:00:01"), None)).unwrap();
+        assert_eq!(by_id(&cfg, later, id), json!({ "dir": logs, "id": id }), "the replay is a second later");
+        // left early, and the log is not the replay's by the exact check: the replay is there all the same
+        let mut clan = header("18.12.2026 10:00:00");
+        clan["matchGroup"] = json!("clan");
+        std::fs::write(replay(id), make_replay(&clan, None)).unwrap();
+        assert_eq!(by_id(&cfg, id, id), json!({ "dir": logs, "id": id }), "a readable replay is not gone");
+        // and without a log the real reason is told
+        std::fs::remove_file(logs.join(format!("{id}.jsonl"))).unwrap();
+        assert_eq!(by_id(&cfg, id, id), json!({ "error": "录像里没有结算：对局没打完" }));
+        std::fs::write(replay(id), "broken").unwrap();
+        assert_eq!(by_id(&cfg, id, id), json!({ "error": "录像读不了，也没有这局的记录" }));
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[test]
+    fn view_by_id_rebuilds_a_header_only_log_from_a_finished_replay() {
+        if radar_model_sys::is_stub() { return; }
+        let (cfg, bytes) = lesta_folder("view_id_rebuild");
+        let id = "20261218_100000";
+        std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), bytes).unwrap();
+        let log = cfg.data.join("live-log").join(format!("{id}.jsonl"));
+        std::fs::write(&log, "{\"battle\":{}}\n").unwrap();
+        let answer = by_id(&cfg, id, id);
+        assert_eq!((&answer["dir"], &answer["id"]), (&json!(cfg.data.join("replay-view")), &json!(id)), "{answer}");
+        assert!(answer["no_replay"].is_null());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "{\"battle\":{}}\n", "the history is left alone");
         std::fs::remove_dir_all(&cfg.data).unwrap();
     }
 
@@ -3693,6 +4019,35 @@ mod tests {
         assert!(go(&cfg.data, &status, &recent).is_some());
         assert_eq!((status.last_json(), status.busy(), resumes(&cfg.data)), (Value::Null, true, true));
         let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[tokio::test]
+    async fn import_period_is_pinned_across_both_stages_and_restart() {
+        let (cfg, bytes) = lesta_folder("selected_period");
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let status = Status::default();
+        store::start_unread(&cfg.data, &days_ago(0)).unwrap();
+        let before = since_for(90);
+        let long = request(&cfg.data, &status, &recent, Some(90)).unwrap();
+        assert!((before..=since_for(90)).contains(&long));
+        let short = request(&cfg.data, &Status::default(), &recent, Some(7)).unwrap();
+        assert!(short > long);
+        assert_eq!(go(&cfg.data, &Status::default(), &recent), Some(short));
+        let boundary = history::format_battle_time(short).unwrap();
+        let earlier = history::format_battle_time(short - 1).unwrap();
+        for id in [&boundary, &earlier] {
+            std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        }
+        import_from(&cfg, &recent, short).await;
+        assert_eq!(ids(&recent).as_slice(), std::slice::from_ref(&boundary));
+        // Both rows already exist for a second run, but only the boundary may enter the fill queue.
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert_eq!(ids(&recent).len(), 2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let read_fn: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let state = Mutex::new(Served::default());
+        once(&cfg, &recent, &state, &Arc::new(Status::default()), short, &read_fn, &filler(usize::MAX, seen.clone())).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [boundary]);
     }
 
     #[tokio::test]
