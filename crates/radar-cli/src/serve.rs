@@ -716,7 +716,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
             if base == "/recent" {
-                return Some(recent(&store, &importing, &replays, &data, &local_now(), account).to_string());
+                return recent_json(&store, &importing, &replays, &data, RecentQuery::new(&local_now(), account)).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -1117,12 +1117,42 @@ impl Recent {
     }
 }
 
+struct RecentQuery<'a> {
+    now: &'a str,
+    account: Option<i64>,
+}
+
+impl<'a> RecentQuery<'a> {
+    fn new(now: &'a str, account: Option<i64>) -> Self {
+        Self { now, account }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RecentReply<'a> {
+    history_revision: u64,
+    summary: summary::Summary,
+    summaries: serde_json::Map<String, serde_json::Value>,
+    battles: serde_json::Map<String, serde_json::Value>,
+    ships: serde_json::Map<String, serde_json::Value>,
+    portrait: radar_core::recent::portrait::Portrait,
+    accounts: Vec<serde_json::Value>,
+    account: Option<i64>,
+    now: &'a str,
+    syncing: bool,
+    sync: Option<serde_json::Value>,
+    import: serde_json::Value,
+    import_last: serde_json::Value,
+    unread_before: Option<String>,
+}
+
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the random summary, per-mode `summaries` (`pvp`, `ranked`, `clan`), battles of all three modes with
 /// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Of the
 /// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
 /// rows without an account belong to the one last played.
-fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, query: RecentQuery<'_>) -> serde_json::Result<String> {
+    let RecentQuery { now, account } = query;
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
@@ -1173,6 +1203,10 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     };
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
     let summary = summary::summary(&rows, now, &expected);
+    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summary::summary_of(&rows, now, &expected, "ranked"));
+    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summary::summary_of(&rows, now, &expected, "clan"));
+
+    // Index every mode for history, even when the current summary has no battles.
     let mut summaries = serde_json::Map::new();
     let mut verdicts: HashMap<&str, &'static str> = HashMap::new();
     if rows.iter().any(|r| r.mode == "pvp") {
@@ -1181,14 +1215,12 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
         }
         summaries.insert("pvp".into(), serde_json::json!(&summary));
     }
-    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summary::summary_of(&rows, now, &expected, "ranked"));
     if let Some(s) = &ranked {
         for (id, &v) in &s.verdicts {
             verdicts.insert(id.as_str(), v);
         }
         summaries.insert("ranked".into(), serde_json::json!(s));
     }
-    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summary::summary_of(&rows, now, &expected, "clan"));
     if let Some(s) = &clan {
         for (id, &v) in &s.verdicts {
             verdicts.insert(id.as_str(), v);
@@ -1228,7 +1260,12 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    serde_json::json!({ "history_revision": recent.recovery.revision.load(Ordering::Acquire), "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) })
+    serde_json::to_string(&RecentReply {
+        history_revision: recent.recovery.revision.load(Ordering::Acquire),
+        summary, summaries, battles, ships, portrait, accounts: accounts_json,
+        account: selected, now, syncing, sync, import: importing.json(p),
+        import_last: importing.last_json(), unread_before: store::unread_prompt(data),
+    })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -1533,6 +1570,11 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(10)).expect("waited for the sync");
         assert_eq!(syncing.held().lock().unwrap().as_deref(), Some("20261123_100000"));
+    }
+
+    fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+        let body = recent_json(recent, importing, replays, data, RecentQuery::new(now, account)).unwrap();
+        serde_json::from_str(&body).unwrap()
     }
 
     /// /recent over a temp data folder holding `files`, after the startup sync, with the store's lock held or not.
