@@ -84,10 +84,15 @@ fn recent_case(n: usize, with_logs: bool, account: Option<i64>, iterations: u32)
     store.ready.store(true, Ordering::Release);
     let status = import::Status::default();
     store.recovery.revision.store(4_294_967_297, Ordering::Release);
-    let render = || recent_json(&store, &status, &[], dir, "2026-12-12T09:00:00", account).unwrap();
+    let query = RecentQuery::new("2026-12-12T09:00:00", account);
+    let render = || recent_json(&store, &status, &[], dir, query).unwrap();
     measure(iterations, render);
     // Parse only after recording peak RSS. Hash the canonical response, not JSON field order.
-    let parsed: serde_json::Value = serde_json::from_str(&render()).unwrap();
+    let body = render();
+    println!("response_bytes={}", body.len());
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(parsed.get("stats_days").is_none());
+    assert!(parsed["summary"]["periods"].get("selected").is_none());
     assert_eq!(parsed["history_revision"].as_u64(), Some(4_294_967_297));
     let returned = if account == Some(ALL) { n } else { n - n / 5 };
     assert_eq!(parsed["battles"].as_object().unwrap().len(), returned);

@@ -716,7 +716,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
             if base == "/recent" {
-                return recent_json(&store, &importing, &replays, &data, &local_now(), account).ok();
+                return recent_json(&store, &importing, &replays, &data, RecentQuery::new(&local_now(), account)).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -1117,8 +1117,19 @@ impl Recent {
     }
 }
 
-// Serialize straight to the HTTP body. Keeping the typed briefs avoids building (and
-// then copying) a JSON object with dozens of allocated keys for every recorded battle.
+#[derive(Clone, Copy)]
+struct RecentQuery<'a> {
+    now: &'a str,
+    account: Option<i64>,
+}
+
+impl<'a> RecentQuery<'a> {
+    fn new(now: &'a str, account: Option<i64>) -> Self {
+        Self { now, account }
+    }
+}
+
+// Serialize directly to the HTTP body without first allocating a JSON tree for every battle.
 #[derive(serde::Serialize)]
 struct RecentReply<'a> {
     history_revision: u64,
@@ -1171,7 +1182,8 @@ impl serde::Serialize for RecentBattle<'_> {
 /// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Of the
 /// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
 /// rows without an account belong to the one last played.
-fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Result<String> {
+fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, query: RecentQuery<'_>) -> serde_json::Result<String> {
+    let RecentQuery { now, account } = query;
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
@@ -1224,6 +1236,8 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
     let summary = summary::summary(&rows, now, &expected);
     let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summary::summary_of(&rows, now, &expected, "ranked"));
     let clan = rows.iter().any(|r| r.mode == "clan").then(|| summary::summary_of(&rows, now, &expected, "clan"));
+
+    // Index every mode for history, even when the current summary has no battles.
     let pvp = rows.iter().any(|r| r.mode == "pvp").then_some(&summary);
     let mut summaries = BTreeMap::new();
     let mut verdicts = HashMap::new();
@@ -1578,7 +1592,7 @@ mod tests {
     }
 
     fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
-        let body = recent_json(recent, importing, replays, data, now, account).unwrap();
+        let body = recent_json(recent, importing, replays, data, RecentQuery::new(now, account)).unwrap();
         serde_json::from_str(&body).unwrap()
     }
 
