@@ -283,7 +283,7 @@ const SEG_PAD_X: f32 = 14.0;
 const SEG_INNER_GAP: f32 = 4.0;
 const SEG_LABEL: f32 = 14.0;
 const SEG_COUNT: f32 = 12.0;
-const SEG_TRACK: Color = Color::hex(0xe2e5e8, 1.0);
+pub(super) const SEG_TRACK: Color = Color::hex(0xe2e5e8, 1.0);
 const SEG_LABEL_OFF: Color = Color::hex(0x565c62, 1.0);
 
 fn seg_metrics(pen: &Pen, segments: &[(recent::BattleMode, usize)], pad_x: f32, label_sz: f32, count_sz: f32) -> (Vec<f32>, f32) {

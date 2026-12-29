@@ -2,6 +2,10 @@
 use super::parts::*;
 use super::*;
 use crate::recent::{Answer, Card, Group};
+mod period;
+
+pub(crate) const DAYS_PER_PAGE: usize = 7;
+
 
 /// What /recent said last, and whether asking again failed since.
 pub struct Got {
@@ -112,13 +116,13 @@ pub struct GameRow {
     pub note: String,
 }
 
-/// Segments shown in the mode switch on 战绩: modes whose 7-day summary has battles.
+/// Segments shown in the mode switch on 战绩: modes with battles in the selected period.
 pub(crate) fn stats_mode_segments(a: &Answer) -> Vec<(recent::BattleMode, usize)> {
     recent::BattleMode::ALL
         .into_iter()
         .filter_map(|m| {
             let s = a.summary_for(m.key()).filter(|s| !s.days.is_empty())?;
-            let n = s.periods.get("7d").and_then(Option::as_ref)?.total.battles as usize;
+            let n = s.window()?.total.battles as usize;
             (n > 0).then_some((m, n))
         })
         .collect()
@@ -137,19 +141,21 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         (y, 12.0)
     };
     let summary = a.summary_for(mode.key());
-    let week = summary.and_then(|s| s.periods.get("7d").and_then(Option::as_ref));
-    let (Some(summary), Some(week), false) = (summary, week, summary.is_none_or(|s| s.days.is_empty())) else {
-        // the way back from an account without battles this week: there is no day list to have it
-        let y = account_label(a).map_or(y, |who| {
-            let x = pen.pane.0 + 2.0;
-            account_switch(pen, v, &who, x, y + 24.75, pen.pane.1 - x);
-            y + 37.5
-        });
+    let period = summary.and_then(recent::Summary::window);
+    let (Some(summary), Some(period), false) = (summary, period, summary.is_none_or(|s| s.days.is_empty())) else {
+        // The range picker must remain reachable when the current range is empty.
+        let (x, right) = (pen.pane.0 + 2.0, pen.pane.1);
+        let label = recent::place(None, a.window_days());
+        period::trigger(pen, v, &label, x, y + 24.75, 132.0, 16.0);
+        if let Some(who) = account_label(a) {
+            account_switch(pen, v, &who, x + 144.0, y + 24.75, right - x - 144.0);
+        }
+        let y = y + 44.0 + period::picker(pen, v, a.window_days(), x, y + 44.0, right - x);
         let y = notice(pen, got, y);
         // the first read of old replays is not "no battles yet"
-        return if a.syncing || a.import.is_some() { y } else { empty(pen, mode, y) };
+        return if a.syncing || a.import.is_some() { y } else { empty(pen, mode, y, a.window_days()) };
     };
-    let mut y = day_list(pen, d, a, summary, week, mode, v, y + card_gap);
+    let mut y = day_list(pen, d, a, summary, period, mode, v, y + card_gap);
     if mode == recent::BattleMode::Ranked {
         let line = y + 6.0 + base(20.0, 13.5);
         pen.ell("排位为未开发功能，可能不准", pen.pane.0 + 2.0, line, pen.pane.1 - pen.pane.0 - 4.0, Align::Left, (13.5, 500, Color::hex(0x9a6b00, 1.0)));
@@ -157,7 +163,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     }
     y = notice(pen, got, y);
     let shown = v.stats.shown.and_then(|k| summary.days.get_key_value(k.as_str()));
-    let (day, card) = shown.map_or((None, week), |(k, c)| (Some(k.as_str()), c));
+    let (day, card) = shown.map_or((None, period), |(k, c)| (Some(k.as_str()), c));
     let logged = if day.is_some() { super::history::logged_map(d) } else { HashMap::new() };
     // the old day fades, then the new one comes in block by block
     let fx = v.fx;
@@ -179,23 +185,24 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     if day.is_some() {
         y = block(pen, 2, &mut |pen| rows_table(pen, a, card, day, mode, &logged, v, y));
     }
-    y = block(pen, 3, &mut |pen| division(pen, card, day, clan, v, y));
+    y = block(pen, 3, &mut |pen| division(pen, card, day, a.window_days(), clan, v, y));
     y = block(pen, 4, &mut |pen| ships_table(pen, a, card, day, clan, v, y));
-    // what all the records say of the user: under the random week, not under one day or other modes
+    // what all the records say of the user: under the random battle total, not under one day or other modes
     if day.is_none() && mode == recent::BattleMode::Pvp { block(pen, 5, &mut |pen| super::review::portrait(pen, a, v, y)) } else { y }
 }
 
 /// No battles yet: one card.
-fn empty(pen: &mut Pen, mode: recent::BattleMode, y: f32) -> f32 {
+fn empty(pen: &mut Pen, mode: recent::BattleMode, y: f32, days: u16) -> f32 {
     let (left, right) = pen.pane;
     let top = y + 12.0;
     pen.fill(left, top, right - left, 25.6 + 44.0, 8.0, WHITE);
-    pen.text(recent::empty_for(mode), left + 16.0, top + 22.0 + base(25.6, 16.0), Align::Left, (16.0, 400, MUTE));
+    let msg = if days == recent::DEFAULT_DAYS { recent::empty_for(mode) } else { "所选时段没有对局，试试更长的时间。" };
+    pen.ell(msg, left + 16.0, top + 22.0 + base(25.6, 16.0), right - left - 32.0, Align::Left, (16.0, 400, MUTE));
     top + 25.6 + 44.0
 }
 
-/// One row a day, the 7-day total on top; the day picked has a marker that slides.
-fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, week: &Card, mode: recent::BattleMode, v: &View, top: f32) -> f32 {
+/// One row per active day, the selected total on top; the day picked has a marker that slides.
+fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, period: &Card, mode: recent::BattleMode, v: &View, top: f32) -> f32 {
     let narrow = narrowest(cq(v));
     let clan = mode == recent::BattleMode::Clan;
     let (pad, cols): (f32, &[f32]) = match (clan, narrow) {
@@ -205,18 +212,27 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
         (false, false) => (16.0, &[92.0, 48.0, 0.0, 68.0, 72.0, 50.0]),
     };
     let (left, right) = pen.pane;
-    let keys: Vec<Option<&String>> = std::iter::once(None).chain(summary.days.keys().rev().map(Some)).collect();
-    let height = 32.0 + 40.0 * keys.len() as f32;
+    let pages = summary.days.len().div_ceil(DAYS_PER_PAGE);
+    let page = v.stats.day_page.min(pages.saturating_sub(1));
+    let active_days = summary.days.keys().rev().skip(page * DAYS_PER_PAGE).take(DAYS_PER_PAGE);
+    let keys: Vec<_> = std::iter::once(None).chain(active_days.map(Some)).collect();
+    let bg = pen.card(top);
+    let extra = period::picker(pen, v, a.window_days(), left + pad, top + 72.0, right - left - 2.0 * pad);
+    let footer = top + 32.0 + 40.0 * keys.len() as f32 + extra;
+    let height = footer - top + if pages > 1 { 34.0 } else { 0.0 };
     let frame = Rect::new(left, top, right - left, height);
-    pen.fill(frame.x, frame.y, frame.w, frame.h, 8.0, WHITE);
+    pen.grow(bg, height);
+    if pages > 1 { period::pager(pen, v, page, pages, footer); }
     let col = grid(left + pad, right - pad, cols, 0.0);
     let today = today(a);
     // the marker, under the rows
     let picked = keys.iter().position(|k| k.map(|k| Day::of(k)) == v.stats.day).unwrap_or(0) as f32;
     let at = v.fx.marker_from + (picked - v.fx.marker_from) * anim::ease_at(&anim::DAY_MARKER, v.fx.marker, anim::DAY_MARKER_D);
+    let at = if v.stats.period_open { picked } else { at };
+    let marker = top + 32.0 + 40.0 * at + if at > 0.0 { extra } else { 0.0 };
     pen.item(Kind::PushClip { rect: frame, radius: 8.0 });
-    pen.fill(left, top + 32.0 + 40.0 * at, frame.w, 40.0, 0.0, MARK);
-    pen.fill(left, top + 32.0 + 40.0 * at, 3.0, 40.0, 0.0, INK);
+    pen.fill(left, marker, frame.w, 40.0, 0.0, MARK);
+    pen.fill(left, marker, 3.0, 40.0, 0.0, INK);
     pen.item(Kind::PopClip);
     let head = (15.0, 500, MUTE);
     let c = top + 16.0;
@@ -237,7 +253,7 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
     let size = if narrow { 15.0 } else { 16.5 };
     let (vis_top, vis_bot) = (pen.clip.y - 40.0, pen.clip.bottom() + 0.5);
     for (i, key) in keys.iter().enumerate() {
-        let y = top + 32.0 + 40.0 * i as f32;
+        let y = top + 32.0 + 40.0 * i as f32 + if i == 0 { 0.0 } else { extra };
         if y > vis_bot {
             break;
         }
@@ -250,12 +266,17 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
             pen.fill(left, y, frame.w, 40.0, 0.0, SOFT);
         }
         pen.hairline(left, y, frame.w);
-        let card = key.map_or(week, |k| &summary.days[k]);
-        let r = recent::day_row(key.map(String::as_str), card, &today, narrow);
+        let card = key.map_or(period, |k| &summary.days[k]);
+        let r = recent::day_row(key.map(String::as_str), card, &today, narrow, a.window_days());
         let c = y + 20.0 + pen.hair / 2.0;
         // the count is right-aligned and may be wider than its column ("26 games"): the name gives way
         let count_x = col[1].1 - pen.width(&r.count, (15.0, 500, MUTE)) - 8.0;
-        mid_ell(pen, &r.name, col[0].0, c, (col[0].1 - col[0].0).min(count_x - col[0].0), (size, 600, INK));
+        let room = (count_x - col[0].0).max(1.0);
+        if key.is_none() {
+            period::trigger(pen, v, &r.name, col[0].0, c, room, size);
+        } else {
+            mid_ell(pen, &r.name, col[0].0, c, (col[0].1 - col[0].0).min(room), (size, 600, INK));
+        }
         mid(pen, &r.count, col[1].1, c, Align::Right, (15.0, 500, MUTE));
         let tag_rect = if !r.tag.is_empty() {
             let tx = col[2].0 + if narrow { 8.0 } else { 12.0 };
@@ -338,10 +359,10 @@ fn summary_block(pen: &mut Pen, a: &Answer, card: &Card, one_day: bool, clan: bo
     top + 22.5
 }
 
-/// The chart: each day's win rate for the 7-day total, a column of two tiles a battle for a day.
+/// The chart: each day's win rate for the selected period, a column of two tiles a battle for a day.
 #[allow(clippy::too_many_arguments)]
 fn chart(pen: &mut Pen, a: &Answer, summary: &recent::Summary, card: &Card, day: Option<&str>, clan: bool, logged: &HashMap<&str, &Past>, v: &View, y: f32) -> f32 {
-    let place = recent::place(day);
+    let place = recent::place(day, a.window_days());
     let Some(day) = day else {
         let top = heading(pen, y, "每日胜率", if clan { "daily_clan" } else { "daily" }, &[(place, false)], None, 0.0);
         return daily(pen, summary, card, clan, v, top);
@@ -500,11 +521,23 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     let n = days.len();
     let hh = recent::daily_height(n) as f32;
     let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
-    let ins = if n > 1 { (56.0f32).min((wd - l - r) / (2.0 * n as f32)) } else { 0.0 };
+    let quiet = (15.0, 500, MUTE);
+    let rate = (15.0, 600, INK);
+    let count = days.iter().map(|(_, c)| c.total.battles).max().unwrap_or(0);
+    let tick_width = pen.width("12-28", quiet).max(pen.width(&format!("{count} 场"), quiet));
+    let rate_width = pen.width("100.00%", rate);
+    // Reserve room at the ends of the axis even when hundreds of days share a narrow pane.
+    let margin = (tick_width.max(rate_width) * 0.5 - r + 2.0).max(0.0);
+    let ins = if n > 1 { ((wd - l - r) / (2.0 * n as f32)).min(56.0).max(margin) } else { 0.0 };
     let x = |i: usize| ox + l + ins + (wd - l - r - 2.0 * ins) * if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+    let step = if n > 1 { x(1) - x(0) } else { wd - l - r };
+    // Thin labels, never the underlying curves. Always show the first and last dates.
+    let stride = ((tick_width + 10.0) / step).ceil() as usize;
+    let tick = |i: usize| i == 0 || i + 1 == n || (i.is_multiple_of(stride) && n - 1 - i >= stride);
+    let bar = 12.0f32.min(step * 0.7);
+    let spread_width = pen.width("100%", quiet) + 10.0;
     let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.lean.map(|l| l.spread))).collect::<Vec<_>>());
     let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
-    let quiet = (15.0, 500, MUTE);
     for p in [lo, 0.5, hi] {
         let dash = (p == 0.5).then_some((4.0, 4.0));
         pen.item(Kind::Line { points: vec![(ox + l, y(p)), (ox + wd - r, y(p))], width: 1.0, color: if p == 0.5 { DEAD } else { LINE }, dash });
@@ -518,8 +551,8 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
         let Some(l) = c.lean.filter(|l| l.punish + l.carry > 0.0) else { continue };
         let (bottom, peak) = (y(0.0), y(l.spread));
         let split = bottom - (bottom - peak) * (l.punish / (l.punish + l.carry)) as f32;
-        pen.fill(x(i) - 6.0, split, 12.0, bottom - split, 0.0, against);
-        pen.fill(x(i) - 6.0, peak, 12.0, split - peak, 0.0, for_);
+        pen.fill(x(i) - bar / 2.0, split, bar, bottom - split, 0.0, against);
+        pen.fill(x(i) - bar / 2.0, peak, bar, split - peak, 0.0, for_);
     }
     let wo: Vec<(f32, f32)> = days.iter().enumerate().filter_map(|(i, (_, c))| c.lean.map(|l| (x(i), y(l.spread)))).collect();
     match wo.len() {
@@ -534,6 +567,22 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     pen.item(Kind::PopClip);
     let dots = pen.items.len();
     for (i, (key, c)) in days.iter().enumerate() {
+        let (cx, cy) = (x(i), y(c.total.win / 100.0));
+        let day = Hit::Day(Some(Day::of(key)));
+        // When dots no longer fit, the entire column answers for that day, including days
+        // between labelled ticks. Hovering it reveals its exact point and figures.
+        let hit = if step < 28.0 {
+            Rect::new(cx - step * 0.5, oy + t - 8.0, step, hh - t - b + 16.0)
+        } else {
+            Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0)
+        };
+        if pen.seen(hit).is_some() {
+            pen.hit(hit, day);
+            pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
+        }
+        if step < 18.0 && !tick(i) && v.hover != Some(day) {
+            continue;
+        }
         // the higher of a day's two dots has its number above, the lower below: they never sit on each other
         // (the prototype always put the dashed one's below, which real data overlapped)
         let wo_up = c.lean.is_some_and(|l| l.spread > c.total.win / 100.0);
@@ -542,28 +591,37 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
             pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
             pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
             // beside the dot, clear of its column
-            pen.text(&recent::spread_text(&l), cx + 10.0, cy + 5.0, Align::Left, quiet);
-            pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
+            if step >= spread_width + rate_width * 0.5 + 4.0 && cx + spread_width <= ox + wd {
+                pen.text(&recent::spread_text(&l), cx + 10.0, cy + 5.0, Align::Left, quiet);
+            }
+            if (cy - y(c.total.win / 100.0)).abs() >= 14.0 {
+                let w = step.min(12.0);
+                pen.say(Rect::new(cx - w * 0.5, cy - 6.0, w, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
+            }
         }
-        let (cx, cy) = (x(i), y(c.total.win / 100.0));
         let color = if c.total.win >= 50.0 { recent::WIN_GREEN } else { recent::LOSS_RED };
         pen.fill(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0, hex(color));
         pen.item(Kind::Border { rect: Rect::new(cx - 7.75, cy - 7.75, 15.5, 15.5), radius: 7.75, color: WHITE, width: 1.5 });
-        let below = wo_up && cy + 23.0 <= oy + hh - 38.0;
-        pen.text(&recent::p2(Some(c.total.win)), cx, cy + if below { 23.0 } else { -12.0 }, Align::Center, (15.0, 600, INK));
-        let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
-        pen.hit(hit, Hit::Day(Some(Day::of(key))));
-        pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
+        if step >= rate_width + 6.0 {
+            let below = wo_up && cy + 23.0 <= oy + hh - 38.0;
+            pen.text(&recent::p2(Some(c.total.win)), cx, cy + if below { 23.0 } else { -12.0 }, Align::Center, rate);
+        }
     }
     shade(&mut pen.items[dots..], anim::ease_at(&anim::PAGE_FADE, v.fx.grow - 0.26, 0.20), 0.0, 0.0);
     for (i, (key, c)) in days.iter().enumerate() {
+        if !tick(i) { continue; }
         pen.text(key.get(5..).unwrap_or(key), x(i), oy + hh - 22.0, Align::Center, quiet);
         pen.text(&format!("{} 场", c.total.battles), x(i), oy + hh - 4.0, Align::Center, quiet);
     }
     let mut bottom = oy + hh + 10.0;
     if !clan {
         let missing: Vec<&str> = days.iter().filter(|(_, c)| c.lean.is_none()).map(|(k, _)| k.as_str()).collect();
-        if let Some(text) = recent::no_wo_days(&missing) {
+        let note = if missing.len() > 7 {
+            Some(format!("{} 天没有分房记录。", missing.len()))
+        } else {
+            recent::no_wo_days(&missing)
+        };
+        if let Some(text) = note {
             let lines = sentences(pen, &[(text, false)], ox, oy + hh + 8.0 + base(24.0, 15.0), wd);
             bottom = oy + hh + 8.0 + 24.0 * lines as f32 + 10.0;
         }
@@ -659,7 +717,7 @@ fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, mode: r
         rows.sort_by(|a, b| b.id.cmp(&a.id));
     }
     let long = recent::long(Table::Rows, rows.len(), low(v));
-    let note = recent::place(day) + if narrow { "" } else { " · 点行看详情" };
+    let note = recent::place(day, a.window_days()) + if narrow { "" } else { " · 点行看详情" };
     let link = long.then(|| (recent::more(Table::Rows, rows.len(), v.stats.open[0]), Hit::Fold(Table::Rows)));
     let top = heading(pen, y, "每局", if mode == recent::BattleMode::Clan { "rows_clan" } else { "rows" }, &[(note, false)], link, 0.0);
     let card_at = pen.card(top);
@@ -699,7 +757,7 @@ fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, mode: r
 }
 
 /// 总体数据: solo and divisions, with the colour scale at the title's right.
-fn division(pen: &mut Pen, card: &Card, day: Option<&str>, clan: bool, v: &View, y: f32) -> f32 {
+fn division(pen: &mut Pen, card: &Card, day: Option<&str>, days: u16, clan: bool, v: &View, y: f32) -> f32 {
     if clan || card.div.is_empty() {
         return y;
     }
@@ -709,7 +767,7 @@ fn division(pen: &mut Pen, card: &Card, day: Option<&str>, clan: bool, v: &View,
     let quiet = (15.0, 500, MUTE);
     let [weak, strong] = recent::SCALE_ENDS;
     let scale_w = pen.width(weak, quiet) + pen.width(strong, quiet) + 8.0 * 12.0 + 9.0 * 3.0;
-    let top = heading(pen, y, "总体数据", "all", &[(recent::place(day), false)], None, scale_w + 10.0);
+    let top = heading(pen, y, "总体数据", "all", &[(recent::place(day, days), false)], None, scale_w + 10.0);
     let line = top - 6.0 - 26.5 + base(25.5, 17.0);
     let mut x = pen.pane.1 - 2.0 - scale_w;
     let start = x;
@@ -840,7 +898,7 @@ fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: 
     let n = card.ships.len();
     let sort = if clan && matches!(v.stats.sort, Some((By::Pr, _))) { None } else { v.stats.sort };
     let long = recent::long(Table::Ships, n, low(v));
-    let note = vec![(recent::ships_note(&recent::place(day), sort, narrow), false)];
+    let note = vec![(recent::ships_note(&recent::place(day, a.window_days()), sort, narrow), false)];
     let link = long.then(|| (recent::more(Table::Ships, n, v.stats.open[1]), Hit::Fold(Table::Ships)));
     let top = if sort.is_some() {
         // 恢复默认 follows the note, stopping left of 展开全部 so the note gives way instead of overlapping it
@@ -1024,6 +1082,60 @@ mod perf_tests {
         s.fit(100.0, 1e5);
         s.jump(at);
         s
+    }
+
+    #[test]
+    fn dense_daily_chart_keeps_all_dates_actionable_and_both_end_labels_visible() {
+        for n in [1, 7, 30, 90, 365] {
+            let mut summary = recent::Summary::default();
+            for i in 0..n {
+                let date = recent::local_date(1_735_689_600 + i as u64 * 86_400);
+                let total = Group { battles: 100, win: if i % 2 == 0 { 100.0 } else { 0.0 }, ..Default::default() };
+                let lean = recent::Lean { spread: 0.5, punish: 1.0, carry: 1.0, ..Default::default() };
+                summary.days.insert(date, Card { total, lean: Some(lean), ..Default::default() });
+            }
+            for w in [480., 640., 1060., 2048.] {
+                for (lang, _) in Lang::ALL {
+                    let v = View { size: (w, 480.), prefs: Prefs { lang, ..Default::default() }, ..Default::default() };
+                    let mut pen = Pen::new(&v, &Flat);
+                    daily(&mut pen, &summary, &Card::default(), false, &v, 0.0);
+                    assert_eq!(pen.hits.len(), n);
+                    assert_eq!(pen.tips.iter().filter(|(_, k)| *k == "daily_win").count(), n);
+                    for ((r, hit), day) in pen.hits.iter().zip(summary.days.keys()) {
+                        assert_eq!(*hit, Hit::Day(Some(Day::of(day))));
+                        assert!(r.w > 0.0);
+                    }
+                    assert!(pen.hits.windows(2).all(|p| p[0].0.right() <= p[1].0.x + 0.01));
+                    if n > 1 {
+                        assert!(pen.items.iter().any(|it| matches!(&it.kind, Kind::Line { points, width, .. } if *width == 2.5 && points.len() == n)));
+                    }
+                    let ticks: Vec<_> = pen.items.iter().filter_map(|it| match &it.kind {
+                        Kind::Text { text, x, .. } if text.len() == 5 && text.as_bytes()[2] == b'-' => Some((text.as_str(), *x)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(ticks.first().unwrap().0, &summary.days.keys().next().unwrap()[5..]);
+                    assert_eq!(ticks.last().unwrap().0, &summary.days.keys().next_back().unwrap()[5..]);
+                    let width = pen.width("100 场", (15.0, 500, MUTE));
+                    assert!(ticks.windows(2).all(|p| p[1].1 - p[0].1 >= width), "{n}, {w}, {lang:?}");
+                    assert!(ticks.last().unwrap().1 + width * 0.5 <= pen.pane.1);
+                    if n <= 7 && w >= 1060.0 { assert_eq!(ticks.len(), n); }
+                }
+            }
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn daily_chart_does_not_list_a_year_of_missing_matchmaking_data() {
+        let mut summary = recent::Summary::default();
+        for i in 0..365 {
+            summary.days.insert(recent::local_date(1_735_689_600 + i * 86_400), Card::default());
+        }
+        let v = View { size: (480., 400.), ..Default::default() };
+        let mut pen = Pen::new(&v, &Flat);
+        let bottom = daily(&mut pen, &summary, &Card::default(), false, &v, 0.0);
+        assert!(bottom < 265.0);
+        assert!(pen.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, .. } if text.contains("365"))));
     }
 
     #[test]

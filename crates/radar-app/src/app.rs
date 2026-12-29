@@ -2,6 +2,7 @@
 mod client;
 mod dialog;
 mod history_filters;
+mod stat_days;
 mod input;
 mod mini_win;
 mod summon;
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// 1060 wide since 2026-12-16; default height `PAGE_H` since 2026-12-18.
@@ -348,6 +349,7 @@ struct SceneKey {
     scrolls: [u32; 6],
     stats_day: Option<Day>,
     stats_shown: Option<Day>,
+    period: (usize, bool, bool, Option<u16>),
     stats_open: [bool; 2],
     stats_sort: Option<(recent::By, bool)>,
     stats_split: Option<Id>,
@@ -455,11 +457,11 @@ pub struct Radar {
     news: Receiver<News>,
     /// For the threads that ask something once; None in the tests, which ask nothing.
     post: Option<(Sender<News>, Waker)>,
-    /// The follow thread asks for /recent while this is set, for `chosen_account` (as `account`; 0 = None).
+    /// The follow thread asks for /recent while this is set, for the current account and time window.
     want_recent: Arc<AtomicBool>,
     /// Until when 重点 of the battle that has just ended waits for its line in /recent.
     brief_until: f64,
-    chosen_account: Arc<AtomicI64>,
+    selection: Arc<RecentSelection>,
     /// Whose battles 战绩 and 历史 show: None the account last played (user, 2026-12-25: "最近打过的号"), or one picked, or
     /// `ALL` of them together in time order, which alone is remembered (`Prefs::all_accounts`).
     account: Option<i64>,
@@ -688,10 +690,10 @@ impl Radar {
     pub fn new(port: u16, own: bool, start: Start) -> Self {
         let (sender, news) = channel();
         let want = Arc::new(AtomicBool::new(false));
-        let chosen_account = Arc::new(AtomicI64::new(0));
-        let (post, waker, wanted, acc) = (sender.clone(), start.waker, want.clone(), chosen_account.clone());
+        let selection = Arc::new(RecentSelection::default());
+        let (post, waker, wanted, selected) = (sender.clone(), start.waker, want.clone(), selection.clone());
         std::thread::spawn(move || {
-            follow(port, &wanted, &acc, |n| {
+            follow(port, &wanted, &selected, |n| {
                 let heard = post.send(n).is_ok();
                 waker.wake();
                 heard
@@ -715,8 +717,8 @@ impl Radar {
         let mut radar = Self::bare(port, start.measure, news, Some((sender, start.waker)), saved);
         radar.view.store = store;
         radar.want_recent = want;
-        chosen_account.store(radar.account.unwrap_or(0), Ordering::Relaxed);
-        radar.chosen_account = chosen_account;
+        selection.choose(radar.account, recent::DEFAULT_DAYS);
+        radar.selection = selection;
         radar.own = own;
         radar.notes = Notes::read(&radar_core::data::dir()).unwrap_or_default();
         // the layout from layout.json; the first start with it writes one from what ui.json had
@@ -825,6 +827,7 @@ impl Radar {
             ],
             stats_day: s.day,
             stats_shown: s.shown,
+            period: (s.day_page, s.period_open, s.invalid_days, v.pending_days),
             stats_open: s.open,
             stats_sort: s.sort,
             stats_split: s.split,
@@ -1061,7 +1064,7 @@ impl Radar {
             post,
             want_recent: Arc::default(),
             brief_until: 0.0,
-            chosen_account: Arc::default(),
+            selection: Arc::default(),
             account: saved.prefs.all_accounts.then_some(ALL),
             measure,
             live: Model::default(),
@@ -1660,6 +1663,7 @@ impl Radar {
     }
 
     fn go(&mut self, tab: Tab) {
+        self.close_period();
         self.close_filter_menu();
         self.layout_pending = None;
         self.reset_bar_hint();
@@ -1693,8 +1697,7 @@ impl Radar {
             self.marks.grow = Some(self.now);
         }
         if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
-            let acc = self.account;
-            self.fetch(move |port| Some(get_recent(port, acc)));
+            self.request_recent();
         }
         let stats = view::Stats { rows: Scroll::default(), ships: Scroll::default(), flash: None, ..self.view.stats };
         self.book_open.clear();
@@ -1989,6 +1992,7 @@ impl Radar {
         self.view.fx.mode_from = segs.iter().position(|(m, _)| *m == prev_shown).unwrap_or(0);
         self.view.mode = mode;
         self.reset_filters();
+        self.view.stats.day_page = 0;
         (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
         (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
         self.reset_bar_hint();
@@ -2016,8 +2020,9 @@ impl Radar {
 
     /// The rows of the day list, top down: the total, then the days newest first.
     fn day_index(&self, day: Option<Day>) -> f32 {
-        let days = self.active_summary().map(|s| s.days.keys().rev().map(|k| Day::of(k)).collect::<Vec<_>>()).unwrap_or_default();
-        day.and_then(|d| days.iter().position(|k| *k == d)).map_or(0.0, |i| i as f32 + 1.0)
+        let Some(day) = day else { return 0.0 };
+        self.active_summary().and_then(|s| s.days.keys().rev().position(|k| k == day.as_str()))
+            .map_or(0.0, |i| (i % view::stats::DAYS_PER_PAGE + 1) as f32)
     }
 
     fn pick_day(&mut self, day: Option<Day>) {
@@ -2035,6 +2040,7 @@ impl Radar {
         };
         self.view.stats.split = None;
         self.view.stats.day = day;
+        self.sync_day_page();
         self.view.stats.pick = None;
         self.reset_bar_hint();
         self.marks.marker = Some(self.now);
@@ -2241,6 +2247,9 @@ impl Radar {
         // an idle window has no ticks: a motion begins now, not when the last frame was drawn
         self.now = self.current_now();
         self.bump_scene();
+        if !matches!(hit, Hit::PeriodToggle | Hit::PeriodDays(_) | Hit::PeriodCustom) {
+            self.close_period();
+        }
         let quick = self.quick.take();
         if hit != Hit::NavMore {
             self.view.nav_menu = false;
@@ -2328,10 +2337,24 @@ impl Radar {
                 }
             }
             Hit::Back => self.leave(Go::Back, -1.0),
+            Hit::PeriodToggle => {
+                if self.view.tab == Tab::Stats {
+                    if self.view.stats.period_open {
+                        self.close_period();
+                    } else {
+                        self.view.stats.period_open = true;
+                        self.reset_bar_hint();
+                    }
+                }
+            }
+            Hit::PeriodDays(days) => self.select_period(days),
+            Hit::PeriodCustom => self.edit_period(),
+            Hit::DayPage(page) => self.turn_day_page(page),
             Hit::Day(day) => self.pick_day(day),
             Hit::DayLink(day) => {
                 let s = &mut self.view.stats;
                 (s.day, s.shown, s.pick, s.split) = (Some(day), Some(day), None, None);
+                self.sync_day_page();
                 self.leave(Go::Tab(Tab::Stats), 1.0);
             }
             Hit::Pick(id) => {
@@ -2356,7 +2379,7 @@ impl Radar {
                 self.reveal_split();
             }
             Hit::ShipSplit(ship) => {
-                if self.view.tab == Tab::Stats && self.view.stats.day == self.view.stats.shown
+                if self.view.tab == Tab::Stats && self.view.pending_days.is_none() && self.view.stats.day == self.view.stats.shown
                     && self.shown_mode() != recent::BattleMode::Clan
                 {
                     self.view.stats.split = (self.view.stats.split != Some(ship)).then_some(ship);
@@ -2371,10 +2394,7 @@ impl Radar {
                     self.set_mode(mode);
                 }
             }
-            Hit::Reload => {
-                let acc = self.account;
-                self.fetch(move |port| Some(get_recent(port, acc)));
-            }
+            Hit::Reload => self.request_recent(),
             Hit::Account => self.cycle_account(),
             Hit::NavTheme | Hit::Toggle(_) => {
                 let which = if let Hit::Toggle(which) = hit { which } else { Toggle::Dark };
@@ -2449,11 +2469,11 @@ impl Radar {
             Hit::Manual => self.open_url(update::manual()),
             Hit::ImportDays(days) => self.view.import_days = Some(days),
             Hit::Import => {
-                let acc = self.account;
+                let query = self.selection.get();
                 let days = self.view.import_days.take().unwrap_or(30);
                 self.fetch(move |port| {
                     ask(port, &format!("POST /import?days={days}"));
-                    Some(get_recent(port, acc))
+                    Some(get_recent(port, query))
                 });
             }
             Hit::Export => self.back_up(false),
@@ -3483,7 +3503,7 @@ impl Radar {
             return;
         }
         if let Some(sum) = self.active_summary() {
-            let card = |d: Option<Day>| d.and_then(|d| sum.days.get(d.as_str())).or(sum.periods.get("7d").and_then(Option::as_ref));
+            let card = |d: Option<Day>| d.and_then(|d| sum.days.get(d.as_str())).or_else(|| sum.window());
             if let Some(old) = card(s.shown) {
                 self.view.fx.from = view::stats::numbers(&old.total);
             }
@@ -3532,12 +3552,13 @@ impl Radar {
             self.view.prefs.all_accounts = next == Some(ALL);
             self.save();
         }
-        self.chosen_account.store(next.unwrap_or(0), Ordering::Relaxed);
+        self.selection.choose(next, self.requested_days());
         self.refresh_hist_days();
+        self.view.stats.day_page = 0;
         (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
         (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
         self.reset_bar_hint();
-        self.fetch(move |port| Some(get_recent(port, next)));
+        self.request_recent();
     }
 }
 
@@ -3664,7 +3685,7 @@ impl App for Radar {
         if self.owed && self.view.update == Update::Found && !self.fighting() && !self.has_modal() {
             self.ask_update();
         }
-        if self.view.tab == Tab::History && self.filters.menu.is_some() && (moved || pane_moved || self.has_modal()) {
+        if (self.filters.menu.is_some() || self.view.stats.period_open) && (moved || pane_moved || self.has_modal()) {
             self.dismiss_note_input();
         }
         // any window over the page (the update ones as view/update.rs draws them) takes the floating box away
@@ -3717,8 +3738,9 @@ impl App for Radar {
         let page = view::page(self.model(), &d, &self.view, self.measure.as_ref());
         let has_spinner = page.spinning
             && page.scene.items.iter().any(|item| matches!(item.kind, kit::scene::Kind::Icon { icon: view::Icon::Spin, .. }));
-        if self.filters.menu.is_some() && self.noting.load(Ordering::Acquire) {
-            let search = |hits: &[(Rect, Hit)]| hits.iter().find(|h| h.1 == Hit::HistoryFilter(FilterAction::Search)).map(|h| h.0);
+        if (self.filters.menu.is_some() || self.view.stats.period_open) && self.noting.load(Ordering::Acquire) {
+            let field = if self.view.stats.period_open { Hit::PeriodCustom } else { Hit::HistoryFilter(FilterAction::Search) };
+            let search = |hits: &[(Rect, Hit)]| hits.iter().find(|h| h.1 == field).map(|h| h.0);
             if search(&self.hits.borrow()) != search(&page.hits) {
                 self.dismiss_note_input();
             }
@@ -3903,17 +3925,21 @@ impl App for Radar {
                     }
                 }
                 // a failed ask keeps what was read before, and says so
-                News::Recent(None) => {
+                News::Recent(query, _) if query != self.selection.get() => continue,
+                News::Recent(_, None) => {
                     if let Some(g) = self.recent.as_mut() {
+                        self.selection.choose(self.account, g.answer.window_days());
+                        self.view.pending_days = None;
                         g.down = true;
                         self.bump_scene();
                     }
                 }
-                News::Recent(Some(answer)) => {
+                News::Recent(_, Some(answer)) => {
+                    if answer.window_days() != self.requested_days() { continue; }
                     // the account picked is gone from the records: back to the one last played
                     if self.account.is_some_and(|id| id != ALL && !answer.accounts.iter().any(|a| a.id == id)) {
                         self.account = None;
-                        self.chosen_account.store(0, Ordering::Relaxed);
+                        self.selection.choose(None, self.requested_days());
                     }
                     let want = match self.account {
                         None => answer.accounts.first().map(|a| a.id),
@@ -3940,13 +3966,28 @@ impl App for Radar {
                             self.fetch_of(&id, "review", News::Review);
                         }
                     }
-                    if self.recent.as_ref().is_some_and(|g| g.answer.account != answer.account) {
+                    let changed = self.recent.as_ref().is_some_and(|g| g.answer.window_days() != answer.window_days());
+                    self.view.pending_days = None;
+                    if self.recent.as_ref().is_some_and(|g| g.answer.account != answer.account) || (changed && self.filters.from_card) {
                         self.reset_filters();
+                    }
+                    if changed {
+                        self.close_period();
+                        self.view.stats = view::Stats { sort: self.view.stats.sort, ..Default::default() };
+                        if self.view.tab == Tab::Stats {
+                            self.view.pane = Scroll::default();
+                            self.hits.borrow_mut().clear();
+                            self.pressed = None;
+                            self.reset_bar_hint();
+                        }
+                        (self.marks.out, self.marks.marker) = (None, None);
+                        self.marks.grow = Some(self.now);
                     }
                     self.recent = Some(Got { answer, down: false });
                     self.brief_live();
                     self.refresh_hist_days();
                     self.sync_mode();
+                    self.sync_day_page();
                 }
                 News::Curve(id, curve) => {
                     if let Some(m) = self.opened_as(&id) {
@@ -4093,6 +4134,14 @@ impl App for Radar {
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
+                News::PeriodText(seq, text) => {
+                    self.noting.store(false, Ordering::Release);
+                    if seq == self.filter_seq && !self.has_modal() {
+                        let value = text.trim();
+                        let days = value.parse::<u16>().ok().filter(|_| value.bytes().all(|b| b.is_ascii_digit()));
+                        self.select_period(days.unwrap_or(0));
+                    }
+                }
                 News::HistoryQuery(seq, text) => {
                     self.noting.store(false, Ordering::Release);
                     if seq == self.filter_seq && self.view.tab == Tab::History && self.filters.menu.is_some()
@@ -4528,6 +4577,10 @@ impl App for Radar {
                 r.just_read = false;
             }
             self.bump_scene();
+            return true;
+        }
+        if vk == 0x1B && self.view.tab == Tab::Stats && self.view.stats.period_open && !self.has_modal() {
+            self.close_period();
             return true;
         }
         if vk == 0x1B && self.view.tab == Tab::History && self.filters.menu.is_some() && !self.has_modal() {

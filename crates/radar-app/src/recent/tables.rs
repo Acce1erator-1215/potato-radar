@@ -13,10 +13,10 @@ pub struct DayRow {
     pub pr: String,
     pub pr_color: u32,
 }
-/// A row of the day list: `day` is `None` for the 7-day total.
-pub fn day_row(day: Option<&str>, c: &Card, today: &str, narrow: bool) -> DayRow {
+/// A row of the day list: `day` is `None` for the selected period.
+pub fn day_row(day: Option<&str>, c: &Card, today: &str, narrow: bool, days: u16) -> DayRow {
     DayRow {
-        name: day.map_or("近 7 天".into(), day_name),
+        name: day.map_or_else(|| place(None, days), day_name),
         count: format!("{} 场", c.total.battles),
         tag: day_tag(&c.verdict, day == Some(today), narrow).to_string(),
         tone: day_tone(&c.verdict),

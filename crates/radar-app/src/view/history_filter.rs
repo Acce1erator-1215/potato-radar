@@ -15,7 +15,7 @@ pub enum Action { Toggle, Clear, Menu(Field), Pick(usize), Prev, Next, Search, R
 pub enum Period {
     #[default]
     All,
-    Last(u8),
+    Last(u16),
     Day(Day),
 }
 
@@ -109,8 +109,8 @@ impl Filters {
             .into_iter().filter(|set| *set).count()
     }
 
-    pub fn for_ship(ship: Id, size: u8, day: Option<Day>) -> Self {
-        Self { expanded: true, period: day.map_or(Period::Last(7), Period::Day), ship: Some(ship.as_str().into()),
+    pub fn for_ship(ship: Id, size: u8, day: Option<Day>, window_days: u16) -> Self {
+        Self { expanded: true, period: day.map_or(Period::Last(window_days), Period::Day), ship: Some(ship.as_str().into()),
             division: Some(size), from_card: true, ..Self::default() }
     }
 
@@ -126,7 +126,7 @@ impl Filters {
         } else { None };
         let card = answer.filter(|_| self.from_card).and_then(|a| a.summary_for(mode.key())).and_then(|s| match self.period {
             Period::Day(day) => s.days.get(day.as_str()),
-            _ => s.periods.get("7d")?.as_ref(),
+            _ => s.window(),
         });
         let ids = card.map(|c| c.rows.iter()
             .filter(|b| !b.unsettled && !b.recovered && self.ship.as_deref() == Some(b.ship.as_str())
@@ -143,7 +143,7 @@ impl Filters {
                 let in_scope = if let Some(ids) = &ids {
                     e.recent_key.is_some_and(|(key, row_mode)| row_mode == mode && ids.contains(&key))
                 } else {
-                    // A fixed day can age out of the seven-day cards while its /recent rows remain.
+                    // A fixed day can age out of the selected window while its /recent rows remain.
                     let eligible = !self.from_card || (matches!(self.period, Period::Day(_)) && !b.unsettled
                         && !b.recovered && e.recent_key.is_some_and(|(_, m)| m == mode));
                     eligible && in_period && self.ship.as_deref().is_none_or(|s| s == ship_key(b))
@@ -186,7 +186,12 @@ impl Filters {
             }
             _ => {
                 if field == Field::Date {
-                    for n in [1, 7, 30, 90] {
+                    let mut windows = vec![1, 7, 30, 90];
+                    if let Some(a) = answer { windows.push(a.window_days()); }
+                    if let Period::Last(n) = self.period { windows.push(n); }
+                    windows.sort_unstable();
+                    windows.dedup();
+                    for n in windows {
                         let p = Period::Last(n);
                         push(Value::Period(p), p.label(), "");
                     }
@@ -426,7 +431,8 @@ mod tests {
     #[test]
     fn recent_windows_include_the_first_game_day_but_not_tomorrow() {
         let mut answer = Answer { now: "2026-03-01T05:59:59".into(), ..Default::default() };
-        for (n, first, older) in [(7, "2026-02-22", "2026-02-21"), (30, "2026-01-30", "2026-01-29"), (90, "2025-12-01", "2025-11-30")] {
+        for (n, first, older) in [(7, "2026-02-22", "2026-02-21"), (30, "2026-01-30", "2026-01-29"),
+            (90, "2025-12-01", "2025-11-30"), (365, "2025-03-01", "2025-02-28")] {
             let mut days = ["2026-03-01", "2026-02-28", first, older].map(|d| (d.to_string(), vec![entry(Brief::default())]));
             let shown = |days: &[(String, Vec<Entry>)]| days.iter().map(|(_, rows)| rows[0].visible).collect::<Vec<_>>();
             let f = Filters { period: Period::Last(n), ..Default::default() };
@@ -505,10 +511,44 @@ mod tests {
         assert_eq!(days[0].1[0].mode(true), Some(BattleMode::Pvp));
         days[0].1.push(entry(row("20261211_130000"))); // a log without a statistics row
         for period in [None, Some(Day::of(day))] {
-            Filters::for_ship(ship, 2, period).apply(&mut days, Some(&got.answer), BattleMode::Pvp);
+            Filters::for_ship(ship, 2, period, 7).apply(&mut days, Some(&got.answer), BattleMode::Pvp);
             let ids: Vec<_> = days.iter().flat_map(|(_, rows)| rows).filter(|r| r.visible).map(|r| (r.brief.id.as_str(), r.logged)).collect();
             assert_eq!(ids, [(log_id, true), (b.id.as_str(), false)]);
         }
+    }
+
+    #[test]
+    fn ship_history_keeps_the_selected_stats_window_and_its_exact_rows() {
+        let ship = Id::of("3340711376");
+        let first = Brief { id: "20250301_100000".into(), day: "2025-03-01".into(), div: 2, ship: ship.as_str().into(), ..Default::default() };
+        let last = Brief { id: "20260228_080000".into(), day: "2026-02-28".into(), ..first.clone() };
+        let mut a = recent::parse(r#"{"stats_days":365,"now":"2026-02-28T18:00:00"}"#).unwrap();
+        for b in [&first, &last] { a.battles.insert(b.id.clone(), b.clone()); }
+        let week = recent::Card { rows: vec![last.clone()], ..Default::default() };
+        let year = recent::Card { rows: vec![first, last.clone()], ..Default::default() };
+        a.summary.days.insert(last.day.clone(), week.clone());
+        a.summary.periods.insert("7d".into(), Some(week));
+        a.summary.periods.insert("selected".into(), Some(year));
+        let got = Got { answer: a, down: false };
+        let mut days = hist_rows(&Lists { recent: Some(&got), ..Default::default() });
+        let mut f = Filters::for_ship(ship, 2, None, got.answer.window_days());
+        assert_eq!(f.period, Period::Last(365));
+        f.open(Field::Date, &days, Some(&got.answer), BattleMode::Pvp, Prefs::default());
+        let choice = |n| f.choices.iter().filter(|c| c.value == Value::Period(Period::Last(n))).count();
+        assert_eq!((choice(7), choice(365)), (1, 1));
+        let year = f.choices.iter().position(|c| c.value == f.selected(Field::Date)).unwrap();
+        assert!(f.pick(year) && f.from_card);
+        let visible = |f: &Filters, days: &mut [(String, Vec<Entry>)]| {
+            f.apply(days, Some(&got.answer), BattleMode::Pvp);
+            days.iter().flat_map(|(_, rows)| rows).filter(|e| e.visible).count()
+        };
+        assert_eq!(visible(&f, &mut days), 2);
+        let fixed = Filters::for_ship(ship, 2, Some(Day::of(&last.day)), got.answer.window_days());
+        assert_eq!(visible(&fixed, &mut days), 1);
+        f.open(Field::Date, &days, Some(&got.answer), BattleMode::Pvp, Prefs::default());
+        let week = f.choices.iter().position(|c| c.value == Value::Period(Period::Last(7))).unwrap();
+        assert!(f.pick(week) && !f.from_card);
+        assert_eq!(visible(&f, &mut days), 1);
     }
 
     #[test]
@@ -540,7 +580,7 @@ mod tests {
         let mut days = hist_rows(&Lists { recent: Some(&got), ..Default::default() });
         days[0].1.push(entry(Brief { id: "20261211_130000".into(), ..row }));
         for field in [Field::Division, Field::Date, Field::Ship] {
-            let mut f = Filters::for_ship(ship, 0, Some(Day::of(day)));
+            let mut f = Filters::for_ship(ship, 0, Some(Day::of(day)), 7);
             f.open(field, &days, Some(&got.answer), BattleMode::Pvp, Prefs::default());
             let index = f.choices.iter().position(|o| o.value == f.selected(field)).unwrap();
             assert!(f.pick(index));
@@ -561,7 +601,7 @@ mod tests {
         for b in [&row, &solo] { answer.battles.insert(b.id.clone(), b.clone()); }
         answer.summary.days.insert(day.into(), recent::Card { rows: vec![row, solo], ..Default::default() });
         let mut got = Got { answer, down: false };
-        let f = Filters::for_ship(ship, 2, Some(Day::of(day)));
+        let f = Filters::for_ship(ship, 2, Some(Day::of(day)), 7);
         for aged_out in [false, true] {
             if aged_out {
                 got.answer.now = "2026-12-18T06:00:00".into();

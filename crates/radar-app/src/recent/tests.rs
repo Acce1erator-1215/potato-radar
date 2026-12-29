@@ -493,7 +493,7 @@ fn recent_charts_and_sentences() {
     better.lean = Some(Lean { wins: 4, ..better.lean.unwrap() });
     assert!(text(&better).ends_with("实际赢了 4 局，多赢了不少。"));
     let parts = ["12-11 · 分房波动 ", "52%", " · 整体优劣 ", "−8%"];
-    assert_eq!(lean_line(&place(Some("2026-12-11")), day.lean.as_ref()), parts.iter().enumerate().map(|(i, s)| (s.to_string(), i % 2 == 1)).collect::<Vec<_>>());
+    assert_eq!(lean_line(&place(Some("2026-12-11"), 7), day.lean.as_ref()), parts.iter().enumerate().map(|(i, s)| (s.to_string(), i % 2 == 1)).collect::<Vec<_>>());
     assert_eq!(lean_line("12-11", None), [("12-11".to_string(), false)]);
     let tiny = Lean { net: 0.004, spread: 0.05, expected: 4.25, wins: 6, sd: 1.4, ..Lean::default() };
     assert_eq!(lean_figures(&tiny), ["5%", "0%", "4.2 / 6", "+1.2σ"]);
@@ -502,9 +502,9 @@ fn recent_charts_and_sentences() {
     assert_eq!(no_wo_days(&["2026-12-09", "2026-12-10"]).unwrap(), "12-09、12-10 没记分房优劣。");
     assert_eq!(daily_win_tip("2026-12-11", day), "12-11 周五：2 场，胜率 100.00%，分房波动 52%，整体优劣 −8%。点开看这天");
     assert_eq!(daily_lean_tip("2026-12-11", &day.lean.unwrap()), "12-11 分房波动 52%，整体优劣 −8%（制裁 15.7 / 躺赢 11.5），按分房该赢 1.0 局，实际赢了 2 局");
-    let row = day_row(Some("2026-12-11"), day, &today(&a.now), false);
+    let row = day_row(Some("2026-12-11"), day, &today(&a.now), false, 7);
     assert_eq!((row.name.as_str(), row.count.as_str(), row.tag.as_str(), row.pr.as_str()), ("12-11 周五", "2 场", "今天吃肉", "3 527"));
-    assert_eq!(day_row(Some("2026-12-10"), &a.summary.days["2026-12-10"], "2026-12-11", false).tag, "小打两把");
+    assert_eq!(day_row(Some("2026-12-10"), &a.summary.days["2026-12-10"], "2026-12-11", false, 7).tag, "小打两把");
     assert_eq!(day_counts(day), "2 场 · 2 胜 0 负");
     let b = &day.rows[0];
     let f = clan_facts(b);

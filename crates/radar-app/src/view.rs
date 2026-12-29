@@ -270,9 +270,13 @@ impl<const N: usize> Key<N> {
 /// What the user has done to the 战绩 page; it outlives a look at a battle and a change of day.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Stats {
-    /// The day picked, None for the 7-day total; `shown` follows it once the old one has faded.
+    /// The day picked, None for the selected period; `shown` follows it once the old one has faded.
     pub day: Option<Day>,
     pub shown: Option<Day>,
+    /// Pages of active days, newest first. The total stays on every page.
+    pub day_page: usize,
+    pub period_open: bool,
+    pub invalid_days: bool,
     /// The per-battle table and the ship table unfolded.
     pub open: [bool; 2],
     pub sort: Option<(By, bool)>,
@@ -923,8 +927,12 @@ pub enum Hit {
     /// A battle of 战绩 or 历史, to open; and the way back from it.
     Open(Id),
     Back,
-    /// A row of the day list: a day, or the 7-day total.
+    /// A row of the day list: a day, or the period total.
     Day(Option<Day>),
+    PeriodToggle,
+    PeriodDays(u16),
+    PeriodCustom,
+    DayPage(usize),
     /// A day's heading in the history: to that day's stats.
     DayLink(Day),
     /// A column of the day chart.
@@ -1131,6 +1139,8 @@ pub struct View {
     pub hotkeys: [Option<HotkeyBind>; 2],
     pub hotkey_conflict: [bool; 2],
     pub stats: Stats,
+    /// Leave the previous numbers labelled with their actual window while loading.
+    pub pending_days: Option<u16>,
     /// Active battle mode shared by 战绩 and 历史; session-only.
     pub mode: recent::BattleMode,
     pub fx: Fx,

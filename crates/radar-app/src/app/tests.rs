@@ -659,6 +659,136 @@ impl Radar {
 }
 
 #[test]
+fn period_picker_validates_input_and_rejects_late_or_failed_responses() {
+    let (tx, rx) = channel();
+    let mut r = radar(720.);
+    r.news = rx;
+    r.settle();
+    let week = r.selection.get();
+    r.press(Hit::PeriodToggle);
+    let seq = r.filter_seq;
+    for text in ["", "0", "-1", "1.5", "366", "3650", "not a number"] {
+        tx.send(News::PeriodText(seq, text.into())).unwrap();
+        r.woken();
+        r.settle();
+        assert!(r.view.stats.invalid_days && r.view.stats.period_open);
+        assert_eq!(r.selection.get(), week);
+    }
+    tx.send(News::PeriodText(seq, " 21 ".into())).unwrap();
+    r.woken();
+    r.settle();
+    let first = r.selection.get();
+    assert_eq!((first.days, r.view.pending_days), (21, Some(21)));
+    assert_eq!(r.recent.as_ref().unwrap().answer.window_days(), 7);
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(30));
+    r.press(Hit::PeriodToggle);
+    tx.send(News::PeriodText(r.filter_seq, "21".into())).unwrap();
+    r.woken();
+    r.settle();
+    let last = r.selection.get();
+    assert_ne!(first, last);
+    tx.send(News::Recent(first, None)).unwrap();
+    tx.send(News::Recent(week, Some(answer().answer))).unwrap();
+    r.woken();
+    assert_eq!(r.view.pending_days, Some(21));
+    assert!(!r.recent.as_ref().unwrap().down);
+    tx.send(News::Recent(last, None)).unwrap();
+    r.woken();
+    r.settle();
+    assert_eq!((r.requested_days(), r.view.pending_days), (7, None));
+    assert!(r.recent.as_ref().unwrap().down);
+    r.press(Hit::PeriodToggle);
+    assert!(r.key_down(0x1B, 0));
+    tx.send(News::PeriodText(seq, "90".into())).unwrap();
+    r.woken();
+    assert!(!r.view.stats.period_open);
+    assert_eq!(r.requested_days(), 7);
+}
+
+#[test]
+fn selected_window_empty_today_can_return_to_the_week_without_displaying_weekly_totals() {
+    let (tx, rx) = channel();
+    let mut r = radar(700.);
+    r.news = rx;
+    r.settle();
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(1));
+    let mut empty = answer().answer;
+    empty.stats_days = Some(1);
+    for summary in std::iter::once(&mut empty.summary).chain(empty.summaries.values_mut()) {
+        summary.periods.insert("selected".into(), None);
+        summary.days.clear();
+        assert!(summary.window().is_none());
+    }
+    tx.send(News::Recent(r.selection.get(), Some(empty))).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.at(Hit::Day(None)).is_none());
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(7));
+    tx.send(News::Recent(r.selection.get(), Some(answer().answer))).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.at(Hit::Day(None)).is_some());
+    assert_eq!(r.active_summary().unwrap().window().unwrap().total.battles, 67);
+}
+
+#[test]
+fn period_pages_keep_totals_and_overflow_dates_reachable() {
+    let (tx, rx) = channel();
+    let mut r = radar(920.);
+    r.news = rx;
+    r.settle();
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(14));
+    let mut longer = answer().answer;
+    longer.stats_days = Some(14);
+    let s = &mut longer.summary;
+    let card = s.days.values().next().unwrap().clone();
+    for day in 1..=9 { s.days.insert(format!("2026-12-{day:02}"), card.clone()); }
+    let mut total = s.periods["7d"].clone().unwrap();
+    total.total.battles = 101;
+    s.periods.insert("selected".into(), Some(total));
+    tx.send(News::Recent(r.selection.get(), Some(longer))).unwrap();
+    r.woken();
+    r.settle();
+    let first = Day::of("2026-12-01");
+    assert_eq!(r.active_summary().unwrap().window().unwrap().total.battles, 101);
+    r.press(Hit::DayPage(1));
+    r.press(Hit::Day(Some(first)));
+    assert_eq!(r.view.stats.shown, Some(first));
+    r.press(Hit::DayPage(0));
+    assert_eq!((r.view.stats.shown, r.view.stats.day_page), (None, 0));
+    // The curve can select a date outside the current page.
+    r.click(Hit::Day(Some(first)));
+    r.settle();
+    assert_eq!((r.view.stats.shown, r.view.stats.day_page), (Some(first), 1));
+    assert_eq!(r.marker().y, r.at(Hit::Day(Some(first))).unwrap().y);
+}
+
+#[test]
+fn period_picker_and_paging_work_at_the_minimum_size() {
+    for (lang, _) in Lang::ALL {
+        let mut r = radar(400.);
+        r.view.size = (480., 400.);
+        r.view.prefs.lang = lang;
+        r.settle();
+        r.press(Hit::PeriodToggle);
+        let custom = r.at(Hit::PeriodCustom).unwrap();
+        assert!(custom.h >= 27.5);
+        for days in [1, 7, 14, 30, 90] {
+            let hit = Hit::PeriodDays(days);
+            let b = r.at(hit).unwrap();
+            assert_eq!(r.hit(b.x + b.w / 2., b.y + b.h / 2.), Some(hit));
+            assert!(b.right() <= 480. && b.x >= 0. && b.h >= 27.5);
+        }
+        r.press(Hit::PeriodDays(90));
+        assert_eq!(r.requested_days(), 90);
+    }
+}
+
+#[test]
 fn the_marker_follows_the_day_picked_and_back() {
     let mut r = radar(3000.0);
     let latest = Day::of(r.recent.as_ref().unwrap().answer.summary.days.keys().last().unwrap());
@@ -1793,7 +1923,7 @@ fn history_search_anchor_moves_when_service_notice_appears() {
     r.noting.store(true, Ordering::Release);
     input::arm_multiline(&r.note_hwnd);
     let pending = r.note_hwnd.load(Ordering::Acquire);
-    tx.send(News::Recent(None)).unwrap();
+    tx.send(News::Recent(r.selection.get(), None)).unwrap();
     r.woken();
     r.settle();
     let after = r.at(hit(FilterAction::Search)).unwrap();
@@ -1844,7 +1974,7 @@ fn history_menu_from_a_temporary_mode_cannot_filter_the_first_recent_reply() {
     let choice = r.at(hit(FilterAction::Pick(1))).unwrap();
     let (x, y) = (choice.x + 3., choice.y + 3.);
     r.pointer(Pointer::Down, x, y);
-    tx.send(News::Recent(Some(answer().answer))).unwrap();
+    tx.send(News::Recent(r.selection.get(), Some(answer().answer))).unwrap();
     r.woken();
     assert_eq!(r.shown_mode(), recent::BattleMode::Pvp);
     r.pointer(Pointer::Up, x, y);
@@ -2106,7 +2236,7 @@ fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     assert_eq!((said(&r).as_str(), r.account), ("亚服 · gasome", None));
     r.press(Hit::Account);
     assert_eq!(r.account, Some(500_000_901));
-    assert_eq!(r.chosen_account.load(Ordering::Relaxed), 500_000_901);
+    assert_eq!(r.selection.get().account.unwrap_or(0), 500_000_901);
     assert_eq!((r.view.stats.day, r.view.stats.shown), (None, None));
     assert_eq!(said(&r), "亚服 · gasome", "the battles on show are still gasome's: the switch must not name the account just picked");
     r.recent.as_mut().unwrap().answer.account = Some(500_000_901); // its answer is in
@@ -2115,10 +2245,10 @@ fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     let restarted = |r: &Radar| Radar::bare(0, Box::new(Flat), channel().1, None, serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap()).account;
     assert_eq!(restarted(&r), None);
     r.press(Hit::Account);
-    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (Some(ALL), ALL));
+    assert_eq!((r.account, r.selection.get().account.unwrap_or(0)), (Some(ALL), ALL));
     assert_eq!(restarted(&r), Some(ALL));
     r.press(Hit::Account);
-    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (None, 0));
+    assert_eq!((r.account, r.selection.get().account.unwrap_or(0)), (None, 0));
     assert_eq!(restarted(&r), None);
 }
 
@@ -2137,7 +2267,7 @@ fn recent_opens_on_the_account_last_played_and_answers_for_another_are_dropped()
     let mut filtered_b = all.clone();
     filtered_b.account = Some(acc_b.id);
     let hear = |r: &mut Radar, answer: &recent::Answer| {
-        tell.send(News::Recent(Some(answer.clone()))).unwrap();
+        tell.send(News::Recent(r.selection.get(), Some(answer.clone()))).unwrap();
         r.woken();
         r.recent.as_ref().map(|g| g.answer.account)
     };
@@ -2152,20 +2282,20 @@ fn recent_opens_on_the_account_last_played_and_answers_for_another_are_dropped()
     assert_eq!(hear(&mut r, &played_b), Some(Some(acc_b.id)));
 
     r.account = Some(ALL);
-    r.chosen_account.store(ALL, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_b.id)), "one account's answer is stale now");
     assert_eq!(hear(&mut r, &all), Some(None));
 
     r.account = Some(acc_b.id);
-    r.chosen_account.store(acc_b.id, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     assert_eq!(hear(&mut r, &all), Some(None), "the answer for all accounts is stale now");
     assert_eq!(hear(&mut r, &filtered_b), Some(Some(acc_b.id)));
 
     // An account picked that is gone from the records: back to the one last played, which is what the server answers.
     r.account = Some(9999);
-    r.chosen_account.store(9999, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_a.id)));
-    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (None, 0));
+    assert_eq!((r.account, r.selection.get().account.unwrap_or(0)), (None, 0));
 }
 
 #[test]
@@ -2224,7 +2354,7 @@ fn clicking_mode_switch_shares_mode_across_pages_and_falls_back_on_account_switc
     let mut pvp_only = crate::view::tests::answer().answer;
     pvp_only.summaries.clear();
     pvp_only.battles.retain(|_, b| recent::BattleMode::from_key(&b.mode) == Some(recent::BattleMode::Pvp));
-    tell.send(News::Recent(Some(pvp_only))).unwrap();
+    tell.send(News::Recent(r2.selection.get(), Some(pvp_only))).unwrap();
     r2.woken();
     assert_eq!(r2.view.mode, recent::BattleMode::Pvp);
 }
@@ -2242,7 +2372,7 @@ fn review_mt1_6_history_before_recent_does_not_hijack_default_random_mode() {
     r.woken();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp, "News::History before /recent must keep default 随机");
     let full = crate::view::tests::answer().answer;
-    tell.send(News::Recent(Some(full))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(full))).unwrap();
     r.woken();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp, "first /recent with pvp battles must stay on 随机");
 }
@@ -2272,9 +2402,9 @@ fn review_mt1_7_account_click_with_two_account_history_falls_back_mode() {
         Past { replay_id: None, recovery: None, id: "20261212_042900".into(), account: Some(acc_b.id), battle: pb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
     ];
     r.account = Some(acc_a.id);
-    r.chosen_account.store(acc_a.id, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     tell.send(News::History(0, Some(hist))).unwrap();
-    tell.send(News::Recent(Some(ans_a))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(ans_a))).unwrap();
     r.woken();
     r.go(Tab::History);
     r.settle();
@@ -2282,7 +2412,7 @@ fn review_mt1_7_account_click_with_two_account_history_falls_back_mode() {
     assert_eq!(r.view.mode, recent::BattleMode::Clan);
     r.press(Hit::Account);
     assert_eq!(r.account, Some(acc_b.id));
-    tell.send(News::Recent(Some(ans_b))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(ans_b))).unwrap();
     r.woken();
     r.settle();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp);
@@ -2300,7 +2430,7 @@ fn review_mt2_3_clicking_fallback_selected_segment_on_stats_is_noop() {
     // Remove clan from 7d summaries so it exists only in History (e.g. older than 7 days)
     ans.summaries.remove("clan");
     let day = Day::of(ans.summary.days.keys().next_back().unwrap());
-    tell.send(News::Recent(Some(ans))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(ans))).unwrap();
     r.woken();
     r.go(Tab::History);
     r.settle();
@@ -4763,7 +4893,7 @@ fn settlement_refreshes_open_history_and_ignores_a_stale_list() {
     radar.woken();
     radar.open(Id::of(&past.id));
     got.answer.history_revision = 1;
-    tell.send(News::Recent(Some(got.answer))).unwrap();
+    tell.send(News::Recent(radar.selection.get(), Some(got.answer))).unwrap();
     radar.woken();
     assert_eq!(radar.history_revision, Some(1));
     past.result = Some(crate::battle::Outcome::Win);
@@ -4790,7 +4920,7 @@ fn settlement_open_uses_replay_for_figures_and_log_for_detail() {
         }
         radar.open(Id::of("20261212_041500"));
         if late {
-            tell.send(News::Recent(Some(answer().answer))).unwrap();
+            tell.send(News::Recent(radar.selection.get(), Some(answer().answer))).unwrap();
             radar.woken();
         }
         let (id, m) = radar.opened.as_ref().unwrap();
@@ -4801,7 +4931,7 @@ fn settlement_open_uses_replay_for_figures_and_log_for_detail() {
         let mut fresh = answer().answer;
         let line = fresh.battles.get_mut(&replay).unwrap();
         line.support = Some(radar_core::support::Support { cap: 120.0, ..Default::default() });
-        tell.send(News::Recent(Some(fresh))).unwrap();
+        tell.send(News::Recent(radar.selection.get(), Some(fresh))).unwrap();
         radar.woken();
         assert_eq!(radar.opened.as_ref().unwrap().1.brief.as_ref().unwrap().support.unwrap().cap, 120.0);
     }
@@ -4823,7 +4953,7 @@ fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
             let line = a.battles.values().next().unwrap().clone();
             a.battles.insert(id.clone(), line);
         }
-        News::Recent(Some(a))
+        News::Recent(RecentQuery::default(), Some(a))
     };
 
     // before the results nothing is asked for; from then on until the line is there, whatever page is on show
@@ -4852,7 +4982,7 @@ fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
     line.support = Some(radar_core::support::Support { cap: 120.0, ..Default::default() });
     fresh.battles.insert(id.clone(), line);
     let requests = r.asked.borrow().len();
-    tell.send(News::Recent(Some(fresh))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(fresh))).unwrap();
     r.woken();
     assert_eq!(r.live.brief.as_ref().unwrap().v, "support");
     assert!(!wants(&r));
@@ -4881,7 +5011,7 @@ fn a_review_told_before_the_battles_line_was_there_is_asked_for_again_once() {
     let line = with.battles.values().next().unwrap().clone();
     with.battles.extend([(live.clone(), line.clone()), ("20261224_161335".into(), line)]);
     let mut asked = |answer: &recent::Answer| {
-        tell.send(News::Recent(Some(answer.clone()))).ok().unwrap();
+        tell.send(News::Recent(r.selection.get(), Some(answer.clone()))).ok().unwrap();
         r.woken();
         let mut all = r.asked.take();
         all.sort();

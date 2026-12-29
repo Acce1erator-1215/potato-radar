@@ -71,6 +71,7 @@ impl Radar {
                 }
                 (self.view.stats, self.view.pane) = (stats, pane);
                 // Fit against the statistics page before tick() can clamp the old scroll against history.
+                self.sync_day_page();
                 self.reveal_split();
             }
             FilterAction::Search => unreachable!(),
@@ -100,23 +101,24 @@ impl Radar {
         });
     }
 
-    fn split_card(&self) -> Option<(&recent::Card, Option<Day>)> {
-        let s = self.active_summary()?;
+    fn split_card(&self, mode: recent::BattleMode) -> Option<(&recent::Card, Option<Day>, u16)> {
+        let answer = &self.recent.as_ref()?.answer;
+        let s = answer.summary_for(mode.key())?;
         if let Some(d) = self.view.stats.shown && let Some(card) = s.days.get(d.as_str()) {
-            return Some((card, Some(d)));
+            return Some((card, Some(d), answer.window_days()));
         }
-        Some((s.periods.get("7d")?.as_ref()?, None))
+        Some((s.window()?, None, answer.window_days()))
     }
 
     pub(super) fn show_split_history(&mut self, ship: Id, size: u8) {
-        if self.view.tab != Tab::Stats || self.view.stats.split != Some(ship) || self.pending.is_some() { return; }
+        if self.view.tab != Tab::Stats || self.view.stats.split != Some(ship) || self.pending.is_some() || self.view.pending_days.is_some() { return; }
         let mode = self.shown_mode();
-        let Some((card, day)) = self.split_card() else { return };
+        let Some((card, day, days)) = self.split_card(mode) else { return };
         if mode == recent::BattleMode::Clan || !card.rows.iter().any(|b| !b.unsettled && !b.recovered
             && b.ship == ship.as_str() && view::history_filter::division(b.div) == size) { return; }
         self.split_return = Some((self.view.stats, self.view.pane));
         self.view.mode = mode;
-        self.filters = Filters::for_ship(ship, size, day);
+        self.filters = Filters::for_ship(ship, size, day, days);
         self.switch_tab(Tab::History);
         self.apply_filters();
     }

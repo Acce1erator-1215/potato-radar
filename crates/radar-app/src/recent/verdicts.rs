@@ -289,8 +289,10 @@ pub fn lean_line(place: &str, lean: Option<&Lean>) -> Runs {
     vec![(format!("{place} · 分房波动 "), false), (spread_text(l), true), (" · 整体优劣 ".into(), false), (net_text(l), true)]
 }
 /// The subtitles' "where": the period or the day.
-pub fn place(day: Option<&str>) -> String {
-    day.map_or("近 7 天".into(), |d| d.get(5..).unwrap_or(d).to_string())
+pub fn place(day: Option<&str>, days: u16) -> String {
+    if let Some(d) = day { return d.get(5..).unwrap_or(d).to_string(); }
+    if days == 1 { return crate::lang::t("今天").trim().to_owned(); }
+    crate::lang::fmt("近 {} 天", &[&days.to_string()])
 }
 /// The day chart's title.
 pub fn hand_title(today: bool) -> &'static str {

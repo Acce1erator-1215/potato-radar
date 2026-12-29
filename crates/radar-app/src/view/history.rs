@@ -542,7 +542,7 @@ mod perf_tests {
     fn history_filter_matches_without_the_cached_rows() {
         let got = answer();
         let hist = logged(&got);
-        let filters = history_filter::Filters::for_ship(Id::of("3552524080"), 2, None);
+        let filters = history_filter::Filters::for_ship(Id::of("3552524080"), 2, None, 7);
         let d = Lists { filters: Some(&filters), ..lists(&got, &hist) };
         let mut cached = hist_rows(&d);
         filters.apply(&mut cached, Some(&got.answer), recent::BattleMode::Pvp);
