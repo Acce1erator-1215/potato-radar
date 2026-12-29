@@ -725,7 +725,9 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
             if base == "/recent" {
-                return Some(recent(&store, &importing, &replays, &data, &local_now(), account, stats_days(path)).to_string());
+                let now = local_now();
+                let query = RecentQuery { days: stats_days(path), ..RecentQuery::new(&now, account) };
+                return recent_json(&store, &importing, &replays, &data, query).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -1126,12 +1128,46 @@ impl Recent {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecentQuery<'a> {
+    now: &'a str,
+    account: Option<i64>,
+    days: i64,
+}
+
+impl<'a> RecentQuery<'a> {
+    fn new(now: &'a str, account: Option<i64>) -> Self {
+        Self { now, account, days: summary::DAYS }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RecentReply<'a> {
+    history_revision: u64,
+    summary: summary::Summary,
+    summaries: serde_json::Map<String, serde_json::Value>,
+    battles: serde_json::Map<String, serde_json::Value>,
+    ships: serde_json::Map<String, serde_json::Value>,
+    portrait: radar_core::recent::portrait::Portrait,
+    accounts: Vec<serde_json::Value>,
+    account: Option<i64>,
+    now: &'a str,
+    syncing: bool,
+    sync: Option<serde_json::Value>,
+    import: serde_json::Value,
+    import_last: serde_json::Value,
+    unread_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_days: Option<i64>,
+}
+
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the random summary, per-mode `summaries` (`pvp`, `ranked`, `clan`), battles of all three modes with
 /// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Of the
 /// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
 /// rows without an account belong to the one last played.
-fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>, days: i64) -> serde_json::Value {
+fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, query: RecentQuery<'_>) -> serde_json::Result<String> {
+    let RecentQuery { now, account, days } = query;
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
@@ -1183,6 +1219,10 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
     let summarize = |mode| summary::summary_for_days(&rows, now, &expected, mode, days);
     let summary = summarize("pvp");
+    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summarize("ranked"));
+    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summarize("clan"));
+
+    // Index every mode for history, even when the current summary has no battles.
     let mut summaries = serde_json::Map::new();
     let mut verdicts: HashMap<&str, &'static str> = HashMap::new();
     if rows.iter().any(|r| r.mode == "pvp") {
@@ -1191,14 +1231,12 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
         }
         summaries.insert("pvp".into(), serde_json::json!(&summary));
     }
-    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summarize("ranked"));
     if let Some(s) = &ranked {
         for (id, &v) in &s.verdicts {
             verdicts.insert(id.as_str(), v);
         }
         summaries.insert("ranked".into(), serde_json::json!(s));
     }
-    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summarize("clan"));
     if let Some(s) = &clan {
         for (id, &v) in &s.verdicts {
             verdicts.insert(id.as_str(), v);
@@ -1238,11 +1276,13 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    let mut answer = serde_json::json!({ "history_revision": recent.recovery.revision.load(Ordering::Acquire), "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) });
-    if days != summary::DAYS {
-        answer["stats_days"] = days.into();
-    }
-    answer
+    serde_json::to_string(&RecentReply {
+        history_revision: recent.recovery.revision.load(Ordering::Acquire),
+        summary, summaries, battles, ships, portrait, accounts: accounts_json,
+        account: selected, now, syncing, sync, import: importing.json(p),
+        import_last: importing.last_json(), unread_before: store::unread_prompt(data),
+        stats_days: (days != summary::DAYS).then_some(days),
+    })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -1549,6 +1589,11 @@ mod tests {
         assert_eq!(syncing.held().lock().unwrap().as_deref(), Some("20261123_100000"));
     }
 
+    fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+        let body = recent_json(recent, importing, replays, data, RecentQuery::new(now, account)).unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
     /// /recent over a temp data folder holding `files`, after the startup sync, with the store's lock held or not.
     fn recent_in(name: &str, files: &[(&str, String)], held: bool) -> serde_json::Value {
         let data = std::env::temp_dir().join(format!("potato-radar-recent-{name}-{}", std::process::id()));
@@ -1565,7 +1610,7 @@ mod tests {
             store.progress.done.store(3, Ordering::Relaxed);
             store.progress.total.store(85, Ordering::Relaxed);
         }
-        let body = recent(&store, &import::Status::default(), &[data.join("no-replays")], &data, "2026-12-12T04:30:00", Some(ALL), summary::DAYS);
+        let body = recent(&store, &import::Status::default(), &[data.join("no-replays")], &data, "2026-12-12T04:30:00", Some(ALL));
         std::fs::remove_dir_all(&data).unwrap();
         body
     }
@@ -1573,68 +1618,6 @@ mod tests {
     fn fixture_rows() -> (String, String) {
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
         (fixture["rows"].as_array().unwrap().iter().map(|r| format!("{r}\n")).collect(), fixture["expected"].to_string())
-    }
-
-    #[test]
-    fn recent_days_query_is_bounded_and_independent_of_account() {
-        for q in ["", "?", "?account=all", "?days=", "?days=7", "?days=-1", "?days=0", "?days=366", "?days=1.5", "?days=99999999999999999999"] {
-            assert_eq!(stats_days(&format!("/recent{q}")), 7, "{q}");
-        }
-        for days in [1, 13, 90, 365] {
-            for path in [format!("/recent?days={days}&account=all"), format!("/recent?account=all&days={days}")] {
-                assert_eq!(stats_days(&path), days);
-                assert_eq!(split_account_query(&path), ("/recent", Some(ALL)));
-            }
-        }
-    }
-
-    #[test]
-    fn recent_custom_days_change_the_cards_without_truncating_history() {
-        let data = std::env::temp_dir().join(format!("potato-radar-stats-days-{}", std::process::id()));
-        std::fs::create_dir_all(&data).unwrap();
-        let (text, _) = fixture_rows();
-        let base: Row = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        let rows = [
-            ("2026-11-27", "pvp", 500_000_901),  // outside 14 days
-            ("2026-11-28", "pvp", 500_000_901),
-            ("2026-11-29", "ranked", 500_000_901),
-            ("2026-12-01", "clan", 500_000_901),
-            ("2026-12-11", "pvp", 2_000_000_910),
-        ].into_iter().map(|(date, mode, id)| {
-            let row = Row {
-                id: format!("{}_120000", date.replace('-', "")), start: format!("{date}T12:00:00"),
-                mode: mode.into(), account: Some(id), ..base.clone()
-            };
-            format!("{}\n", serde_json::to_string(&row).unwrap())
-        }).collect::<String>();
-        std::fs::write(data.join("recent.jsonl"), rows).unwrap();
-        let store = Recent::open(Store::open(data.join("recent.jsonl")));
-        let ask = |path: &str| {
-            let (_, account) = split_account_query(path);
-            recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", account, stats_days(path))
-        };
-        let week = ask("/recent?account=all");
-        assert_eq!(week, ask("/recent?account=all&days=7"));
-        assert!(week.get("stats_days").is_none());
-        assert!(week["summary"]["periods"].get("selected").is_none());
-        let all = ask("/recent?days=14&account=all");
-        assert_eq!(all["stats_days"], 14);
-        assert_eq!(all["summary"], all["summaries"]["pvp"]);
-        for (mode, count) in [("pvp", 2), ("ranked", 1), ("clan", 1)] {
-            let summary = &all["summaries"][mode];
-            assert_eq!(summary["periods"]["selected"]["battles"], count);
-            assert_eq!(summary["days"].as_object().unwrap().len(), count);
-            assert_eq!(summary["periods"]["7d"], week["summaries"][mode]["periods"]["7d"]);
-        }
-        for key in ["accounts", "account", "battles", "portrait", "ships", "history_revision"] {
-            assert_eq!(all[key], week[key], "{key}");
-        }
-        assert_eq!(all["battles"].as_object().unwrap().len(), 5);
-        let eu = ask("/recent?account=500000901&days=14");
-        assert_eq!(eu["account"], 500_000_901);
-        assert_eq!(eu["summary"]["periods"]["selected"]["battles"], 1);
-        assert!(eu["summary"]["periods"]["7d"].is_null());
-        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -1899,6 +1882,70 @@ mod tests {
     }
 
     #[test]
+    fn recent_days_query_is_bounded_and_independent_of_account() {
+        for q in ["", "?", "?account=all", "?days=", "?days=7", "?days=-1", "?days=0", "?days=366", "?days=1.5", "?days=99999999999999999999"] {
+            assert_eq!(stats_days(&format!("/recent{q}")), 7, "{q}");
+        }
+        for days in [1, 13, 90, 365] {
+            for path in [format!("/recent?days={days}&account=all"), format!("/recent?account=all&days={days}")] {
+                assert_eq!(stats_days(&path), days);
+                assert_eq!(split_account_query(&path), ("/recent", Some(ALL)));
+            }
+        }
+    }
+
+    #[test]
+    fn recent_custom_days_change_the_cards_without_truncating_history() {
+        let data = std::env::temp_dir().join(format!("potato-radar-stats-days-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (text, _) = fixture_rows();
+        let base: Row = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let rows = [
+            ("2026-11-27", "pvp", 500_000_901),  // outside 14 days
+            ("2026-11-28", "pvp", 500_000_901),
+            ("2026-11-29", "ranked", 500_000_901),
+            ("2026-12-01", "clan", 500_000_901),
+            ("2026-12-11", "pvp", 2_000_000_910),
+        ].into_iter().map(|(date, mode, id)| {
+            let row = Row {
+                id: format!("{}_120000", date.replace('-', "")), start: format!("{date}T12:00:00"),
+                mode: mode.into(), account: Some(id), ..base.clone()
+            };
+            format!("{}\n", serde_json::to_string(&row).unwrap())
+        }).collect::<String>();
+        std::fs::write(data.join("recent.jsonl"), rows).unwrap();
+        let store = Recent::open(Store::open(data.join("recent.jsonl")));
+        let ask = |path: &str| {
+            let (_, account) = split_account_query(path);
+            let query = RecentQuery { now: "2026-12-12T04:30:00", account, days: stats_days(path) };
+            let body = recent_json(&store, &import::Status::default(), &[], &data, query).unwrap();
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let week = ask("/recent?account=all");
+        assert_eq!(week, ask("/recent?account=all&days=7"));
+        assert!(week.get("stats_days").is_none());
+        assert!(week["summary"]["periods"].get("selected").is_none());
+        let all = ask("/recent?days=14&account=all");
+        assert_eq!(all["stats_days"], 14);
+        assert_eq!(all["summary"], all["summaries"]["pvp"]);
+        for (mode, count) in [("pvp", 2), ("ranked", 1), ("clan", 1)] {
+            let summary = &all["summaries"][mode];
+            assert_eq!(summary["periods"]["selected"]["battles"], count);
+            assert_eq!(summary["days"].as_object().unwrap().len(), count);
+            assert_eq!(summary["periods"]["7d"], week["summaries"][mode]["periods"]["7d"]);
+        }
+        for key in ["accounts", "account", "battles", "portrait", "ships", "history_revision"] {
+            assert_eq!(all[key], week[key], "{key}");
+        }
+        assert_eq!(all["battles"].as_object().unwrap().len(), 5);
+        let eu = ask("/recent?account=500000901&days=14");
+        assert_eq!(eu["account"], 500_000_901);
+        assert_eq!(eu["summary"]["periods"]["selected"]["battles"], 1);
+        assert!(eu["summary"]["periods"]["7d"].is_null());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn recent_is_of_the_account_last_played_unless_asked_for_another_or_all() {
         let data = std::env::temp_dir().join(format!("potato-radar-multi-acct-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -1919,7 +1966,7 @@ mod tests {
         let store = Recent::open(Store::open(data.join("recent.jsonl")));
         store.ready.store(true, Ordering::Release);
 
-        let all_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(ALL), summary::DAYS);
+        let all_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(ALL));
         assert_eq!(all_ans["account"], serde_json::Value::Null, "of no one account");
         assert_eq!(all_ans["accounts"].as_array().unwrap().len(), 2);
         assert_eq!(all_ans["accounts"][0]["id"], 2_000_000_910);
@@ -1930,11 +1977,11 @@ mod tests {
 
         // the account last played, unasked, and when the one asked for is not in the records
         for account in [None, Some(2_000_000_910), Some(1)] {
-            let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", account, summary::DAYS);
+            let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", account);
             assert_eq!((&ans["account"], ans["battles"].as_object().unwrap().len()), (&2_000_000_910.into(), 65), "{account:?}");
         }
 
-        let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(500_000_901), summary::DAYS);
+        let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(500_000_901));
         assert_eq!(eu_ans["account"], 500_000_901);
         assert_eq!(eu_ans["battles"].as_object().unwrap().len(), 2);
         assert_eq!(split_account_query("/recent?account=500000901"), ("/recent", Some(500_000_901)));
@@ -1991,7 +2038,7 @@ mod tests {
         let table = Arc::new(seen::Table::open(data.join(seen::FILE)));
         let store = Recent::open(Store::open(data.join("recent.jsonl")).with_seen(table));
         store.ready.store(true, Ordering::Release);
-        let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None, summary::DAYS);
+        let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
         assert_eq!(ans["battles"].as_object().unwrap().len(), 2);
         assert!(!ans["battles"].as_object().unwrap().contains_key(&bot_row.id));
         std::fs::remove_dir_all(&data).unwrap();
