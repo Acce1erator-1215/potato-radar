@@ -229,10 +229,11 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, per
     let picked = keys.iter().position(|k| k.map(|k| Day::of(k)) == v.stats.day).unwrap_or(0) as f32;
     let at = v.fx.marker_from + (picked - v.fx.marker_from) * anim::ease_at(&anim::DAY_MARKER, v.fx.marker, anim::DAY_MARKER_D);
     let at = if v.stats.period_open { picked } else { at };
-    let marker = top + 32.0 + 40.0 * at + if at > 0.0 { extra } else { 0.0 };
+    // The picker occupies the space below the total; the marker tracks row units.
+    let at = if at > 0.0 { at + extra / 40.0 } else { at };
     pen.item(Kind::PushClip { rect: frame, radius: 8.0 });
-    pen.fill(left, marker, frame.w, 40.0, 0.0, MARK);
-    pen.fill(left, marker, 3.0, 40.0, 0.0, INK);
+    pen.fill(left, top + 32.0 + 40.0 * at, frame.w, 40.0, 0.0, MARK);
+    pen.fill(left, top + 32.0 + 40.0 * at, 3.0, 40.0, 0.0, INK);
     pen.item(Kind::PopClip);
     let head = (15.0, 500, MUTE);
     let c = top + 16.0;
@@ -519,23 +520,19 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
 
     let days: Vec<(&String, &Card)> = summary.days.iter().collect();
     let n = days.len();
-    let hh = recent::daily_height(n) as f32;
-    let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
     let quiet = (15.0, 500, MUTE);
     let rate = (15.0, 600, INK);
+    let rate_width = pen.width("100.00%", rate);
+    let spread_width = pen.width("100%", quiet) + 10.0;
+    let hh = recent::daily_height(n) as f32;
+    let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
     let count = days.iter().map(|(_, c)| c.total.battles).max().unwrap_or(0);
     let tick_width = pen.width("12-28", quiet).max(pen.width(&format!("{count} 场"), quiet));
-    let rate_width = pen.width("100.00%", rate);
     // Reserve room at the ends of the axis even when hundreds of days share a narrow pane.
     let margin = (tick_width.max(rate_width) * 0.5 - r + 2.0).max(0.0);
     let ins = if n > 1 { ((wd - l - r) / (2.0 * n as f32)).min(56.0).max(margin) } else { 0.0 };
     let x = |i: usize| ox + l + ins + (wd - l - r - 2.0 * ins) * if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
     let step = if n > 1 { x(1) - x(0) } else { wd - l - r };
-    // Thin labels, never the underlying curves. Always show the first and last dates.
-    let stride = ((tick_width + 10.0) / step).ceil() as usize;
-    let tick = |i: usize| i == 0 || i + 1 == n || (i.is_multiple_of(stride) && n - 1 - i >= stride);
-    let bar = 12.0f32.min(step * 0.7);
-    let spread_width = pen.width("100%", quiet) + 10.0;
     let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.lean.map(|l| l.spread))).collect::<Vec<_>>());
     let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
     for p in [lo, 0.5, hi] {
@@ -546,6 +543,10 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     // the lines come in from the left
     let reveal = anim::ease_at(&anim::DATA_COUNT, v.fx.grow - 0.04, 0.36);
     pen.item(Kind::PushClip { rect: Rect::new(ox, oy, wd * reveal, hh), radius: 0.0 });
+    // Thin labels, never the underlying curves. Always show the first and last dates.
+    let stride = ((tick_width + 10.0) / step).ceil() as usize;
+    let tick = |i: usize| i == 0 || i + 1 == n || (i.is_multiple_of(stride) && n - 1 - i >= stride);
+    let bar = 12.0f32.min(step * 0.7);
     // the columns first, under the lines: against at the bottom, for on top, as tall together as the spread
     for (i, (_, c)) in days.iter().enumerate() {
         let Some(l) = c.lean.filter(|l| l.punish + l.carry > 0.0) else { continue };
@@ -568,44 +569,60 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     let dots = pen.items.len();
     for (i, (key, c)) in days.iter().enumerate() {
         let (cx, cy) = (x(i), y(c.total.win / 100.0));
-        let day = Hit::Day(Some(Day::of(key)));
-        // When dots no longer fit, the entire column answers for that day, including days
-        // between labelled ticks. Hovering it reveals its exact point and figures.
-        let hit = if step < 28.0 {
-            Rect::new(cx - step * 0.5, oy + t - 8.0, step, hh - t - b + 16.0)
-        } else {
-            Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0)
-        };
-        if pen.seen(hit).is_some() {
-            pen.hit(hit, day);
-            pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
-        }
-        if step < 18.0 && !tick(i) && v.hover != Some(day) {
-            continue;
-        }
+        let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
+        let mut rate_x = Some(cx);
+        let mut spread_y = c.lean.map(|l| y(l.spread) + 5.0);
+        let fits_spread = step >= spread_width + rate_width * 0.5 + 4.0 && cx + spread_width <= ox + wd;
+        let spread_tip_width = step.min(12.0);
         // the higher of a day's two dots has its number above, the lower below: they never sit on each other
         // (the prototype always put the dashed one's below, which real data overlapped)
         let wo_up = c.lean.is_some_and(|l| l.spread > c.total.win / 100.0);
+        let day = Hit::Day(Some(Day::of(key)));
+        // Don't let the secondary tooltip cover the win-rate point.
+        let spread_tip_width = if c.lean.is_some_and(|l| (y(l.spread) - cy).abs() < 14.0) {
+            0.0
+        } else {
+            spread_tip_width
+        };
+        // Every day stays clickable, including those whose markers are omitted.
+        let hit = if step < 28.0 {
+            Rect::new(cx - step * 0.5, oy + t - 8.0, step, hh - t - b + 16.0)
+        } else {
+            hit
+        };
+        if pen.seen(hit).is_some() {
+            pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
+        }
+        if step < 18.0 && !tick(i) && v.hover != Some(day) {
+            pen.hit(hit, day);
+            continue;
+        }
+        if step < rate_width + 6.0 {
+            rate_x = None;
+        }
+        if !fits_spread {
+            spread_y = None;
+        }
         if let Some(l) = c.lean {
             let (cx, cy) = (x(i), y(l.spread));
             pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
             pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
-            // beside the dot, clear of its column
-            if step >= spread_width + rate_width * 0.5 + 4.0 && cx + spread_width <= ox + wd {
-                pen.text(&recent::spread_text(&l), cx + 10.0, cy + 5.0, Align::Left, quiet);
+            if let Some(at) = spread_y {
+                pen.text(&recent::spread_text(&l), cx + 10.0, at, Align::Left, quiet);
             }
-            if (cy - y(c.total.win / 100.0)).abs() >= 14.0 {
-                let w = step.min(12.0);
-                pen.say(Rect::new(cx - w * 0.5, cy - 6.0, w, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
+            if spread_tip_width > 0.0 {
+                let tip = Rect::new(cx - spread_tip_width * 0.5, cy - 6.0, spread_tip_width, 12.0);
+                pen.say(tip, "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
             }
         }
         let color = if c.total.win >= 50.0 { recent::WIN_GREEN } else { recent::LOSS_RED };
         pen.fill(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0, hex(color));
         pen.item(Kind::Border { rect: Rect::new(cx - 7.75, cy - 7.75, 15.5, 15.5), radius: 7.75, color: WHITE, width: 1.5 });
-        if step >= rate_width + 6.0 {
-            let below = wo_up && cy + 23.0 <= oy + hh - 38.0;
-            pen.text(&recent::p2(Some(c.total.win)), cx, cy + if below { 23.0 } else { -12.0 }, Align::Center, rate);
+        let below = wo_up && cy + 23.0 <= oy + hh - 38.0;
+        if let Some(at) = rate_x {
+            pen.text(&recent::p2(Some(c.total.win)), at, cy + if below { 23.0 } else { -12.0 }, Align::Center, rate);
         }
+        pen.hit(hit, Hit::Day(Some(Day::of(key))));
     }
     shade(&mut pen.items[dots..], anim::ease_at(&anim::PAGE_FADE, v.fx.grow - 0.26, 0.20), 0.0, 0.0);
     for (i, (key, c)) in days.iter().enumerate() {
