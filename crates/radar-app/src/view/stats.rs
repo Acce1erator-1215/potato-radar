@@ -505,17 +505,17 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
 
     let days: Vec<(&String, &Card)> = summary.days.iter().collect();
     let n = days.len();
+    let quiet = (15.0, 500, MUTE);
+    let rate = (15.0, 600, INK);
+    let rate_width = pen.width("100.00%", rate);
+    let spread_width = pen.width("100%", quiet) + 10.0;
     let hh = recent::daily_height(n) as f32;
     let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
     let ins = if n > 1 { (56.0f32).min((wd - l - r) / (2.0 * n as f32)) } else { 0.0 };
     let x = |i: usize| ox + l + ins + (wd - l - r - 2.0 * ins) * if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+    let step = if n > 1 { x(1) - x(0) } else { wd - l - r };
     let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.lean.map(|l| l.spread))).collect::<Vec<_>>());
     let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
-    let quiet = (15.0, 500, MUTE);
-    let rate = (15.0, 600, INK);
-    let step = if n > 1 { x(1) - x(0) } else { wd - l - r };
-    let spread_width = pen.width("100%", quiet) + 10.0;
-    let rate_width = pen.width("100.00%", rate);
     for p in [lo, 0.5, hi] {
         let dash = (p == 0.5).then_some((4.0, 4.0));
         pen.item(Kind::Line { points: vec![(ox + l, y(p)), (ox + wd - r, y(p))], width: 1.0, color: if p == 0.5 { DEAD } else { LINE }, dash });
@@ -545,56 +545,58 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
     pen.item(Kind::PopClip);
     let dots = pen.items.len();
     for (i, (key, c)) in days.iter().enumerate() {
+        let (cx, cy) = (x(i), y(c.total.win / 100.0));
+        let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
+        let mut rate_x = Some(cx);
+        let mut spread_y = c.lean.map(|l| y(l.spread) + 5.0);
+        let fits_spread = step >= spread_width + rate_width * 0.5 + 4.0 && cx + spread_width <= ox + wd;
+        let spread_tip_width = step.min(12.0);
         // the higher of a day's two dots has its number above, the lower below: they never sit on each other
         // (the prototype always put the dashed one's below, which real data overlapped)
         let wo_up = c.lean.is_some_and(|l| l.spread > c.total.win / 100.0);
         if let Some(l) = c.lean {
-            let (cx, cy) = (x(i), y(l.spread));
-            pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
-            pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
-            // Keep the secondary figure off both lines. At a crossing the point's
-            // tooltip still gives both values, even when there is no room for text.
-            if !v.prefs.neutral_dark() || (step >= spread_width + rate_width * 0.5 + 4.0 && cx + spread_width <= ox + wd) {
-                let label = if v.prefs.neutral_dark() {
-                    let win = y(c.total.win / 100.0);
-                    let end = days.get(i + 1).map_or(win, |(_, next)| {
-                        win + (y(next.total.win / 100.0) - win) * (spread_width / step)
+            if v.prefs.neutral_dark() {
+                // Keep the secondary value off both lines. Its tooltip is always available.
+                spread_y = spread_y.filter(|_| fits_spread).and_then(|_| {
+                    let end = days.get(i + 1).map_or(cy, |(_, next)| {
+                        cy + (y(next.total.win / 100.0) - cy) * (spread_width / step)
                     });
-                    if cy > win.max(end) + 10.0 && cy + 18.0 <= oy + hh - b {
-                        Some(cy + 18.0)
-                    } else if cy < win.min(end) - 10.0 {
-                        Some(cy - 6.0)
+                    let py = y(l.spread);
+                    if py > cy.max(end) + 10.0 && py + 18.0 <= oy + hh - b {
+                        Some(py + 18.0)
+                    } else if py < cy.min(end) - 10.0 {
+                        Some(py - 6.0)
                     } else {
                         None
                     }
-                } else {
-                    Some(cy + 5.0)
-                };
-                if let Some(at) = label {
-                    pen.text(&recent::spread_text(&l), cx + 10.0, at, Align::Left, quiet);
+                });
+                // Move a lower value off its bar without crowding the next date.
+                if wo_up && cy + 23.0 <= oy + hh - 38.0 && step >= rate_width + 4.0 {
+                    let half = pen.width(&recent::p2(Some(c.total.win)), rate) * 0.5;
+                    let gap = half + 9.0;
+                    if gap + rate_width + 4.0 <= step && cx + gap + half <= ox + wd {
+                        rate_x = rate_x.map(|x| x + gap);
+                    }
                 }
             }
-            pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
+            let (cx, cy) = (x(i), y(l.spread));
+            pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
+            pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
+            if let Some(at) = spread_y {
+                pen.text(&recent::spread_text(&l), cx + 10.0, at, Align::Left, quiet);
+            }
+            if spread_tip_width > 0.0 {
+                let tip = Rect::new(cx - spread_tip_width * 0.5, cy - 6.0, spread_tip_width, 12.0);
+                pen.say(tip, "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
+            }
         }
-        let (cx, cy) = (x(i), y(c.total.win / 100.0));
         let color = if c.total.win >= 50.0 { recent::WIN_GREEN } else { recent::LOSS_RED };
         pen.fill(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0, hex(color));
         pen.item(Kind::Border { rect: Rect::new(cx - 7.75, cy - 7.75, 15.5, 15.5), radius: 7.75, color: WHITE, width: 1.5 });
         let below = wo_up && cy + 23.0 <= oy + hh - 38.0;
-        let value = recent::p2(Some(c.total.win));
-        // A bright bar runs directly below a losing day. Move its label
-        // beside the bar if the neighbouring dates leave enough room.
-        let mut x = cx;
-        if below && v.prefs.neutral_dark() {
-            let half = pen.width(&value, rate) * 0.5;
-            let gap = half + 9.0;
-            // Never shift the last label back towards its neighbour.
-            if gap + rate_width + 4.0 <= step && cx + gap + half <= ox + wd {
-                x += gap;
-            }
+        if let Some(at) = rate_x {
+            pen.text(&recent::p2(Some(c.total.win)), at, cy + if below { 23.0 } else { -12.0 }, Align::Center, rate);
         }
-        pen.text(&value, x, cy + if below { 23.0 } else { -12.0 }, Align::Center, rate);
-        let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
         pen.hit(hit, Hit::Day(Some(Day::of(key))));
         pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
     }
