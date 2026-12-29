@@ -340,12 +340,30 @@ impl<'a> Pen<'a> {
     }
     fn list_inner(&mut self, y: f32, title: &str, note: &str, tip: &'static str, size: f32, rows: &[(impl AsRef<str>, impl AsRef<str>, Vec<(String, Color)>)], raw_kind: bool) -> f32 {
         let top = self.heading(y, title, note);
+        let card = self.items.len();
+        let mut row = top;
         if !rows.is_empty() {
             self.fill(self.pane.0, top, self.pane.1 - self.pane.0, 48.0 * rows.len() as f32, 8.0, WHITE);
         }
         for (i, (name, kind, figures)) in rows.iter().enumerate() {
             let (name, kind) = (name.as_ref(), kind.as_ref());
-            let row = top + 48.0 * i as f32;
+            let room = self.pane.1 - self.pane.0 - 32.0;
+            if matches!(tip, "opening" | "watch" | "careful") && let [(figure, color)] = figures.as_slice()
+                && self.width(figure, (21.0, 600, *color)) + self.width(name, (size, 600, INK)) + 72.0 > room
+            {
+                if i > 0 { self.hairline(self.pane.0, row, self.pane.1 - self.pane.0); }
+                let x = self.pane.0 + 16.0;
+                let w = self.ell(name, x, row + 4.0 + base(24.0, size), (room - 64.0).max(0.), Align::Left, (size, 600, INK));
+                self.ell(kind, x + w + 8.0, row + 4.0 + base(24.0, 15.0), (room - w - 8.0).max(0.), Align::Left, (15.0, 400, MUTE));
+                row += 28.0;
+                let ink = (15.0, 500, *color);
+                for line in wrap(&crate::lang::t(figure), room, &|l| self.wide(l, ink)) {
+                    self.put(&line, x, row + base(21.0, ink.0), Align::Left, ink);
+                    row += 21.0;
+                }
+                row += 6.0;
+                continue;
+            }
             let c = row + 24.0 + if i > 0 { self.hair / 2.0 } else { 0.0 }; // the hairline is part of the row
             if i > 0 {
                 self.hairline(self.pane.0, row, self.pane.1 - self.pane.0);
@@ -388,8 +406,10 @@ impl<'a> Pen<'a> {
                     self.ell(kind, kind_x, kind_y, kind_room, Align::Left, kind_ink);
                 }
             }
+            row += 48.0;
         }
-        let bottom = top + 48.0 * rows.len() as f32;
+        let bottom = row;
+        if !rows.is_empty() { self.grow(card, bottom - top); }
         self.tip(Rect::new(self.pane.0, y + 14.0, self.pane.1 - self.pane.0, bottom - y - 14.0), tip);
         bottom
     }

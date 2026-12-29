@@ -420,7 +420,8 @@ where
     };
     let sent_note = feedback::normalize_text(raw_text).ok().map(|t| feedback::scrub_profile(&t, profile.as_deref()));
     match post_fn(text_seal, logs_seal) {
-        relay::FeedbackSend::Created(id) => {
+        // A retry can return the id already stored by the first route. This send still counts once.
+        relay::FeedbackSend::Created(id) | relay::FeedbackSend::Existing(id) => {
             let done_at = local_at_fn();
             let done_today = format!("{:04}-{:02}-{:02}", done_at[0], done_at[1], done_at[2]);
             let done_unix = now_unix_fn();
@@ -431,13 +432,6 @@ where
             ctx.reply_kick.notify_one();
             let left = feedback::quota_remaining(&ctx.data, &done_today);
             serde_json::json!({ "id": id, "remaining": left }).to_string()
-        }
-        relay::FeedbackSend::Existing(id) => {
-            if let Some(note) = sent_note.as_deref() {
-                let _ = feedback::record_sent_note(&ctx.data, &id, note, &meta.sent_at_utc);
-            }
-            ctx.reply_kick.notify_one();
-            serde_json::json!({ "id": id, "remaining": rem }).to_string()
         }
         relay::FeedbackSend::Quota => {
             let done_at = local_at_fn();
@@ -564,7 +558,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let region_known = init_source != one_battle::RegionSource::Guessed;
     // 「导入录像」: the clicks, and how far the import is
     let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
-    let importing = Arc::new(import::Status::default());
+    let importing = Arc::new(import::Status::new(relay.clone()));
     if let Err(e) = import::start(data, &local_now().replace(['-', ':'], "").replace('T', "_"), &store, &importing) {
         eprintln!("记不下从哪一局开始读: {e:#}");
     }
@@ -601,6 +595,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 let report = history::recheck_modes(&logs, &replays, &table);
                 store.sync(&mut held, &replays, &logs);
                 drop(held);
+                store.recovery.sync(&store, &data_dir, &replays, &models_dir.join("defs"), crate::recovery::Scan::Startup);
                 store.ready.store(true, Ordering::Release);
                 // slow (replays decoded again): after the stats lock is let go; marker waits until this finishes too
                 if !already_checked {
@@ -650,13 +645,14 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             lock: feedback_lock,
             app_version: beat_version,
         };
-        let (served, seven_file, cached, table_file, layout, vortex_http) = (
+        let (served, seven_file, cached, table_file, layout, vortex_http, viewed) = (
             state.clone(),
             data.join("recent7.json"),
             relay.clone(),
             data.join("expected.json"),
             data.clone(),
             Arc::new(fetch::vortex_http()?),
+            store.clone(),
         );
         let long = move |path: &str, body: &str| -> Option<http::Job> {
             // the layout page's save: any JSON object, the window reads what it knows of it
@@ -699,10 +695,14 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 }
                 "/backup/export" => false,
                 "/backup/import" => true,
-                // 录像回放 (实验): the body is the replay's path
+                // 录像回放 (实验): the body is the replay's path, or `id:` and the battle's id in the history
                 "/replay-view" => {
-                    let (cfg, file, relay) = (viewing.clone(), PathBuf::from(body), cached.clone());
-                    return Some(Box::new(move || import::view(cfg.get(), relay.as_deref(), &file)));
+                    let (cfg, body, relay, recent) = (viewing.clone(), body.to_string(), cached.clone(), viewed.clone());
+                    return Some(Box::new(move || {
+                        let Some(id) = body.strip_prefix("id:") else { return import::view(cfg.get(), relay.as_deref(), Path::new(&body)) };
+                        let replay = cfg.get().map_or_else(|| id.to_owned(), |c| import::replay_of(c, &recent, recent.ready.load(Ordering::Acquire), id));
+                        import::view_by_id(cfg.get(), relay.as_deref(), &replay, id)
+                    }));
                 }
                 _ => return None,
             };
@@ -729,6 +729,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 "" => {
                     let _held = listing.lock().unwrap_or_else(|e| e.into_inner());
                     let mut items = history::list(&logs, &replays, &results, &defs);
+                    store.with_rows(|rows| store.recovery.decorate(&mut items, rows));
                     if let Some(sel) = account.filter(|a| *a != ALL) {
                         let default_id = store
                             .rows()
@@ -744,16 +745,20 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 one => match one.strip_prefix('/')?.split_once('/')? {
                     (id, "curve") => Some(serde_json::json!(history::curve(&logs, id)?).to_string()),
                     (id, "pulls") => Some(history::pulls(&logs, id)?.to_string()),
-                    (id, "players") => Some(match live::due::Ctx::load(&expected) {
-                        Some(ctx) => history::players_judged(&logs, id, &ctx, &results),
-                        None => history::players(&logs, id),
-                    }?.to_string()),
+                    (id, "players") => {
+                        let mut players = match live::due::Ctx::load(&expected) {
+                            Some(ctx) => history::players_judged(&logs, id, &ctx, &results),
+                            None => history::players(&logs, id),
+                        }?;
+                        store.recovery.correct_players(id, &mut players);
+                        Some(players.to_string())
+                    }
                     (id, "swings") => Some(serde_json::json!(history::swings(&logs, id)?).to_string()),
                     (id, "review") => {
                         let ctx = live::due::Ctx::load(&expected);
                         let mut rows = store.rows();
                         Some(
-                            serde_json::json!(history::review_for(&logs, id, &replays, &results, ctx.as_ref(), &mut rows, |acc, rows| {
+                            serde_json::json!(history::review_for(&logs, (id, &store.recovery.replay_id(id)), &replays, &results, ctx.as_ref(), &mut rows, |acc, rows| {
                                 if let Some(acc) = acc {
                                     let default_id = rows
                                         .iter()
@@ -770,12 +775,13 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 },
             }
         };
-        let import = move || {
-            // without its bound on disk an import would leave the older replays to the next ordinary sync
-            if import::go(&import_data, &clicked, &held_by).is_none() {
+        let import = move |days| {
+            // Ignore repeated clicks until the current run releases its marker.
+            if clicked.busy() {
                 return;
             }
-            eprintln!("导入录像：早于 {} 的录像不读", store::unread_before(&import_data).unwrap_or_default());
+            let Some(since) = import::request(&import_data, &clicked, &held_by, days) else { return };
+            eprintln!("导入录像：本次从 {} 开始", history::format_battle_time(since).unwrap_or_default());
             if let Some(l) = &learns {
                 l.kick();
             }
@@ -863,6 +869,9 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 eprintln!("联合模型预热完成: LIB_ID={} joint_ready=true ({:.1} ms)", st.lib_id, st.elapsed_ms);
             }
         }
+        Ok(false) if radar_model_sys::is_stub() => {
+            eprintln!("公开源码构建未链接胜率库，无法读取实况帧。");
+        }
         Ok(false) => {
             if let Some(st) = crate::preload::stats() {
                 eprintln!("联合模型不可用: LIB_ID={} joint_ready=false，回退原模型", st.lib_id);
@@ -880,6 +889,23 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             let lookups = import::Cfg { data: data.into(), models: models.clone(), region, opts: fetch::Options { mode: radar_core::plan_a::Mode::NoApi, ..Default::default() }, personal: false, replays: vec![game_dir.join("replays")], plans: None, blame: None, listing, uploads: Vec::new(), view_busy: Default::default() };
             tokio::spawn(import::seats_for_learning(Arc::new(lookups), store.clone(), state.clone(), importing.clone(), l.clone()));
         }
+        // A later login can deliver a port notice without changing the old replay.
+        let (watch, ready, recent) = (cfg.clone(), recheck_done.clone(), store.clone());
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                if !ready.load(Ordering::Acquire) { continue; }
+                let stamp = [&watch.replays[0], &watch.replays[0].with_file_name("profile/python.log"), &watch.data.join("live-log")]
+                    .map(|p| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok())));
+                if last.as_ref() == Some(&stamp) { continue; }
+                let (cfg, recent) = (watch.clone(), recent.clone());
+                if tokio::task::spawn_blocking(move || {
+                    recent.sync_now(&cfg.replays,&cfg.data.join("live-log"));
+                    recent.recovery.sync(&recent,&cfg.data,&cfg.replays,&cfg.models.join("defs"), crate::recovery::Scan::Login);
+                }).await.is_ok() { last = Some(stamp); }
+            }
+        });
         tokio::spawn(import::run(cfg, store, state.clone(), importing, kicked, Arc::new(|file: &Path| live::replay::read(file)), Arc::new(import::fill), learner.clone()));
     }
     let mut settle = Settle { settler: Settler::new(log_dir.clone(), game_dir.join("replays"), blame).with_due(expected).with_defs(models.join("defs")).with_seen(table).with_gate(recheck_done.clone()).with_results(relay.clone().filter(|_| uploads.iter().any(|m| m == "pvp"))), current: String::new(), state: state.clone(), learner };
@@ -1004,6 +1030,7 @@ fn tick_refresh(
 /// `recent.jsonl`, and a copy of its rows that a request reads without waiting for a sync: the HTTP loop serves one
 /// connection at a time, so /battle and /live would hang behind it.
 pub(crate) struct Recent {
+    pub(crate) recovery: crate::recovery::Recovery,
     store: Mutex<Store>,
     rows: Mutex<Vec<Row>>,
     seen: Option<Arc<seen::Table>>,
@@ -1018,7 +1045,7 @@ pub(crate) struct Recent {
 impl Recent {
     pub(crate) fn open(store: Store) -> Self {
         let seen = store.seen_table();
-        Self { rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), held: store.held(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
+        Self { recovery: Default::default(), rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), held: store.held(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
     }
 
     /// Sets `Store::held`. Never waits for a sync: a click comes here on the thread that answers /battle and /live.
@@ -1052,6 +1079,10 @@ impl Recent {
     /// `sync_now` bounded to replays at or after `since` (when `Some`).
     pub(crate) fn sync_now_since(&self, replays: &[PathBuf], logs: &Path, since: Option<&str>) {
         self.sync_since(&mut self.store.lock().unwrap(), replays, logs, since);
+    }
+
+    pub(crate) fn read_floor(&self, data: &Path) -> Option<String> {
+        store::unread_before(data).or_else(|| self.held.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     pub(crate) fn with_rows<T>(&self, f: impl FnOnce(&[Row]) -> T) -> T {
@@ -1127,6 +1158,11 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             }
         }
     }
+    // A second account may only have a port notice. It still needs a history selector.
+    for (account, id) in recent.recovery.accounts() {
+        let entry = by_acc.entry(account).or_insert_with(|| (String::new(), game::Region::from_account(account), String::new()));
+        if id > entry.0 { entry.0 = id; }
+    }
     let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
     accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let default_id = accounts.first().map(|a| a.0);
@@ -1192,7 +1228,7 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    serde_json::json!({ "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) })
+    serde_json::json!({ "history_revision": recent.recovery.revision.load(Ordering::Acquire), "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -1961,15 +1997,18 @@ mod tests {
         let net_err: serde_json::Value = serde_json::from_str(&send_feedback_with(&ctx, r#"{"text":"a"}"#, || clock.load(Ordering::Relaxed), local_fn, |_, _| relay::FeedbackSend::Network("timeout".into()))).unwrap();
         assert_eq!(net_err["kind"], "net");
 
-        // 2. Existing (dedupe) keeps remaining unchanged
+        // 2. R6-1: the other route accepted this send before returning Existing
         let existing: serde_json::Value = serde_json::from_str(&send_feedback_with(&ctx, r#"{"text":"a"}"#, || clock.load(Ordering::Relaxed), local_fn, |_, _| relay::FeedbackSend::Existing("F20261218-aaaaaaaa".into()))).unwrap();
         assert_eq!(existing["id"], "F20261218-aaaaaaaa");
-        assert_eq!(existing["remaining"], 3);
+        assert_eq!(existing["remaining"], 2);
+        let early: serde_json::Value = serde_json::from_str(&send_feedback_with(&ctx, r#"{"text":"b"}"#, || 20_029, local_fn, |_, _| unreachable!())).unwrap();
+        assert_eq!(early["kind"], "limit");
+        clock.store(20_030, Ordering::Relaxed);
 
         // 3. Created + 30s cooldown
         let ok: serde_json::Value = serde_json::from_str(&send_feedback_with(&ctx, r#"{"text":"a"}"#, || clock.load(Ordering::Relaxed), local_fn, |_, _| relay::FeedbackSend::Created("F20261218-bbbbbbbb".into()))).unwrap();
-        assert_eq!(ok["remaining"], 2);
-        let cooling: serde_json::Value = serde_json::from_str(&send_feedback_with(&ctx, r#"{"text":"b"}"#, || 20_010, local_fn, |_, _| unreachable!())).unwrap();
+        assert_eq!(ok["remaining"], 1);
+        let cooling: serde_json::Value = serde_json::from_str(&send_feedback_with(&ctx, r#"{"text":"b"}"#, || 20_040, local_fn, |_, _| unreachable!())).unwrap();
         assert_eq!(cooling["kind"], "limit");
 
         // 4. Quota marks today full
@@ -2655,7 +2694,7 @@ mod tests {
                     let (base, _) = split_account_query(path);
                     (base == http::FEEDBACK_REPLIES).then(|| feedback_replies_json(&hist_dir))
                 },
-                || (),
+                |_| (),
                 move |path, body| -> Option<http::Job> {
                     if path == http::FEEDBACK_REPLIES_READ {
                         let (dir, body) = (post_dir.clone(), body.to_string());

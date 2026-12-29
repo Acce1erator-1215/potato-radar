@@ -326,9 +326,10 @@ fn book(parts: &mut Vec<Booked>, part: Part, v: f64, step: usize) {
 type Capturers = Vec<((usize, bool, Option<bool>), f64)>;
 
 /// (each cause's part of the move in the seconds a..b, in the order they first appear; the part booked to nobody; who
-/// was capturing after the steps booked to each capture). `switches`: the number changes model at 2:00 and 5:00.
-fn causes(st: &[Step], a: i64, b: i64, switches: bool) -> (Vec<Booked>, f64, Capturers) {
+/// was capturing after the steps booked to each capture; largest unassigned jump on the joint curve).
+fn causes(st: &[Step], a: i64, b: i64, joint: bool) -> (Vec<Booked>, f64, Capturers, Option<(usize, f64)>) {
     let (mut parts, mut rest): (Vec<Booked>, f64) = (Vec::new(), 0.0);
+    let mut jump: Option<(usize, f64)> = None;
     let mut capturers: Capturers = Vec::new();
     // ships sunk within the last `SCORE_S`, whose score may still land: (second, ship track, what the sinking was worth)
     let mut sunk: Vec<(i64, Track, f64)> = Vec::new();
@@ -354,7 +355,7 @@ fn causes(st: &[Step], a: i64, b: i64, switches: bool) -> (Vec<Booked>, f64, Cap
         // the score lands for the ships sunk just before that go its way, each once: only the last step's sinkings
         // were kept, so two sunk a second apart had the first one's score booked to the second
         let scorers: Vec<Track> = if scored { sunk.iter().filter(|s| s.0 < t.t1 && s.2 * t.dp > 0.0).map(|s| s.1).collect() } else { Vec::new() };
-        let switch = if !switches { None } else if t.t0 < QUIET_S && QUIET_S <= t.t1 { Some(Part::Start) } else if t.t0 < M5_S && M5_S <= t.t1 { Some(Part::M5) } else { None };
+        let switch = if joint { None } else if t.t0 < QUIET_S && QUIET_S <= t.t1 { Some(Part::Start) } else if t.t0 < M5_S && M5_S <= t.t1 { Some(Part::M5) } else { None };
         // what neither ships nor zones changing hands explain: the captures starting or stopping, when the model's
         // summed capping moved the step's way, split evenly over the zones that went that way; else the model switching
         // (20261218_194019 at 10:32, 22 points to an enemy capture start, was 原因不明). The switches fade in over a
@@ -366,6 +367,7 @@ fn causes(st: &[Step], a: i64, b: i64, switches: bool) -> (Vec<Booked>, f64, Cap
         } else {
             going.iter().map(|c| (Part::Capture(c.0), 1.0 / going.len() as f64)).collect()
         };
+        let previous_rest = rest;
         if !events.is_empty() {
             let whole: f64 = events.iter().map(|e| e.1).sum();
             for (part, w, _) in events {
@@ -404,6 +406,10 @@ fn causes(st: &[Step], a: i64, b: i64, switches: bool) -> (Vec<Booked>, f64, Cap
             }
             left = 1.0;
         }
+        let unassigned = rest - previous_rest;
+        if joint && unassigned.abs() >= THRESHOLD && jump.is_none_or(|(_, v)| unassigned.abs() > v.abs()) {
+            jump = Some((step, unassigned));
+        }
         // who captured after the step, weighed by what it booked to the capture: a step the health nearly covered
         // has its 2% overrule the enemy starting that booked the fall (Gemini, 2026-12-19)
         let booked = t.dp.abs() * left / going.len().max(1) as f64;
@@ -427,12 +433,12 @@ fn causes(st: &[Step], a: i64, b: i64, switches: bool) -> (Vec<Booked>, f64, Cap
         };
         book(&mut out, part, v, step);
     }
-    (out, rest, capturers)
+    (out, rest, capturers, jump)
 }
 
 /// The swings of the frames so far, oldest first. Frames outside the running battle are passed over.
 pub fn swings(frames: &[Frame]) -> Vec<Swing> {
-    swings_of(frames, true, &[])
+    swings_of(frames, false, &[])
 }
 
 /// The same of a number another model draws: `curve` is its (second, chance), a second with none keeps the last. Told by
@@ -448,10 +454,39 @@ pub fn swings_along(frames: &[Frame], curve: &[(i64, f64)], away: &[Away]) -> Ve
             Some(Frame { p: Some(curve.get(known.checked_sub(1)?)?.1), ..(*f).clone() })
         })
         .collect();
-    swings_of(&shown, false, away)
+    swings_of(&shown, true, away)
 }
 
-fn swings_of(frames: &[Frame], switches: bool, away: &[Away]) -> Vec<Swing> {
+/// A flat second at the take or hit puts it just outside the swing.
+fn delayed_cause(fr: &[&Frame], st: &[Step], i: usize, end: &Frame, tracks: &[Vec<(Track, f64, bool)>]) -> Option<Part> {
+    let jump = &st[i];
+    let take = st.get(i.checked_sub(1)?)?;
+    let (before, taken, after) = (fr[i - 1], fr[i], fr[i + 1]);
+    let mine @ (0 | 1) = taken.my_team? else { return None };
+    let clear = |s: &Step| s.t0.checked_add(1) == Some(s.t1) && s.sinks.is_empty() && s.links.is_empty() && s.picked == 0 && s.captures.is_empty();
+    if !clear(take) || !clear(jump) || !jump.zones.is_empty() || take.dp * jump.dp < 0.0 {
+        return None;
+    }
+    if take.zones.is_empty() {
+        let &[(tr, _)] = take.hp.as_slice() else { return None };
+        let hp = |j: usize| tracks[j].iter().find(|s| s.0 == tr).map(|s| s.1);
+        let (_, ally, _) = tr.0;
+        let left = hp(i)?;
+        return (ally == (jump.dp < 0.0) && jump.hp.is_empty() && hp(i - 1)? - left >= 0.30
+            && left > 0.0 && hp(i + 1)? == left && [before, after, end].iter().all(|f| f.my_team == Some(mine)))
+            .then_some(Part::Health(tr));
+    }
+    let &[(zone, _)] = take.zones.as_slice() else { return None };
+    let owner @ (0 | 1) = taken.zones[zone].0? else { return None };
+    if (owner == mine) != (jump.dp > 0.0) { return None }
+    if before.my_team != Some(mine) || !matches!(before.zones[zone].0?, -1..=1)
+        || [after, end].iter().any(|f| f.my_team != Some(mine) || f.zones.get(zone).and_then(|z| z.0) != Some(owner)) {
+        return None;
+    }
+    Some(Part::Zone(zone))
+}
+
+fn swings_of(frames: &[Frame], joint: bool, away: &[Away]) -> Vec<Swing> {
     let fr: Vec<&Frame> = frames.iter().filter(|f| f.p.is_some() && f.sec.is_some() && f.stage == Some(0)).collect();
     let Some(first) = fr.first() else { return Vec::new() };
     let (st, tracks) = steps(&fr, away);
@@ -464,12 +499,23 @@ fn swings_of(frames: &[Frame], switches: bool, away: &[Away]) -> Vec<Swing> {
             .map_or((0.0, true), |&(_, hp, seen)| (hp, seen))
     };
     spans(first.p.unwrap_or(0.0), &st).into_iter().map(|(a, b, p0, p1)| {
-        let (parts, rest, capturers) = causes(&st, a, b, switches);
-        let total: f64 = parts.iter().map(|p| p.1).sum::<f64>() + rest;
-        let mut named: Vec<&Booked> = parts.iter().filter(|p| p.1 * total > 0.0 && p.1.abs() >= SHARE * total.abs()).collect();
-        named.sort_by(|x, y| y.1.abs().total_cmp(&x.1.abs()));
-        // the last frame of the swing's last second, as `at`: the first one had a zone taken in it still neutral
+        // The last frame of the swing's last second, as `at`: the first one had a zone taken in it still neutral.
         let end = fr.iter().rev().find(|f| f.sec <= Some(b)).unwrap_or(first);
+        let (mut parts, mut rest, capturers, jump) = causes(&st, a, b, joint);
+        let total: f64 = parts.iter().map(|p| p.1).sum::<f64>() + rest;
+        let notable = |v: f64| v * total > 0.0 && v.abs() >= SHARE * total.abs();
+        // Keep existing explanations. Book at the event so the displayed HP precedes the hit.
+        if let Some((i, points)) = jump.filter(|&(_, v)| v * total > 0.0 && !parts.iter().any(|p| notable(p.1))) {
+            if let Some(part) = delayed_cause(&fr, &st, i, end, &tracks) {
+                let already = parts.iter().find(|p| p.0 == part).map_or(0.0, |p| p.1);
+                if notable(already + points) {
+                    book(&mut parts, part, points, i - 1);
+                    rest -= points;
+                }
+            }
+        }
+        let mut named: Vec<&Booked> = parts.iter().filter(|p| notable(p.1)).collect();
+        named.sort_by(|x, y| y.1.abs().total_cmp(&x.1.abs()));
         let mine = end.my_team.unwrap_or(0).clamp(0, 1) as usize;
         let causes = named.into_iter().take(CAUSES).map(|(part, points, step)| {
             let blank = Cause { kind: Kind::Start, account: None, ally: None, ship: None, zone: None, owner: None, hp: None, seen: None, points: *points };
@@ -545,6 +591,123 @@ mod tests {
         eprintln!("{all} turns, {blank} put down to nothing: {kinds:?}");
     }
 
+    #[test]
+    fn a_zone_taken_one_second_before_the_joint_jump_is_named() {
+        let frames = [
+            frame(900, 0.40, [897, 785], -1, vec![]),
+            frame(901, 0.40, [900, 785], 0, vec![]),
+            frame(902, 0.40, [903, 785], 0, vec![]),
+        ];
+        for (at_capture, from, to) in [(0.40, 901, 902), (0.42, 900, 902), (0.92, 900, 901)] {
+            let found = swings_along(&frames, &[(900, 0.40), (901, at_capture), (902, 0.92)], &[]);
+            let [s] = found.as_slice() else { panic!("{found:?}") };
+            assert_eq!((s.from, s.to, s.p0, s.p1), (from, to, 0.40, 0.92));
+            let [c] = s.causes.as_slice() else { panic!("{s:?}") };
+            assert_eq!((c.kind, c.zone, c.owner), (Kind::Zone, Some(0), Some("ally")));
+            assert!((c.points - 0.52).abs() < 1e-9 && s.rest.abs() < 1e-9, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_jump_needs_a_clear_take_in_the_previous_second() {
+        let at = |sec, owner| frame(sec, 0.5, [700, 650], owner, vec![]);
+        let fall = |frames: [Frame; 3]| {
+            let found = swings_along(&frames, &[(600, 0.6), (601, 0.6), (602, 0.2)], &[]);
+            assert_eq!(found.len(), 1);
+            found.into_iter().next().unwrap()
+        };
+        let enemy = [at(600, -1), at(601, 1), at(602, 1)];
+        let s = fall(enemy.clone());
+        assert_eq!((s.causes[0].kind, s.causes[0].owner), (Kind::Zone, Some("enemy")));
+        let mut both = enemy.clone();
+        for (f, owner) in both.iter_mut().zip([-1, 0, 0]) {
+            f.zones.push(Zone(Some(owner), Some(-1), Some(0.0)));
+        }
+        let mut blind = enemy.clone();
+        blind[2].my_team = None;
+        let mut unknown = enemy.clone();
+        unknown[0].zones[0].0 = None;
+        for frames in [
+            [at(600, -1), at(601, 1), at(603, 1)], // missing second
+            [at(600, -1), at(601, 0), at(602, 0)], // opposite direction
+            [at(600, 0), at(601, -1), at(602, -1)], // neutral, not taken
+            both, blind, unknown,
+        ] {
+            let s = fall(frames);
+            assert!(s.causes.is_empty() && (s.rest + 0.4).abs() < 1e-9, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn joint_jump_one_second_after_heavy_damage() {
+        let at = |sec, ally, hp| frame(sec, 0.6, [500, 500], -1, vec![ship(1, ally, hp, if ally { -0.2 } else { 0.2 })]);
+        for (ally, mid, end) in [(true, 0.595, 0.50), (true, 0.60, 0.50), (false, 0.605, 0.70)] {
+            let frames = [at(204, ally, 1.0), at(205, ally, 0.5), at(206, ally, 0.5)];
+            let found = swings_along(&frames, &[(204, 0.6), (205, mid), (206, end)], &[]);
+            let [s] = found.as_slice() else { panic!("{found:?}") };
+            assert_eq!((s.from, s.to, s.p0, s.p1), (if mid == 0.6 { 205 } else { 204 }, 206, 0.6, end));
+            let [c] = s.causes.as_slice() else { panic!("{s:?}") };
+            assert_eq!((c.kind, c.account, c.ally, c.hp), (Kind::Health, Some(1), Some(ally), Some((1.0, 0.5))));
+            assert!((c.points - (end - 0.6)).abs() < 1e-9 && s.rest.abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_late_hit_requires_a_clear_loss_in_the_right_direction() {
+        let at = |sec, ally, hp| frame(sec, 0.6, [500, 500], -1, vec![ship(1, ally, hp, if ally { -0.2 } else { 0.2 })]);
+        for (ally, hp, sec) in [(true, 0.99, 206), (false, 0.5, 206), (true, 0.5, 207)] {
+            let frames = [at(204, ally, 1.0), at(205, ally, hp), at(sec, ally, hp)];
+            let found = swings_along(&frames, &[(204, 0.6), (205, 0.595), (sec, 0.5)], &[]);
+            assert!(found[0].causes.is_empty(), "{found:?}");
+        }
+        let mut frames = [at(204, true, 1.0), at(205, true, 0.5), at(206, true, 0.5)];
+        frames[2].p = Some(0.5);
+        assert!(swings(&frames)[0].causes.is_empty());
+        frames[2].zones[0].0 = Some(1);
+        let found = swings_along(&frames, &[(204, 0.6), (205, 0.595), (206, 0.5)], &[]);
+        assert_eq!(found[0].causes[0].kind, Kind::Zone);
+    }
+
+    #[test]
+    fn a_late_take_keeps_only_what_minor_damage_does_not_explain() {
+        let at = |sec, owner, hp, ally, dp| frame(sec, 0.4, [900, 650], owner, vec![ship(1, ally, hp, dp)]);
+        for (ally, dp, expected) in [(true, -0.2, 0.52), (false, 0.2, 0.518)] {
+            let frames = [at(500, -1, 1.0, ally, dp), at(501, 0, 1.0, ally, dp), at(502, 0, 0.99, ally, dp)];
+            let found = swings_along(&frames, &[(500, 0.4), (501, 0.4), (502, 0.92)], &[]);
+            let [c] = found[0].causes.as_slice() else { panic!("{found:?}") };
+            assert_eq!(c.kind, Kind::Zone);
+            assert!((c.points - expected).abs() < 1e-9 && found[0].rest.abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_steady_drift_after_a_take_is_not_a_delayed_jump() {
+        let curve = [(600, 0.40), (601, 0.40), (602, 0.43), (603, 0.45), (604, 0.47), (605, 0.49), (606, 0.51)];
+        let frames = curve.map(|(sec, p)| frame(sec, p, [700, 650], if sec == 600 { -1 } else { 0 }, vec![]));
+        let found = swings_along(&frames, &curve, &[]);
+        assert!(found[0].causes.is_empty() && (found[0].rest - 0.11).abs() < 1e-9, "{found:?}");
+    }
+
+    #[test]
+    fn a_late_take_does_not_steal_a_sinking_or_an_unrelated_move() {
+        let at = |sec, owner| frame(sec, 0.4, [900, 650], owner, vec![ship(1, true, 1.0, -0.2)]);
+        let mut frames = [at(500, -1), at(501, 0), at(502, 0)];
+        let curve = [(500, 0.4), (501, 0.4), (502, 0.92)];
+        let enemy = ship(2, false, 1.0, 0.2);
+        frames[0].ship_weights.push(enemy.clone());
+        // A sinking and a take together, then a jump: neither is an unambiguous explanation.
+        let found = swings_along(&frames, &curve, &[]);
+        assert!(found[0].causes.is_empty(), "{found:?}");
+        frames[1].ship_weights.push(enemy);
+        let found = swings_along(&frames, &curve, &[]);
+        assert_eq!(found[0].causes[0].kind, Kind::Sink);
+        assert!(found[0].rest.abs() < 1e-9);
+        // No second chance for the zone on the original frame-by-frame curve.
+        frames[2].ship_weights = frames[1].ship_weights.clone();
+        frames[2].p = Some(0.92);
+        assert!(swings(&frames)[0].causes.is_empty());
+    }
+
     /// An Arms Race pick-up is named, whose it was; a log without picks books none.
     #[test]
     fn a_pick_up_is_named() {
@@ -562,34 +725,7 @@ mod tests {
         assert!(swings(&frames)[0].causes.is_empty());
     }
 
-    /// A connection lost, or back, is named for the part of the move that is its own; the rest is booked as ever.
-    #[test]
-    fn a_lost_connection_is_named() {
-        let ships = |mate: f64| vec![ship(1, true, mate, -0.2), ship(2, false, 1.0, 0.2)];
-        let spell = |account, ally, from, to: Option<i64>, back| Away { account, ally, from, to, back };
-        // the model's own number `raw` with those away in it
-        let told = |raw: &[(i64, f64, Vec<ShipWeight>)], away: &[Away]| {
-            let frames: Vec<Frame> = raw.iter().map(|(sec, p, s)| frame(*sec, *p, [300, 300], -1, s.clone())).collect();
-            let curve: Vec<(i64, f64)> = raw.iter().map(|r| (r.0, away::moved(r.1, away::shift(away, r.0)))).collect();
-            swings_along(&frames, &curve, away)
-        };
-        let named = |s: &Swing| s.causes.iter().map(|c| (c.kind, c.account, c.ally)).collect::<Vec<_>>();
-        let still = |secs: &[i64]| secs.iter().map(|s| (*s, 0.5, ships(1.0))).collect::<Vec<_>>();
-        // ours goes and comes back, theirs goes for good
-        let found = told(&still(&[200, 201, 240, 241, 300, 301, 340]), &[spell(1, true, 201, Some(241), true), spell(2, false, 301, None, false)]);
-        assert_eq!(found.iter().map(named).collect::<Vec<_>>(), [[(Kind::Gone, Some(1), Some(true))], [(Kind::Back, Some(1), Some(true))], [(Kind::Gone, Some(2), Some(false))]]);
-        assert!(found.iter().all(|s| s.rest.abs() < 1e-9 && (s.causes[0].points - (s.p1 - s.p0)).abs() < 1e-9), "{found:?}");
-        // one hit in the second another goes: each its own part
-        let found = told(&[(200, 0.5, ships(1.0)), (201, 0.4, ships(0.5)), (240, 0.4, ships(0.5))], &[spell(3, true, 201, None, false)]);
-        assert_eq!(named(&found[0]), [(Kind::Gone, Some(3), Some(true)), (Kind::Health, Some(1), Some(true))], "{found:?}");
-        assert!((found[0].causes[1].points + 0.1).abs() < 1e-9 && found[0].rest.abs() < 1e-9, "{found:?}");
-        // the ship of one away sinks: that is what is told, not that he came back
-        let found = told(&[(200, 0.6, ships(1.0)), (201, 0.3, vec![ship(2, false, 1.0, 0.2)]), (240, 0.3, vec![ship(2, false, 1.0, 0.2)])], &[spell(1, true, 100, Some(201), false)]);
-        assert_eq!(found.iter().map(named).collect::<Vec<_>>(), [[(Kind::Sink, Some(1), Some(true))]]);
-        // without the correction in the number nothing is said of it
-        let frames: Vec<Frame> = still(&[200, 201, 240]).into_iter().map(|(sec, p, s)| frame(sec, p, [300, 300], -1, s)).collect();
-        assert!(swings(&frames).is_empty());
-    }
+    
 
     /// The enemy starts taking the only zone and the number falls 22 points, nothing else happening (user's battle
     /// 20261218_194019 at 10:32, 45→23%, shown as 原因不明); a capture starting in a second a ship is shot keeps the

@@ -58,12 +58,19 @@ struct Entry {
 }
 
 impl Entry {
+    fn lend_ship_xp(&self, row: &mut RawPlayer, at: u64) {
+        if at.saturating_sub(self.at) < KEEP_SECS {
+            row.carry_ship_xp(&self.player);
+        }
+    }
+
     /// Same-timestamp merge: preserves optional fields and flags upgraded on disk without changing `at`
     /// (e.g. `one_battle::keep` upgrading `karma`/`yuyuko`/`full`/`deep`/`clan`/`recent`/deep `hint`).
     fn merge_same_at(&mut self, other: Self) {
         if self.player.account_id != other.player.account_id || self.player.status != other.player.status {
             return;
         }
+        self.player.carry_ship_xp(&other.player);
         self.karma |= other.karma;
         self.yuyuko |= other.yuyuko;
         self.full |= other.full;
@@ -102,14 +109,20 @@ fn karma_known(p: &RawPlayer, opts: Options) -> bool {
     opts.karma && (p.karma.is_some() || p.status == Status::Hidden)
 }
 
-/// Everything `Mode::Full` asks for is here.
+/// Everything `Mode::Full` asks for from the API is here (clan membership comes from the replay roster).
 fn full_known(p: &RawPlayer, opts: Options) -> bool {
-    opts.mode == Mode::Full && p.clan.is_some() && (p.deep.is_some() || p.status == Status::Hidden)
+    opts.mode == Mode::Full && (p.deep.is_some() || p.status == Status::Hidden)
 }
 
 /// The cache can outlive many battles. Do not keep their pack-only evidence in memory.
 fn cached_row(p: &RawPlayer) -> RawPlayer {
-    RawPlayer { evidence: Default::default(), ..p.clone() }
+    let mut row = RawPlayer { evidence: Default::default(), ..p.clone() };
+    if row.status != Status::Ready {
+        row.ship_base_xp.clear();
+    } else {
+        relay_proto::check::clean_ship_base_xp(&row.ships, &mut row.ship_base_xp);
+    }
+    row
 }
 
 fn now() -> u64 {
@@ -244,13 +257,20 @@ impl PlayerCache {
             if *fresh_stats {
                 if matches!(p.status, Status::Ready | Status::Hidden) {
                     self.dirty = true;
-                    self.entries.insert(key(region, &p.name), Entry { at, karma: karma_known(p, opts), yuyuko: extras_done && opts.yuyuko, full, hint: p.cache_hint(), player: cached_row(p) });
+                    let k = key(region, &p.name);
+                    let mut player = cached_row(p);
+                    if let Some(previous) = self.entries.get(&k) {
+                        previous.lend_ship_xp(&mut player, at);
+                    }
+                    self.entries.insert(k, Entry { at, karma: karma_known(p, opts), yuyuko: extras_done && opts.yuyuko, full, hint: p.cache_hint(), player });
                 }
             } else if *fresh_extras && extras_done {
                 // stats from the cache: the entry keeps its age
                 if let Some(e) = self.entries.get_mut(&key(region, &p.name)) {
                     self.dirty = true;
-                    (e.karma, e.yuyuko, e.full, e.player) = (e.karma || opts.karma, e.yuyuko || opts.yuyuko, e.full || full, cached_row(p));
+                    let mut player = cached_row(p);
+                    e.lend_ship_xp(&mut player, at);
+                    (e.karma, e.yuyuko, e.full, e.player) = (e.karma || opts.karma, e.yuyuko || opts.yuyuko, e.full || full, player);
                     e.hint = p.cache_hint();
                 }
             }
@@ -264,13 +284,23 @@ impl PlayerCache {
             return;
         }
         let new = stats && matches!(p.status, Status::Ready | Status::Hidden);
-        let e = if new { self.entries.entry(key(region, &p.name)).or_insert_with(|| Entry { at: now(), karma: false, yuyuko: false, full: false, hint: None, player: cached_row(p) }) } else if let Some(e) = self.entries.get_mut(&key(region, &p.name)) { e } else { return };
+        let at = now();
+        let k = key(region, &p.name);
+        let mut player = cached_row(p);
+        let Some(e) = self.entries.get_mut(&k) else {
+            if new {
+                self.entries.insert(k, Entry { at, karma: karma_known(p, opts), yuyuko: false, full: full_known(p, opts), hint: p.cache_hint(), player });
+                self.dirty = true;
+            }
+            return;
+        };
+        e.lend_ship_xp(&mut player, at);
         if stats {
-            e.at = now();
+            e.at = at;
             e.karma |= karma_known(p, opts);
         }
         e.full |= full_known(p, opts);
-        e.player = cached_row(p);
+        e.player = player;
         e.hint = p.cache_hint();
         self.dirty = true;
     }
@@ -294,9 +324,13 @@ impl PlayerCache {
                 None => {
                     self.entries.insert(k, e);
                 }
-                Some(mine) if mine.at < e.at => *mine = e,
+                Some(mine) if mine.at < e.at => {
+                    let mut newer = e;
+                    mine.lend_ship_xp(&mut newer.player, newer.at);
+                    *mine = newer;
+                }
                 Some(mine) if mine.at == e.at => mine.merge_same_at(e),
-                Some(_) => {}
+                Some(mine) => e.lend_ship_xp(&mut mine.player, mine.at),
             }
         }
         self.save()
@@ -409,11 +443,29 @@ pub const SHIP_MODES_SECS: u64 = 3600;
 
 #[derive(Serialize, Deserialize)]
 struct ShipModesEntry {
+    // Older clients accepted a missing wins field as zero. Only reuse validated counts.
+    #[serde(default)]
+    counts_checked: bool,
     at: u64,
     modes: crate::fetch::ShipModes,
 }
 
+impl ShipModesEntry {
+    fn fresh(&self, at: u64) -> bool {
+        self.counts_checked && self.at <= at && at - self.at < SHIP_MODES_SECS
+    }
+}
+
 static SHIP_MODES_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take a single read-only snapshot of detail requests for a lineup. Never start network requests.
+pub fn cached_ship_modes(path: &Path) -> HashMap<String, crate::fetch::ShipModes> {
+    let at = now();
+    let _held = SHIP_MODES_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    read::<HashMap<String, ShipModesEntry>>(Some(&path.to_path_buf())).into_iter()
+        .filter(|(_, entry)| entry.fresh(at))
+        .map(|(k, entry)| (k, entry.modes)).collect()
+}
 
 /// Per-ship division modes cached per `(region, account_id, ship_id)` in `ship_modes.json`.
 pub fn ship_modes(
@@ -428,7 +480,7 @@ pub fn ship_modes(
     let read_all = || read::<HashMap<String, ShipModesEntry>>(Some(&path.to_path_buf()));
     {
         let _held = held();
-        if let Some(e) = read_all().remove(&key).filter(|e| now().saturating_sub(e.at) < SHIP_MODES_SECS) {
+        if let Some(e) = read_all().remove(&key).filter(|e| e.fresh(now())) {
             return Ok(e.modes);
         }
     }
@@ -436,8 +488,8 @@ pub fn ship_modes(
     let _held = held();
     let mut all = read_all();
     let at = now();
-    all.retain(|_, e| at.saturating_sub(e.at) < SHIP_MODES_SECS);
-    all.insert(key, ShipModesEntry { at, modes: modes.clone() });
+    all.retain(|_, e| e.fresh(at));
+    all.insert(key, ShipModesEntry { counts_checked: true, at, modes: modes.clone() });
     replace(path, serde_json::to_vec(&all)?)?;
     Ok(modes)
 }
@@ -449,6 +501,40 @@ mod tests {
 
     fn player(name: &str) -> RawPlayer {
         RawPlayer { account_id: Some("1".into()), status: Status::Ready, ..RawPlayer::new(name) }
+    }
+
+    #[test]
+    fn ship_modes_refresh_legacy_missing_wins_but_cache_a_confirmed_zero() {
+        let file = std::env::temp_dir().join(format!("radar-modes-upgrade-{}.json", std::process::id()));
+        let key = format!("{}:42:7", Region::Asia.code());
+        let mut modes = crate::fetch::ShipModes { solo: Combat { battles: 4, wins: 0, ..Default::default() }, ..Default::default() };
+        let legacy = serde_json::json!({(key.clone()): {"at":now(), "modes":modes}});
+        std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(cached_ship_modes(&file).is_empty());
+        modes.div2 = Combat { battles: 3, wins: 1, ..Default::default() };
+        let fresh = ship_modes(&file, Region::Asia, "42", "7", || Ok(modes.clone())).unwrap();
+        assert_eq!(fresh, modes);
+        assert_eq!(cached_ship_modes(&file)[&key], modes);
+        assert_eq!(ship_modes(&file, Region::Asia, "42", "7", || panic!("confirmed zero should be cached")).unwrap(), modes);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn ship_modes_lineup_reuses_only_fresh_detail_entries_by_realm_and_ship() {
+        let file = std::env::temp_dir().join(format!("radar-ship-modes-{}.json", std::process::id()));
+        let at = now();
+        let modes = crate::fetch::ShipModes { div2: Combat { battles: 12, wins: 5, ..Default::default() }, ..Default::default() };
+        let map = HashMap::from([
+            ("ru:42:7", ShipModesEntry { counts_checked: true, at, modes: modes.clone() }),
+            ("cn:42:7", ShipModesEntry { counts_checked: true, at: at - SHIP_MODES_SECS, modes: modes.clone() }),
+            ("ru:42:8", ShipModesEntry { counts_checked: true, at: at + 3600, modes: modes.clone() }),
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&map).unwrap()).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let got = cached_ship_modes(&file);
+        assert_eq!(got, HashMap::from([("ru:42:7".to_owned(), modes)]));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_file(file).unwrap();
     }
 
     /// `path` held open with no sharing: nothing can be moved in its place until the handle goes.
@@ -495,6 +581,106 @@ mod tests {
         c.save().unwrap();
         assert!(PlayerCache::load(Some(path)).stats(Region::Asia, "abc", KEEP_SECS, now()).is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ship_base_xp_survives_relay_and_local_hits_and_only_the_current_ship_reaches_research() {
+        let path = std::env::temp_dir().join(format!("potato-ship-xp-{}.json", std::process::id()));
+        let opts = Options::default();
+        let catalog = crate::ships::Catalog::load(None);
+        let combat = Combat { battles: 5, wins: 2, damage: 200_000, ..Default::default() };
+        let mut stats = relay_proto::Stats {
+            ships: [("98".into(), combat), ("99".into(), combat), ("100".into(), combat)].into(),
+            ship_base_xp: [("98".into(), 0), ("99".into(), 5432), ("100".into(), 200_000), ("101".into(), 1)].into(),
+            ..Default::default()
+        };
+        stats.account.pvp.battles = 15;
+        let row = crate::relay::row("Ace", 1, &stats, opts);
+        let inspect = |p: &RawPlayer| {
+            let v = p.research("99", &catalog);
+            assert_eq!(v["ship_status"], "normalized");
+            assert_eq!(v["ship"]["base_xp"], 5432);
+            assert_eq!(v["ship_base_xp_applied"], 5432);
+            assert!(v.get("ship_base_xp").is_none());
+            assert_eq!(p.research("98", &catalog)["ship"]["base_xp"], 0);
+            assert!(p.research("100", &catalog)["ship"]["base_xp"].is_null());
+            assert!(p.research("101", &catalog)["ship_base_xp_applied"].is_null());
+        };
+        inspect(&row);
+        let mut cache = PlayerCache::load(Some(path.clone()));
+        cache.refreshed(Region::Asia, &row, opts, true);
+        cache.save().unwrap();
+        let plan = PlayerCache::load(Some(path.clone())).plan(Region::Asia, &["Ace".into()], opts, KEEP_SECS);
+        assert_eq!(plan.need_stats, [false]);
+        inspect(&plan.players[0]);
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved = &mut file[key(Region::Asia, "Ace")]["player"];
+        assert_eq!(saved["ship_base_xp"], serde_json::json!({"98":0,"99":5432}));
+        saved.as_object_mut().unwrap().remove("ship_base_xp");
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let old = PlayerCache::load(Some(path.clone())).plan(Region::Asia, &["Ace".into()], opts, KEEP_SECS);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(old.need_stats, [false]);
+        assert_eq!(old.players[0].ships["99"], combat);
+        assert!(old.players[0].research("99", &catalog)["ship"]["base_xp"].is_null());
+        stats.account.hidden = true;
+        let hidden = crate::relay::row("Ace", 1, &stats, opts);
+        assert!(serde_json::to_value(hidden).unwrap().get("ship_base_xp").is_none());
+    }
+
+    #[test]
+    fn ship_base_xp_survives_only_an_unchanged_ship_of_the_same_public_account() {
+        let mut stats = relay_proto::Stats::default();
+        let c = Combat { battles: 7, wins: 4, damage: 420_000, ..Default::default() };
+        stats.account.pvp = c;
+        stats.ships.insert("99".into(), c);
+        stats.ship_base_xp.insert("99".into(), 6789);
+        let previous = crate::relay::row("Ace", 1, &stats, Options::default());
+        stats.ship_base_xp.clear();
+        let inspect = |incoming| {
+            let mut p = previous.clone();
+            p.apply(Update::Stats(incoming));
+            p.research("99", &crate::ships::Catalog::load(None))["ship_base_xp_applied"].as_u64()
+        };
+        let fresh = |id, s: &relay_proto::Stats| crate::relay::row("Ace", id, s, Options::default());
+        assert_eq!(inspect(fresh(1, &stats)), Some(6789));
+        assert_eq!(inspect(fresh(2, &stats)), None);
+        stats.ships.get_mut("99").unwrap().damage += 1;
+        assert_eq!(inspect(fresh(1, &stats)), None);
+        stats.ship_base_xp.insert("99".into(), 0);
+        assert_eq!(inspect(fresh(1, &stats)), Some(0));
+        stats.account.hidden = true;
+        assert_eq!(inspect(fresh(1, &stats)), None);
+    }
+
+    #[test]
+    fn ship_base_xp_survives_a_forced_local_refresh_only_for_matching_unexpired_rows() {
+        let opts = Options::default();
+        let region = Region::Asia;
+        let name = "Ace";
+        let mut cache = PlayerCache::load(None);
+        let mut previous = player(name);
+        let c = Combat { battles: 12, wins: 7, ..Default::default() };
+        previous.ships = [("98".into(), c), ("99".into(), c)].into();
+        previous.ship_base_xp = [("98".into(), 13000), ("99".into(), 12000)].into();
+        cache.refreshed(region, &previous, opts, true);
+        let plan = cache.plan(region, &[name.into()], opts, 0);
+        assert!(plan.need_stats[0]);
+        let mut plain = previous.clone();
+        plain.ship_base_xp.clear();
+        plain.ships.get_mut("98").unwrap().wins += 1;
+        cache.store(region, &plan, std::slice::from_ref(&plain), opts, true);
+        let read = |c: &PlayerCache| c.stats(region, name, KEEP_SECS, now()).unwrap().ship_base_xp;
+        assert_eq!(read(&cache), [("99".into(), 12000)].into());
+        cache.refreshed(region, &plain, opts, true);
+        assert_eq!(read(&cache), [("99".into(), 12000)].into());
+        cache.backdate(region, name, KEEP_SECS + 1);
+        cache.refreshed(region, &plain, opts, true);
+        assert!(read(&cache).is_empty());
+        cache.refreshed(region, &previous, opts, true);
+        plain.account_id = Some("2".into());
+        cache.refreshed(region, &plain, opts, true);
+        assert!(read(&cache).is_empty());
     }
 
     #[test]
@@ -583,7 +769,7 @@ mod tests {
         wrong.account_id = Some("2000000002".into());
         wrong.overall.battles = 999;
         cache.store(Region::Asia, &old, &[wrong], opts, true);
-        let roster = |id| crate::live::replay::RosterAccount { human: Some(id), has_bot: false };
+        let roster = |id| crate::live::replay::RosterAccount { human: Some(id), ..Default::default() };
         let ids = HashMap::from([("A".into(), roster(2000000001)), ("B".into(), roster(500000003))]);
         let plan = cache.live_plan(Region::Asia, &arena, opts, &ids);
         assert_eq!(plan.players[1].account_id.as_deref(), Some("500000003"));
@@ -605,7 +791,7 @@ mod tests {
         let waiting = cache.live_plan(Region::Cn, &arena, opts, &HashMap::new());
         assert!(waiting.players.iter().all(|p| p.account_id.is_none() && p.status == Status::Unavailable),
             "a cached namesake cannot block recovery before the CN ids arrive");
-        let roster = |id| crate::live::replay::RosterAccount { human: Some(id), has_bot: false };
+        let roster = |id| crate::live::replay::RosterAccount { human: Some(id), ..Default::default() };
         let ids = HashMap::from([("A".into(), roster(7000000001)), ("B".into(), roster(7000000003))]);
         let plan = cache.roster_plan(Region::Cn, &arena, opts, &ids);
         assert_eq!(plan.need_stats, [true, false]);
@@ -743,11 +929,21 @@ mod tests {
             karma: None,
             recent: None,
             deep: Some(DeepStats { has_pvp: true, pvp_battles: 10, ..Default::default() }),
-            clan: Some(PlayerClan { clan_id: Some(42), tag: Some("TAG".into()), role: Some("private".into()), joined_at: Some(1_700_000_000) }),
+            clan: None,
         });
         c.store(Region::Asia, &plan, &players, full, true);
         let upgraded = c.plan(Region::Asia, &names, full, KEEP_SECS);
         assert_eq!((upgraded.need_stats[0], upgraded.need_extras[0]), (false, false));
+
+        let mut hidden_cache = PlayerCache::load(None);
+        hidden_cache.entries.insert(key(Region::Asia, "Hid"), Entry { at: now(), karma: true, yuyuko: true, full: false, hint: None, player: RawPlayer { status: Status::Hidden, ..player("Hid") } });
+        let hid_plan = hidden_cache.plan(Region::Asia, &["Hid".into()], full, KEEP_SECS);
+        assert_eq!((hid_plan.need_stats[0], hid_plan.need_extras[0]), (false, true));
+        let mut hid_rows = hid_plan.players.clone();
+        hid_rows[0].apply(Update::ExtrasFull { deep_refresh: None, karma: None, recent: None, deep: None, clan: None });
+        hidden_cache.store(Region::Asia, &hid_plan, &hid_rows, full, true);
+        let hid_upgraded = hidden_cache.plan(Region::Asia, &["Hid".into()], full, KEEP_SECS);
+        assert_eq!((hid_upgraded.need_stats[0], hid_upgraded.need_extras[0]), (false, false));
 
         let dir = std::env::temp_dir().join(format!("potato-radar-clan-cache-{}", std::process::id()));
         let path = dir.join("clans.json");
@@ -1135,8 +1331,8 @@ mod tests {
         )
         .unwrap();
         let ids = HashMap::from([
-            ("Sample_901".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_901), has_bot: false }),
-            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(500_000_902), has_bot: false }),
+            ("Sample_901".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_901), ..Default::default() }),
+            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(500_000_902), ..Default::default() }),
         ]);
         let opts = Options::default();
         let plan = cache.roster_plan(Region::Asia, &arena, opts, &ids);
@@ -1159,8 +1355,8 @@ mod tests {
         assert_eq!(hit.players[1].overall.battles, 200);
 
         let same_name_asia = HashMap::from([
-            ("Sample_901".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_901), has_bot: false }),
-            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_099), has_bot: false }),
+            ("Sample_901".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_901), ..Default::default() }),
+            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_099), ..Default::default() }),
         ]);
         let miss = cache.roster_plan(Region::Asia, &arena, opts, &same_name_asia);
         assert_eq!(miss.need_stats, vec![false, true]);

@@ -1,4 +1,4 @@
-//! and no window reads any of it.
+//! The local countdown reads just the equipment and skills through setup.rs without enabling these channels.
 //!
 //! These rows take no sequence number. `Trace::seq` decides when motion and positions are thinned, and the live win
 //! model reads those: a row here must not move that moment. Each carries the number of the older row before it.
@@ -90,10 +90,11 @@ impl Decoder {
 impl Trace {
     /// A ship in view was created, or one of its properties came.
     pub(super) fn ship_signals(&mut self, d: &Decoder, ent: &Entity, id: i64, kind: u32, data: &[u8], clock: u32) {
-        if !self.reads_wg() {
+        let shared = self.reads_wg();
+        if !shared && self.opening.is_none() {
             return;
         }
-        if kind == 5 {
+        if shared && kind == 5 {
             self.signals.as_mut().expect("read above").comes(id, clock);
         }
         let index = data.get(4..8).filter(|_| kind == 7).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize);
@@ -101,7 +102,7 @@ impl Trace {
         if kind != 7 || changed == Some("crewModifiersCompactParams") {
             self.ship_skills(d, ent, id, clock);
         }
-        if kind != 0x23 && d.me().and_then(|p| p.vehicle) != Some(id) {
+        if shared && kind != 0x23 && d.me().and_then(|p| p.vehicle) != Some(id) {
             self.ship_states(d, ent, id, changed.filter(|_| kind == 7), clock);
         }
     }

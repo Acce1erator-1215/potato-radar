@@ -321,7 +321,207 @@ use std::{
 };
 
 mod results;
-pub(crate) use results::blame_evidence;
+pub(crate) use results::{blame_evidence, own_settlement_stats, parse_schema_layout, wg_potential_from_label, wg_potential_from_row, Potential};
+
+fn parse_client_major_minor(v: &Value) -> Option<(u16, u16)> {
+    let raw = v.as_str()?;
+    let mut parts = raw.split(',');
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next()?.parse().ok()?;
+    parts.next()?.parse::<u16>().ok()?;
+    parts.next()?.parse::<u32>().ok()?;
+    parts.next().is_none().then_some((maj, min))
+}
+
+fn account_from_value(v: &Value) -> Option<i64> {
+    v.as_i64().filter(|&n| n > 0).or_else(|| {
+        let s = v.as_str()?;
+        decimal(s).and_then(|u| i64::try_from(u).ok()).filter(|&n| n > 0)
+    })
+}
+
+/// Verifies a saved settlement payload (`research_labels`, `research.labels`, or `research_replay`)
+/// against the battle header (`head`) to reject version, layout, perspective, arena, or team conflicts.
+pub(crate) fn verify_settlement(head: &Value, labels: &Value) -> bool {
+    if !labels["label_issue"].is_null() {
+        return false;
+    }
+    let Some(layout_str) = labels["schema_layout"].as_str().or_else(|| labels["quality"]["schema_layout"].as_str()) else {
+        return false;
+    };
+    let Some((_, maj, min, _)) = parse_schema_layout(layout_str) else {
+        return false;
+    };
+    let Some(players) = labels["results"]["players"].as_array() else {
+        return false;
+    };
+    let result_source = &labels["results"]["result_source"];
+    if !result_source.is_null() && result_source != "commonList" {
+        return false;
+    }
+
+    let head_meta = &head["research"]["battle_meta"];
+    let label_meta = &labels["battle_meta"];
+    for key in ["game_version_xml", "game_version_exe"] {
+        if let Some(lv) = label_meta.get(key).filter(|v| !v.is_null()) {
+            if parse_client_major_minor(lv) != Some((maj, min)) {
+                return false;
+            }
+            if let Some(hv) = head_meta.get(key).filter(|v| !v.is_null()) {
+                if hv != lv {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(hv) = head_meta.get("game_version_xml").filter(|v| !v.is_null()) {
+        if parse_client_major_minor(hv) != Some((maj, min)) {
+            return false;
+        }
+    }
+    for key in ["arena_unique_id", "map_id", "match_group", "local_date_time"] {
+        if let (Some(hv), Some(lv)) = (
+            head_meta.get(key).filter(|v| !v.is_null()),
+            label_meta.get(key).filter(|v| !v.is_null()),
+        ) {
+            if hv != lv {
+                return false;
+            }
+        }
+    }
+    if let Some(mode) = head["battle"]["mode"].as_str().filter(|s| !s.is_empty()) {
+        for key in ["match_group", "settled_mode"] {
+            if let Some(lm) = label_meta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if lm != mode {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let battle = &head["battle"];
+    let mut battle_sides = HashMap::<i64, bool>::new();
+    let mut battle_self = None;
+    let mut battle_self_ambiguous = false;
+    for (side, ally) in [("allies", true), ("enemies", false)] {
+        for p in battle[side]["players"].as_array().into_iter().flatten() {
+            let acc = account_from_value(&p["account_id"]);
+            if p["is_self"] == true {
+                if !ally || battle_self.is_some() || acc.is_none() {
+                    battle_self_ambiguous = true;
+                } else {
+                    battle_self = acc;
+                }
+            }
+            if let Some(id) = acc {
+                if battle_sides.insert(id, ally).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let mut roster_self = None;
+    if let Some(roster) = head["research"]["roster"].as_array().filter(|a| !a.is_empty()) {
+        for row in roster {
+            if row["is_self"] == true {
+                let Some(id) = account_from_value(&row["account_id"]) else { return false };
+                if roster_self.is_some() {
+                    return false;
+                }
+                roster_self = Some(id);
+            }
+        }
+        if let (Some(bs), Some(rs)) = (battle_self, roster_self) {
+            if bs != rs {
+                return false;
+            }
+        }
+    }
+
+    let label_self = if let Some(v) = label_meta.get("perspective_account_id").filter(|v| !v.is_null()) {
+        let Some(id) = account_from_value(v) else { return false };
+        if battle_self_ambiguous {
+            return false;
+        }
+        if let Some(bs) = battle_self {
+            if bs != id {
+                return false;
+            }
+        }
+        if let Some(rs) = roster_self {
+            if rs != id {
+                return false;
+            }
+        }
+        Some(id)
+    } else {
+        None
+    };
+
+    let expected_self = label_self.or(roster_self).or(if battle_self_ambiguous { None } else { battle_self });
+    let mut seen_players = HashSet::new();
+    let mut ally_team = None;
+    let mut enemy_team = None;
+    let mut matched = 0usize;
+    for p in players {
+        let Some(acc) = p["account_id"].as_i64() else { return false };
+        if acc > 0 {
+            seen_players.insert(acc);
+        }
+        if let Some(&is_ally) = battle_sides.get(&acc) {
+            matched += 1;
+            if let Some(team_id) = p["team_id"].as_i64() {
+                if is_ally {
+                    if *ally_team.get_or_insert(team_id) != team_id {
+                        return false;
+                    }
+                } else if *enemy_team.get_or_insert(team_id) != team_id {
+                    return false;
+                }
+            }
+        }
+    }
+    if let (Some(a), Some(e)) = (ally_team, enemy_team) {
+        if a == e {
+            return false;
+        }
+    }
+    if let Some(me) = expected_self {
+        if !players.is_empty() && !seen_players.contains(&me) {
+            return false;
+        }
+    }
+    if !battle_sides.is_empty() && !players.is_empty() && matched == 0 {
+        return false;
+    }
+    true
+}
+
+/// Reads and verifies the saved settlement for a log without a replay on disk.
+/// Priority matches `research::read`: settled tail `research_labels`, then header `research.labels`,
+/// then header `research_replay`. If the settled tail carries `research_labels` that fails
+/// verification or parsing, does not fall back to stale header labels.
+pub(crate) fn kept_settlement(log: &[u8]) -> Option<Value> {
+    let mut lines = log.split(|b| *b == b'\n');
+    let first = lines.next().filter(|l| l.len() <= 16 << 20)?;
+    let head: Value = serde_json::from_slice(first).ok()?;
+    let tail_frame = lines
+        .rev()
+        .find(|l| !l.is_empty())
+        .filter(|l| l.len() <= 3 << 20)
+        .and_then(|l| serde_json::from_slice::<Value>(l).ok())
+        .filter(|f| f["live"]["settled"] == true);
+    let candidate = if let Some(raw_tail) = tail_frame.as_ref().and_then(|f| f.get("research_labels")).filter(|v| !v.is_null()) {
+        let text = raw_tail.as_str().filter(|s| s.len() <= 1 << 20)?;
+        serde_json::from_str::<Value>(text).ok()?
+    } else if let Some(lbl) = head["research"].get("labels").filter(|v| v.is_object()) {
+        lbl.clone()
+    } else {
+        head.get("research_replay").filter(|v| v.is_object())?.clone()
+    };
+    verify_settlement(&head, &candidate).then_some(candidate)
+}
 
 fn decimal(s: &str) -> Option<u64> {
     (!s.starts_with('0') && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?

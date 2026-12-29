@@ -98,6 +98,66 @@ impl Model {
         true
     }
 
+    /// Player details may be opened after sorting the roster. Match the whole identity,
+    /// including the side. The last verified cumulative score and the opening estimate
+    /// survive a connection gap. Only the active engagement needs fresh observations.
+    pub fn combat_entry(&self, b: &Battle, p: &Player) -> Option<(&radar_cli::combat::Player, Option<f64>, bool)> {
+        let j = self.shown_joint()?;
+        let snapshot = j.combat.as_ref()?;
+        if b.mode != "pvp" || b.allies.players.len() != 12 || b.enemies.players.len() != 12
+            || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()?
+            || !snapshot.valid() || j.newest()? != snapshot.second
+            || !snapshot.players.iter().map(|row| row.account as i64).eq(j.seats.iter().copied())
+        {
+            return None;
+        }
+        let fresh = if self.ended {
+            false
+        } else {
+            let age = self.frame.as_ref()?.sec? - f64::from(snapshot.second);
+            if !age.is_finite() || age < 0.0 {
+                return None;
+            }
+            !self.stalled && age <= 5.0
+        };
+        let account = p.account_id.as_deref()?.parse::<u64>().ok()?;
+        let ship = p.ship.id.parse::<u64>().ok()?;
+        let (i, row) = snapshot.players.iter().enumerate().find(|(_, r)| r.account == account && r.ship == ship)?;
+        let team = if row.ally { &b.allies } else { &b.enemies };
+        team.players.iter().any(|member| member.account_id == p.account_id && member.ship.id == p.ship.id)
+            .then(|| (row, snapshot.opening.as_ref().and_then(|v| v[i]), fresh))
+    }
+
+    /// The first prediction may precede the live curve. Its identity is still mandatory.
+    pub fn top_six(&self, b: &Battle, p: &Player) -> Option<f64> {
+        let j = self.joint.as_ref()?;
+        let lineup = j.lineup.as_ref()?;
+        let account = p.account_id.as_deref()?.parse::<u64>().ok()?;
+        if p.is_self || j.viewer? as u64 == account || self.past.is_some() || !j.active || b.mode != "pvp"
+            || b.allies.players.len() != 12 || b.enemies.players.len() != 12
+            || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()?
+            || !lineup.valid()
+        {
+            return None;
+        }
+        // Live frames and joint snapshots are delivered separately. Once combat starts,
+        // wait for the locked estimate even if the first running frame has no timer yet.
+        if !lineup.locked && (self.ended || self.stalled || !self.frame.as_ref().is_some_and(|frame| {
+            matches!(frame.stage, Some(1 | 2)) && frame.sec.is_none()
+        })) {
+            return None;
+        }
+        let view = lineup.current()?;
+        if !view.players.iter().map(|row| row.account as i64).eq(j.seats.iter().copied()) {
+            return None;
+        }
+        let ship = p.ship.id.parse::<u64>().ok()?;
+        let row = view.players.iter().find(|row| row.account == account && row.ship == ship)?;
+        let side = if row.ally { &b.allies } else { &b.enemies };
+        side.players.iter().any(|q| q.account_id == p.account_id && q.ship.id == p.ship.id)
+            .then_some(row.probability)
+    }
+
     /// Random battles alone have more than the win chance.
     pub fn random(&self) -> bool {
         self.battle.as_ref().is_none_or(|b| matches!(b.mode.as_str(), "" | "pvp"))
@@ -127,7 +187,10 @@ impl Model {
 
     /// The battle is over, or was one with no win chance to end (an operation) whose estimates after it have come.
     fn over(&self) -> bool {
-        self.ended || self.past.is_some() || (self.frame.is_none() && self.joint.as_ref().is_some_and(|j| !j.damage_final.is_empty()))
+        self.ended
+            || self.past.is_some()
+            || ((self.frame.is_none() || self.battle.as_ref().is_some_and(Battle::allies_only))
+                && self.joint.as_ref().is_some_and(|j| !j.damage_final.is_empty()))
     }
 
     /// What `p` dealt. The real number first; then an estimate, never below what was seen of him; then what was seen.
@@ -151,8 +214,18 @@ impl Model {
     /// The live estimate for `account`: the backend's strategy where it has one, else D19's, whose 0 says nothing. A
     /// ranked or a clan battle has none.
     pub fn damage_est(&self, account: i64) -> Option<f64> {
+        self.damage_est_inner(account, false)
+    }
+
+    /// Live estimate even after `ended` flips, so `goal_progress` keeps the last complete live division total when
+    /// settlement lacks `settled_credit`.
+    pub fn live_damage_est(&self, account: i64) -> Option<f64> {
+        self.damage_est_inner(account, true)
+    }
+
+    fn damage_est_inner(&self, account: i64, allow_over: bool) -> Option<f64> {
         let mode = self.battle.as_ref().map_or("", |b| b.mode.as_str());
-        if self.over() || self.stalled || account == 0 || matches!(mode, "ranked" | "clan") {
+        if (!allow_over && self.over()) || self.stalled || account == 0 || matches!(mode, "ranked" | "clan") {
             return None;
         }
         let j = self.joint.as_ref()?;
@@ -359,5 +432,17 @@ mod tests {
         m.battle.as_mut().unwrap().mode = "pvp".into();
         m.joint.as_mut().unwrap().damage_final = vec![DamageFinal { decided_guarded: None, ..row(&a) }, DamageFinal { pvp_final: None, decided_guarded: None, ..row(&e) }];
         assert_eq!(both(&m), [Dealt::After(3e4), Dealt::Unknown]);
+    }
+
+    #[test]
+    fn early_exit_operation_uses_damage_final_even_with_frame_and_stalled() {
+        let (mut m, a, e) = two();
+        m.battle.as_mut().unwrap().mode = "pve".into();
+        m.stalled = true;
+        assert!(m.frame.is_some() && !m.ended);
+        let row = |p: &Player| DamageFinal { account: id(p), final3: Some(18_000.0), decided_guarded: Some(25_000.0), pvp_final: Some(30_000.0) };
+        m.take_joint(JointDisplay { damage_final: vec![row(&a), row(&e)], ..joint(240, None) });
+        assert_eq!(m.dealt(&a, &saw(&a, 4_000.0)), Dealt::After(18_000.0));
+        assert_eq!(m.dealt(&e, &saw(&e, 0.0)), Dealt::Unknown);
     }
 }

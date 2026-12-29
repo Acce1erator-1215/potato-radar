@@ -945,9 +945,9 @@ pub(crate) mod tests {
         .unwrap();
         let got = super::super::replay::accounts_for(defs, &stream, &parsed.vehicles);
         assert_eq!(got.len(), 3);
-        assert_eq!(got.get("me"), Some(&super::super::replay::RosterAccount { human: Some(500_000_001), has_bot: false }));
-        assert_eq!(got.get("ally"), Some(&super::super::replay::RosterAccount { human: Some(500_000_002), has_bot: false }));
-        assert_eq!(got.get("foe"), Some(&super::super::replay::RosterAccount { human: Some(500_000_003), has_bot: false }));
+        assert_eq!(got.get("me"), Some(&super::super::replay::RosterAccount { human: Some(500_000_001), name: Some("me".into()), ..Default::default() }));
+        assert_eq!(got.get("ally"), Some(&super::super::replay::RosterAccount { human: Some(500_000_002), name: Some("ally".into()), ..Default::default() }));
+        assert_eq!(got.get("foe"), Some(&super::super::replay::RosterAccount { human: Some(500_000_003), name: Some("foe".into()), ..Default::default() }));
     }
 
     #[test]

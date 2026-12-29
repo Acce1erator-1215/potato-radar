@@ -1,19 +1,12 @@
 //! What the services answer, read into the types of `fetch`.
 // moved to relay-proto, which the client, a verifier and the server all read vortex with
-pub use relay_proto::vortex::{is_hidden, karma_of, parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan, parse_vortex_ships};
-use super::{Combat, PlayerClan, Recent, RecentMode, RecentWindow, ShipModes};
+pub use relay_proto::vortex::{is_hidden, karma_of, parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan};
+#[cfg(test)]
+use relay_proto::vortex::parse_vortex_ships;
+use super::{Combat, Recent, RecentMode, RecentWindow, ShipModes};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
-
-fn joined_at(v: &Value) -> Option<i64> {
-    v["joined_at"].as_i64().or_else(|| v["joined_at"].as_str().and_then(parse_iso_unix))
-}
-
-/// WG `clans/accountinfo/` `data[id]`.
-pub fn parse_wg_clan_account(v: &Value) -> PlayerClan {
-    PlayerClan { clan_id: v["clan_id"].as_i64(), tag: None, role: v["role"].as_str().map(str::to_owned), joined_at: joined_at(v) }
-}
 
 /// WG `ships/stats` `data[id]` array -> per-ship combat stats.
 pub fn parse_wg_ships(v: &Value) -> HashMap<String, Combat> {
@@ -101,6 +94,17 @@ pub(super) fn parse_recent(v: &Value) -> Option<Recent> {
     })
 }
 
+#[test]
+fn ship_modes_do_not_turn_missing_wins_into_losses() {
+    let v = serde_json::json!({"data":{"1":{"statistics":{"7":{
+        "pvp_solo":{"battles":4},
+        "pvp_div2":{"battles":7,"wins":0},
+        "pvp_div3":{"battles":5,"wins":6}
+    }}}}});
+    let modes = parse_vortex_ship_modes(&v, "1", "7").unwrap();
+    assert_eq!((modes.solo.battles, modes.div2.battles, modes.div3.battles), (0, 7, 0));
+}
+
 /// Parses Vortex `/{id}/ships/{ship_id}/` or `/{id}/ships/` summary for one ship's division & ranked totals.
 pub(super) fn parse_vortex_ship_modes(v: &Value, id: &str, ship_id: &str) -> Option<ShipModes> {
     if v["status"].as_str() == Some("error") {
@@ -119,10 +123,14 @@ pub(super) fn parse_vortex_ship_modes(v: &Value, id: &str, ship_id: &str) -> Opt
         return None;
     }
     let rank = parse_combat(&ship["rank_solo"]);
+    // parse_combat normally fills absent counters with zero. A missing win count is not a 0% win rate.
+    let mode = |name: &str| {
+        if ship[name]["wins"].as_u64().is_some() { parse_combat(&ship[name]) } else { Combat::default() }
+    };
     Some(ShipModes {
-        solo: parse_combat(&ship["pvp_solo"]),
-        div2: parse_combat(&ship["pvp_div2"]),
-        div3: parse_combat(&ship["pvp_div3"]),
+        solo: mode("pvp_solo"),
+        div2: mode("pvp_div2"),
+        div3: mode("pvp_div3"),
         rank: (rank.battles > 0).then_some(rank),
     })
 }
@@ -200,6 +208,36 @@ mod tests {
                 assert_eq!(hit["ship"][key], raw["ship"][key]);
             }
             assert_eq!(plan.players[0].research("100", &catalog)["ship_status"], "no_record");
+        }
+    }
+
+    #[test]
+    fn ship_base_xp_kept_across_wg_does_not_claim_wg_supplied_it() {
+        use crate::fetch::evidence::ShipEvidence;
+        use serde_json::json;
+        let pvp = json!({"battles":8,"wins":3,"survived_battles":1,"damage_dealt":250000,"frags":5,"xp":12000});
+        let catalog = crate::ships::Catalog::load(None);
+        let mut player = RawPlayer {
+            account_id: Some("7".into()), status: Status::Ready,
+            ships: [("99".into(), parse_combat(&pvp))].into(),
+            ..RawPlayer::new("Ace")
+        };
+        let mut fresh = player.clone();
+        player.ship_base_xp.insert("99".into(), 8300);
+        fresh.evidence.ship_id = Some(99);
+        fresh.evidence.account(&json!({"statistics":{"pvp":pvp}}), "wg", Some(1700005000));
+        fresh.evidence.ships(ShipEvidence::read(Some(&json!({"pvp":pvp})), Some(1700005000), true));
+        player.apply(crate::fetch::Update::Stats(fresh));
+        let raw = player.research("99", &catalog);
+        let mut cache = crate::cache::PlayerCache::load(None);
+        let region = crate::game::Region::Asia;
+        cache.refreshed(region, &player, Options::default(), true);
+        let hit = cache.plan(region, &["Ace".into()], Options::default(), u64::MAX).players[0].research("99", &catalog);
+        assert_eq!(raw["ship"]["xp"], 12000);
+        for v in [raw, hit] {
+            assert!(v["ship"]["base_xp"].is_null());
+            assert_ne!(v["ship"]["missing_mask"].as_u64().unwrap() & (1 << 6), 0);
+            assert_eq!(v["ship_base_xp_applied"], 8300);
         }
     }
 

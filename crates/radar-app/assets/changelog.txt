@@ -3,6 +3,96 @@
 # 下面缩进两格写 tw / en / ja 三种译文。冒号前是粗体；**加粗**，==标类别色==。
 # 「  - 」开一个子项，译文缩进四格；「  img 名字.png」配图（放 assets/news，哈希由 notes 填上），
 # 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，繁中没有就用简中的，英日没有就不显示。图名不跨版本重用。
+## 0.1.19 2026-12-28
+新功能 **深色模式**：点顶栏的月亮切到深色，点太阳切回浅色，下次打开保留选择。小窗仍用原来的半透明配色（感谢 Tsurumi2778）
+  tw **深色模式**：點頂列的月亮切換為深色，點太陽切回淺色，下次開啟時保留選擇。小視窗仍使用原本的半透明配色（感謝 Tsurumi2778）
+  en **Dark mode** — Click the moon in the top bar to go dark and the sun to switch back. Your choice is remembered, and Mini keeps its translucent colors. Thanks to Tsurumi2778.
+  ja **ダークモード**　上部の月のアイコンでダークモード、太陽のアイコンでライトモードに切り替えます。選択は次回起動時も保持されます。簡易表示の半透明の配色はそのままです（Tsurumi2778 さんに感謝）。
+  img dark-mode.png f8aeec3e6b127229baca045697907809645cf952dd42336d8c20f83e413a593a
+  img-tw dark-mode-tw.png cc06f744b620c00961b9a0f3621a9847547d49d8f4eefdcb36a02432937cb377
+  img-en dark-mode-en.png 5ee55e6dd313982d477d198f2d70c64faeba4a7b3c061926717e1f94372d472e
+  img-ja dark-mode-ja.png 0dfbe7c1d4c0ce7fae15d837fc56b77d20ea8a88a40cc4e3e607e6c6315b8d81
+新功能 **六枚新勋章**：WG 随机战新增五枚支援勋章「幕后功臣」「驱逐照妖镜」「驱逐质检员」「圈地仙人」「读条粉碎机」。另有「划船仙人」，发给全场航程最长、至少 70 公里但裸经验偏低的玩家
+  tw **六枚新勳章**：WG 隨機戰新增五枚支援勳章「幕後功臣」「驅逐照妖鏡」「驅逐質檢員」「圈地仙人」「讀條粉碎機」。另有「划船仙人」，頒給全場航程最長、至少 70 公里但基本經驗偏低的玩家
+  en **New medals** — Six new post-battle medals have been added. Medals appear only when the app is set to Chinese.
+  ja **中国語表示向けの勲章**　WG 版ランダム戦に勲章を 6 種追加しました。勲章は中国語表示専用のため、日本語表示には出ません。
+  img new-medals.png 1dbed4aa5fabda356669042fef0ef095e15ad44a795cd85faae358ed2695c1a5
+新功能 **胜率贡献列**：阵容每行最外侧显示这名玩家对所属队伍胜率的影响，按五五开对局与同船平均水平玩家比较，单位为百分点，按八档上色
+  tw **勝率貢獻欄**：陣容每列最外側顯示這名玩家對所屬隊伍勝率的影響，按五五波對局與同艦平均水準的玩家比較，單位為百分點，依八檔上色
+  en **WR Impact column** — The outer edge of each Roster row shows how much that player shifts the team win chance against an average player in the same ship at even odds, in percentage points and eight color grades.
+  ja **勝率寄与の列**　編成の各行の外側に、そのプレイヤーが所属チームの勝率に与える影響を表示します。五分五分の状況に換算して同じ艦の平均的なプレイヤーと比べた値で、単位はパーセントポイント、色は 8 段階です。
+新功能 **逐人评分**：12 对 12 随机战中点开一名玩家，可查看整体实力、本局累计表现和当前交火。「开局替补差」显示与换成同等级、同舰种平均水平的玩家相比，所属队伍的开局胜率相差多少。莱服仅有整体实力。WG 亚、美、欧服 15.11 版本在倒计时阶段还会估计其他玩家进入所属队伍裸经验前六的概率
+  tw **逐人評分**：12 對 12 隨機戰中點開一名玩家，可查看整體實力、本局累計表現和目前交火。「開局替補差」顯示與換成同等級、同艦種平均水準的玩家相比，所屬隊伍的開局勝率相差多少。萊服僅有整體實力。WG 亞、美、歐服 15.11 版本在倒數計時階段還會估計其他玩家進入所屬隊伍基本經驗前六的機率
+  en **Player ratings** — In 12v12 Random Battles, click a player to see Strength, Battle so far and This fight. Opening Δ compares the opening win chance of their team with an average player of the same tier and class in their place. Lesta has Strength only. On version 15.11, WG Asia, NA and EU also estimate the Top 6 odds of other players by base XP during the countdown.
+  ja **個人評価**　12 対 12 のランダム戦でプレイヤーを開くと、総合力・戦闘累計・現在の交戦を確認できます。「開幕時の差」は、同 Tier・同艦種の平均的なプレイヤーに替えた場合と比べた、所属チームの開幕勝率の差です。Lesta 版は総合力のみです。WG 版の Asia・NA・EU サーバーのバージョン 15.11 では、カウントダウン中に、ほかのプレイヤーが基本EXPで所属チームの上位 6 人に入る推定確率も表示します。
+新功能 **一键复盘**：对局结束后，或从战绩、历史打开一局时，点左栏「▶ 逐秒复盘本局」，即可拖动时间轴查看胜率和拐点。原录像已不在时，按当时的记录回放。剧情和人机对战除外
+  tw **一鍵復盤**：對局結束後，或從戰績、歷史開啟一局時，點左欄「▶ 逐秒復盤本場」，即可拖動時間軸查看勝率和轉折點。原重播檔已不在時，按當時的記錄回放。劇情和人機對戰除外
+  en **One-click replay** — After a battle, or when you open one from Recent or History, click ▶ Replay This Battle in the left column to scrub through its win chance and swings. If the replay file is gone, the saved log is used. Not available for Operations or Co-op.
+  ja **ワンクリック再生**　戦闘の終了後、または戦績や戦歴から対戦を開いたときに、左欄の「▶ この戦闘を再生」を押すと、時間軸を動かして勝率と転換点を確認できます。元のリプレイがない場合は、当時の記録で再生します。作戦と Co-op 戦は対象外です。
+改进 **随机战开局提示**：硬茬之外新增「留意」名单，包含少场强手、转生或疑似转生、高分候补，并显示本船突出战绩或入选依据。两份名单合计，大窗最多 4 人，小窗最多 2 人并注明其余留意人数。敌方玩家本船 5 至 19 场且伤害明显偏高或偏低时，标注「本船输出高」「本船输出低」（莱服除外）
+  tw **隨機戰開局提示**：硬茬之外新增「留意」名單，包含場次少的強手、轉生或疑似轉生、高分候補，並顯示本艦突出戰績或入選依據。兩份名單合計，大視窗最多 4 人，小視窗最多 2 人並註明其餘留意人數。敵方玩家本艦 5 至 19 場且傷害明顯偏高或偏低時，標示「本船輸出高」「本船輸出低」（萊服除外）
+  en **Threats and Watch** — At the start of Random Battles, a new Watch list joins Threats with strong players with few battles, confirmed or possible rerolls and high-rated reserves, showing standout ship stats or why they are listed. The main window shows up to four names across both lists; Mini shows two and counts the rest of Watch. Enemies with 5–19 battles in their ship are marked High ship damage or Low ship damage when their figure stands out (not on Lesta).
+  ja **ランダム戦の開幕の注意表示**　「強敵」に加えて「要注意」リストを追加しました。戦闘数の少ない実力者、転生または転生の疑いがあるプレイヤー、高スコアの候補を選び、この艦の目立つ戦績か選んだ理由を示します。2 つのリストの合計は、メイン画面で 4 人まで、簡易表示で 2 人までで、簡易表示には残りの要注意の人数も示します。その艦での戦闘数が 5～19 の敵は、与ダメージが目立って高いか低い場合に「本艦の与ダメージ高め」「本艦の与ダメージ低め」と表示します（Lesta 版を除く）。
+改进 **随机战实力分**：名牌底色、实力分和「大佬」「神佬」标签改用新的评分规则。账号随机战不足 20 场时标注「样本少」，名牌不显示底色和实力分
+  tw **隨機戰實力分**：名字底色、實力分和「紫表」「頂尖紫表」標籤改用新的評分規則。帳號隨機戰不足 20 場時標示「樣本少」，名字不顯示底色和實力分
+  en **Random Strength ratings** — Name tints, Strength scores and the Unicum and Super Unicum tags use new rating rules. Accounts with fewer than 20 Random Battles are marked Few games, with no tint or Strength score on the name plate.
+  ja **ランダム戦の実力スコア**　名前の背景色、実力スコア、「ユニカム」「スパユニ」タグを新しい評価基準に変更しました。アカウントのランダム戦が 20 戦未満の場合は「少数戦」と表示し、背景色と実力スコアは表示しません。
+改进 **低胜率原因**：WG 12 对 12 随机战的实时胜率低于 30% 时，左栏列出拉低胜率最多的至多两项和对应的对局时间。需开启「胜率解读」（默认开启）
+  tw **低勝率原因**：WG 12 對 12 隨機戰的即時勝率低於 30% 時，左欄列出拉低勝率最多的至多兩項和對應的對局時間。需開啟「勝率解讀」（預設開啟）
+  en **Low win chance** — Below 30% in WG 12v12 Random Battles, the left column lists up to two factors lowering your win chance the most, with the battle time they refer to. Requires WR Breakdown (on by default).
+  ja **劣勢の理由**　WG 版の 12 対 12 ランダム戦でリアルタイム勝率が 30% を下回ると、勝率を下げている要因を大きい順に最大 2 つ、その時点の試合時間とともに左欄に表示します。「勝率の内訳」をオンにする必要があります（初期設定はオン）。
+改进 **赛后总评**：一句话写明胜负、是否逆转，并从经验名次、侦察、击沉、占点和伤害等事实中列出至多三项。「抗伤仙人」更名为「身法仙人」，与「描边大师」「暴毙仙人」一同调整评选门槛
+  tw **戰後總評**：用一句話寫明勝負、是否逆轉，並從經驗名次、偵察、擊沉、佔點和傷害等事實中列出至多三項。「抗傷仙人」改名為「身法仙人」，與「描邊大師」「暴斃仙人」一併調整評選門檻
+  en **Battle summary** — One sentence after battle gives the result and any comeback, plus up to three facts such as your base XP rank, spotting, kills, caps or damage.
+  ja **戦闘後の総評**　勝敗と逆転の有無に加え、経験値の順位、観測、撃沈、占領、ダメージなどから最大 3 項目を一文にまとめます。
+改进 **支援贡献**：WG 随机战中对驱逐的伤害、侦察、占点或断占突出时，赛后单列「战术贡献突出」和具体数据。伤害或经验名次偏低的，评价会改为「支援有功」，过早沉没或被判为战犯的除外
+  tw **支援貢獻**：WG 隨機戰中對驅逐的傷害、偵察、佔領或防守突出時，戰後單獨列出「戰術貢獻突出」和具體數據。傷害或經驗名次偏低的，評價改為「支援有功」，過早沉沒或被判為戰犯的除外
+  en **Support play** — In WG Random Battles, strong damage to destroyers, spotting, capping or cap defense now gets a Tactical contribution line with the figures. With low damage or a low XP rank, the verdict becomes Key Support. Early sinkings and Throwers are excluded.
+  ja **支援の評価**　WG 版のランダム戦で駆逐艦への与ダメ、観測、占領、拠点の防衛が目立つ場合は、戦闘後に「戦術面での貢献」としてその数値を示します。与ダメや経験値の順位が低いときは「支援で貢献」と評価します。早期に撃沈された場合と、戦犯と判定された場合は除きます。
+新功能 **剧情和人机对战**：只显示我方阵容、战绩和本局伤害，不再显示实时胜率与分房优劣
+  tw **劇情和人機對戰**：只顯示我方陣容、戰績和本局傷害，不再顯示即時勝率與分房優劣
+  en **Operations and Co-op** — Only the roster, records and battle damage of your team are shown, with no live win chance or MM Balance.
+  ja **作戦と Co-op 戦**　味方の編成・戦績と今戦のダメージだけを表示し、リアルタイム勝率とマッチ運は表示しません。
+改进 **阵容预设**：「界面设置」新增「账号优先」「单船优先」两套预设。新安装默认账号优先，升级后保留原有排列
+  tw **陣容預設**：「介面設定」新增「帳號優先」「單艦優先」兩套預設。新安裝預設為帳號優先，升級後保留原有排列
+  en **Roster presets** — Display settings adds Account first and Ship first. New installs default to Account first; upgrades keep your current layout.
+  ja **編成のプリセット**　「表示設定」に「アカウント優先」「艦艇優先」の 2 つのプリセットを追加しました。新規インストールではアカウント優先が初期設定で、アップデートした場合は今の並びを保ちます。
+新功能 **导入范围**：导入录像可选近 7、30、90 天，随机战和排位战都会补算，默认仍为 30 天
+  tw **匯入範圍**：匯入重播可選擇近 7、30、90 天，隨機戰和排名戰都會補算，預設仍為 30 天
+  en **Import period** — Import replays from the last 7, 30 or 90 days, with win chances filled in for both Random and Ranked Battles. The default is still 30.
+  ja **取り込みの対象期間**　「リプレイ取込」で直近 7・30・90 日を選べます。ランダム戦とランク戦の両方を再計算します。初期設定は 30 日のままです。
+修复 **双基地占领**：双基地随机战中，一方基地即将被占满时，改按双方占领进度计算胜率，减少占满前仍判错胜方的情况。三点、四点图的计算不变
+  tw **雙基地佔領**：雙基地隨機戰中，一方基地即將被佔滿時，改依雙方佔領進度計算勝率，減少佔滿前仍判錯勝方的情況。三點、四點地圖的計算不變
+  en **Two-base capture** — In two-base Random Battles, when a base is about to be captured, win chance now follows the capture progress of both teams, reducing wrong calls before the cap completes. Three- and four-zone maps are unchanged.
+  ja **2 拠点の占領**　2 拠点のランダム戦で片方の拠点の占領が完了しそうな場合は、両軍の占領の進み具合から勝率を計算し、完了前に勝つ側を取り違える場面を減らしました。3 拠点・4 拠点のマップの計算は変わりません。
+修复 **小窗双击**：双击未锁定的小窗不再呼出大窗，避免开火时大窗弹出盖住游戏（感谢 Chai-maomao）
+  tw **小視窗雙擊**：雙擊未鎖定的小視窗不再呼出大視窗，避免開火時大視窗蓋住遊戲（感謝 Chai-maomao）
+  en **Mini double-click** — Double-clicking an unlocked Mini no longer brings up the main window, which could cover the game while you were firing. Thanks to Chai-maomao.
+  ja **簡易表示のダブルクリック**　ロックしていない簡易表示をダブルクリックしても、メイン画面は開かなくなりました。射撃中の誤操作でゲームが隠れるのを防ぎます（Chai-maomao さんに感謝）。
+修复 **提前关闭游戏的对局**：再次登录收到战报后，补上本人的胜负、伤害和击沉，标注「对局破损」，不计入战绩统计（目前仅在 WG 服验证）。同一局不再在历史中出现两条
+  tw **提前關閉遊戲的對局**：再次登入收到戰報後，補上本人的勝負、傷害和擊沉，標示「對局破損」，不計入戰績統計（目前僅在 WG 服驗證）。同一局不再於歷史中出現兩筆
+  en **Closing the game early** — When results arrive at your next login, your result, damage and kills are filled in and the battle is marked Incomplete. It is not counted in statistics (verified on WG servers only) and no longer appears twice in History.
+  ja **途中でゲームを閉じた対戦**　再ログインして戦闘結果を受信すると、自分の勝敗・与ダメ・撃沈を補い、「記録不完全」と表示します。戦績の集計には含めません（現時点で確認済みなのは WG 版サーバーのみ）。同じ対戦が戦歴に 2 件表示されないようにしました。
+修复 **伤害目标进度**：结算后按最终的侦察和潜在伤害计算。莱服 26.12 版本读反这两项数据、导致进度不准的问题也已修正
+  tw **傷害目標進度**：結算後依最終的偵察和潛在傷害計算。萊服 26.12 版本讀反這兩項資料、導致進度不準的問題也已修正
+  en **Damage goal progress** — After battle, progress uses final spotting and potential damage. Also fixed inaccurate progress on Lesta 26.12, where the two were swapped.
+  ja **ダメージ目標の達成率**　結果の確定後は、最終の観測ダメージと潜在ダメージで計算します。Lesta 版のバージョン 26.12 でこの 2 つが入れ替わり、達成率がずれていた不具合も修正しました。
+修复 **界面设置**：保存期间继续修改不再误报已保存，撤回改动后不再提示未保存，小窗选满七项时也能拖到末尾（感谢 Tsurumi2778）
+  tw **介面設定**：儲存期間繼續修改不再誤報已儲存，撤回改動後不再提示未儲存，小視窗選滿七項時也能拖到末尾（感謝 Tsurumi2778）
+  en **Display settings** — Edits made during a save are no longer reported as saved, undone edits no longer count as unsaved, and a full seven-row Mini list can be dragged to the end. Thanks to Tsurumi2778.
+  ja **表示設定**　保存中に変更を続けても「保存しました」と誤表示せず、変更を元に戻せば未保存の表示も消えます。簡易表示の項目が 7 つあるときも末尾へドラッグできます（Tsurumi2778 さんに感謝）。
+修复 **备份导出**：读取数据目录失败时停止导出，不再用不完整的文件覆盖已有备份（感谢 Tsurumi2778）
+  tw **備份匯出**：讀取資料目錄失敗時停止匯出，不再用不完整的檔案覆蓋既有備份（感謝 Tsurumi2778）
+  en **Backup export** — Export now stops if the data folder cannot be read, so an incomplete file no longer overwrites a good backup. Thanks to Tsurumi2778.
+  ja **バックアップの書き出し**　データフォルダーの読み込みに失敗した場合は書き出しを中止し、不完全なファイルで既存のバックアップを上書きしないようにしました（Tsurumi2778 さんに感謝）。
+修复 **其他**：修复了一些小问题
+  tw **其他**：修正了一些小問題
+  en **Other fixes** — Several minor issues have been fixed.
+  ja **その他**　いくつかの細かな不具合を修正しました。
+注意 **个人修正**：更新后会用本机仍保留的录像自动重新学习，无需操作。完成前部分胜率可能略有变化
+  tw **個人修正**：更新後會用本機仍保留的重播自動重新學習，無需操作。完成前部分勝率可能略有變化
+  en **Personal Adj.** — After updating, it relearns automatically from the replays still on your PC. No action is needed; some win chances may differ slightly until it finishes.
+  ja **個人補正**　アップデート後、PC に残っているリプレイから自動で学習し直します。操作は不要です。完了するまで一部の勝率が少し変わることがあります。
 ## 0.1.18 2026-12-26
 新功能 **两项新成就**：WG 随机战和排位战新增「以下克上」和「白当班长」
   tw **兩項新成就**：WG 隨機戰與排名戰新增「以下克上」與「白當班長」

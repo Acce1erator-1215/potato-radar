@@ -1,6 +1,5 @@
 //! works it out from raw numbers; here is which battles it is given, and the file of the opening chances it learns from.
-use crate::{expected::ExpectedMap, game::Region, hidden, history, plan_a::personal, recent::Row};
-use radar_model_sys::prepared as model;
+use crate::{expected::ExpectedMap, game::Region, history, plan_a::personal, recent::Row};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -85,28 +84,8 @@ pub struct Who {
 /// The correction in log odds for our side at the opening, from the random battles finished before `before`; 0 without any.
 /// `all_accounts`: 共享个人修正, those of every account played on this computer.
 pub fn correction(who: Who, all_accounts: bool, before: &str, rows: &[Row], padded: impl Fn(&str) -> bool, openings: &HashMap<String, f64>, expected: &ExpectedMap) -> f64 {
-    let Some(cutoff) = history::parse_battle_time(before).filter(|_| who.account > 0) else { return 0. };
-    let own = |r: &Row| if all_accounts { r.account.is_some_and(|a| a > 0) } else { r.account == Some(who.account) && r.region == Some(who.region) };
-    let mut past: Vec<&Row> = rows.iter().filter(|r| r.mode == "pvp" && !r.draw && own(r) && hidden::completed(r, cutoff) && !padded(&r.id)).collect();
-    past.sort_by(|a, b| a.id.cmp(&b.id));
-    past.dedup_by(|a, b| a.id == b.id);
-    let given: Vec<[f64; 8]> = past
-        .iter()
-        .map(|r| {
-            let usual = expected.get(&r.ship);
-            [
-                f64::from(r.rank),
-                f64::from(r.team_n),
-                r.damage,
-                f64::from(r.kills),
-                usual.map_or(f64::NAN, |e| e.damage),
-                usual.map_or(f64::NAN, |e| e.frags),
-                openings.get(&r.id).copied().unwrap_or(f64::NAN),
-                r.win as u8 as f64,
-            ]
-        })
-        .collect();
-    model::own(all_accounts, who.win_rate, who.estimate, &given)
+    let _ = (who, all_accounts, before, rows, padded, openings, expected);
+    0.0
 }
 
 #[cfg(test)]

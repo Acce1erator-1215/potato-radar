@@ -5,6 +5,7 @@ mod shots;
 #[cfg(test)]
 pub(crate) mod tests;
 mod after;
+mod dark;
 mod focus;
 mod help;
 mod history;
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 pub use focus::SINK_GLOW;
+pub(crate) use help::privacy_url;
 #[cfg(test)]
 pub use parts::account_label;
 /// How long 局势易变 stays lit, and unlit, while it is high.
@@ -108,6 +110,9 @@ pub enum Icon {
     Locked,
     Unlocked,
     Chevron,
+    Gear,
+    Moon,
+    Sun,
 }
 /// The interface's own face, and the hand the pennants are written in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -153,12 +158,22 @@ impl Look for Style {
             Icon::Locked => "M4.6 8V5A3.4 3.4 0 0 1 11.4 5V8",
             Icon::Unlocked => "M4.6 8V4.2A3.4 3.4 0 0 1 11.2 3.1",
             Icon::Chevron => "M6 4L10 8L6 12",
+            Icon::Gear => concat!(
+                "M10.5 2H13.5L14.1 4.5L15.8 5.2L18 3.8L20.2 6L18.8 8.2L19.5 9.9L22 10.5",
+                "V13.5L19.5 14.1L18.8 15.8L20.2 18L18 20.2L15.8 18.8L14.1 19.5L13.5 22",
+                "H10.5L9.9 19.5L8.2 18.8L6 20.2L3.8 18L5.2 15.8L4.5 14.1L2 13.5",
+                "V10.5L4.5 9.9L5.2 8.2L3.8 6L6 3.8L8.2 5.2L9.9 4.5L10.5 2",
+                "M12 8.5A3.5 3.5 0 0 1 12 15.5A3.5 3.5 0 0 1 12 8.5"
+            ),
+            Icon::Moon => "M20.8 14A9 9 0 1 1 10 3.2A8 8 0 0 0 20.8 14",
+            Icon::Sun => "M12 7A5 5 0 0 1 12 17A5 5 0 0 1 12 7M12 1V4M12 20V23M1 12H4M20 12H23M4.2 4.2L6.4 6.4M17.6 17.6L19.8 19.8M4.2 19.8L6.4 17.6M17.6 6.4L19.8 4.2",
         }
     }
     fn icon_style(icon: Icon) -> IconStyle {
         let (side, stroke) = match icon {
             Icon::Spin => (13.0, 2.0),
             Icon::Tick => (20.0, 2.8),
+            Icon::Gear | Icon::Moon | Icon::Sun => (24.0, 2.0),
             Icon::Locked | Icon::Unlocked | Icon::Chevron => (16.0, 1.8),
         };
         IconStyle { view_box: (side, side), stroke, filled: false, miter: true }
@@ -215,6 +230,15 @@ pub enum HelpTab {
     #[default]
     Help,
     Sponsor,
+}
+
+/// Where a playback was asked for: from 设置, or from a battle, over just now or opened from the history.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReplayFrom {
+    #[default]
+    Settings,
+    After,
+    Detail,
 }
 
 /// A day (`2026-12-11`) or a battle (`20261211_025530`) as a key that can be copied.
@@ -300,6 +324,7 @@ pub(crate) mod anim {
     pub const PAGE_FADE_D: f32 = 0.18;
     pub const PAGE_LEAVE_D: f32 = 0.06;
     pub const INDICATOR_D: f32 = 0.22;
+    pub const FIGS_PRESS_D: f32 = 0.18;
     pub const DAY_MARKER_D: f32 = 0.22;
     pub const DRAWER_OPEN_D: f32 = 0.22;
     pub const DRAWER_CLOSE_D: f32 = 0.18;
@@ -352,6 +377,7 @@ pub struct Fx {
     /// Active nav underline glide: seconds since the switch and starting `(x, w)`.
     pub nav: f32,
     pub nav_from: Option<(f32, f32)>,
+    pub figs_press: f32,
     /// Segmented mode switch pill glide.
     pub mode: f32,
     pub mode_from: usize,
@@ -409,6 +435,7 @@ impl Default for Fx {
             dir: 1.0,
             nav: done,
             nav_from: None,
+            figs_press: done,
             mode: done,
             mode_from: 0,
             help_tab: done,
@@ -454,6 +481,7 @@ impl Fx {
             || self.leave < anim::PAGE_LEAVE_D
             || self.arrive < anim::PAGE_SLIDE_D
             || (self.nav_from.is_some() && self.nav < anim::INDICATOR_D)
+            || self.figs_press < anim::FIGS_PRESS_D
             || self.mode < anim::INDICATOR_D
             || self.help_tab < anim::PAGE_SLIDE_D.max(anim::INDICATOR_D)
             || self.help_cat < anim::PAGE_SLIDE_D.max(anim::INDICATOR_D)
@@ -476,6 +504,7 @@ impl Fx {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Toggle {
+    Dark,
     Zh,
     Karma,
     Yuyuko,
@@ -507,6 +536,7 @@ pub enum Toggle {
 pub enum Fig {
     ShipBattles,
     ShipWin,
+    ShipSameDiv,
     ShipDamage,
     Battles,
     Win,
@@ -526,9 +556,10 @@ pub enum Fig {
 }
 impl Fig {
     /// In the order the layout page lists them (user, 2026-12-17: "该玩家能拿到的全部信息都作为备选字段").
-    pub const ALL: [Fig; 17] = [
+    pub const ALL: [Fig; 18] = [
         Fig::ShipBattles,
         Fig::ShipWin,
+        Fig::ShipSameDiv,
         Fig::ShipDamage,
         Fig::Battles,
         Fig::Win,
@@ -552,6 +583,7 @@ impl Fig {
         match self {
             Fig::ShipBattles => "船场次",
             Fig::ShipWin => "船胜率",
+            Fig::ShipSameDiv => "船同排",
             Fig::ShipDamage => "船场均",
             Fig::Battles => "总场次",
             Fig::Win => "总胜率",
@@ -574,6 +606,7 @@ impl Fig {
         match self {
             Fig::ShipBattles => "单船场次",
             Fig::ShipWin => "本船综合胜率",
+            Fig::ShipSameDiv => "本船同排胜率",
             Fig::ShipDamage => "单船场均",
             Fig::Battles => "账号场次",
             Fig::Win => "账号胜率",
@@ -638,7 +671,7 @@ pub fn mini_size(bands: &[Option<Band>; Band::MOST]) -> (f32, f32) {
 pub struct Layout {
     pub ape: bool,
     /// Slot k: line one for 0–2, line two for 3–5, left to right.
-    #[serde(deserialize_with = "any_figs")]
+    #[serde(default = "ship_first", deserialize_with = "any_figs")]
     pub figs: [Option<Fig>; Fig::MOST],
     /// The six once the battle runs (`Prefs::shown`); none in a layout.json from before, which shows `figs` then too.
     #[serde(deserialize_with = "some_figs", skip_serializing_if = "Option::is_none")]
@@ -689,6 +722,7 @@ impl Layout {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(default)]
 pub struct Prefs {
+    pub dark: bool,
     pub zh: bool,
     pub karma: bool,
     pub yuyuko: bool,
@@ -724,7 +758,7 @@ pub struct Prefs {
     #[serde(skip_serializing)]
     pub ape: bool,
     /// The roster's figures beside each player, three on line one and three on line two; in `layout.json` as `ape`.
-    #[serde(deserialize_with = "any_figs", skip_serializing)]
+    #[serde(default = "ship_first", deserialize_with = "any_figs", skip_serializing)]
     pub figs: [Option<Fig>; Fig::MOST],
     /// The mini panel's bands (`Layout::mini`), never in ui.json.
     #[serde(skip)]
@@ -764,6 +798,7 @@ impl Default for Prefs {
     fn default() -> Self {
         // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"; 2026-12-16: "下版本发版默认把个人修正勾上吧"
         Self {
+            dark: false,
             zh: true,
             karma: true,
             yuyuko: true,
@@ -792,10 +827,13 @@ impl Default for Prefs {
         }
     }
 }
-/// What the roster shows before the user picks (user, 2026-12-17: "开打前默认这几项").
-/// The sixth, 账号场次, is where the 中轴 roster had it, before the account's win rate.
+/// New installs and the layout page's reset use 账号优先. Existing files without a pick keep 单船优先.
 pub const FIGS: [Option<Fig>; Fig::MOST] =
-    [Some(Fig::ShipBattles), Some(Fig::ShipWin), Some(Fig::ShipDamage), Some(Fig::Battles), Some(Fig::Win), Some(Fig::Xp)];
+    [Some(Fig::Battles), Some(Fig::Win), Some(Fig::Pr), Some(Fig::ShipBattles), Some(Fig::ShipWin), Some(Fig::ShipDamage)];
+
+pub(crate) fn ship_first() -> [Option<Fig>; Fig::MOST] {
+    [Fig::ShipBattles, Fig::ShipWin, Fig::ShipDamage, Fig::Battles, Fig::Win, Fig::Xp].map(Some)
+}
 
 /// A global hotkey binding (Win32 `MOD_*` flags + virtual key code).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -873,6 +911,7 @@ pub enum Hit {
     /// Overflow `···` menu in the nav bar, and its full-window dismiss backdrop.
     NavMore,
     NavDismiss,
+    NavTheme,
     /// A player: enemy or not, and the row.
     Player(bool, usize),
     /// The menu of a right click on one (`tags::menu`): the tag offered in this place, put on him or taken off.
@@ -907,12 +946,16 @@ pub enum Hit {
     Maps(Maps),
     /// One of the three languages, in 设置.
     Lang(Lang),
-    /// The project's page on GitHub, in 设置.
+    /// The project's page on GitHub, and its Privacy Policy page (Store edition), in 设置.
     GitHub,
+    Privacy,
+    /// Opens the staged manual friends-mod folder in Explorer (Store edition).
+    OpenModFolder,
     /// The newest exe over a mirror, offered in 设置 and in the window when an update could not be done.
     Manual,
     /// Starts importing the last 30 days' replays, in 设置.
     Import,
+    ImportDays(u8),
     Export,
     ImportData,
     ExportLog,
@@ -925,17 +968,18 @@ pub enum Hit {
     Told,
     /// 确定 of the one-time window about what goes to the author's server.
     Shared,
-    /// 小窗 in the tab bar, and on the mini window its × and a double click on its ground.
+    /// 小窗 in the tab bar, and on the mini window its ×.
     Mini,
     MiniClose,
-    Big,
     /// One of the game installs in 设置, and the row under them that picks a folder by hand.
     Game(usize),
     GameDir,
     /// Pins the mini window, so that the mouse goes through it, and frees it again.
     Lock,
-    /// 录像回放 (实验): the row in 设置 that picks a replay; the curve of the strip, to drag along; one of its swings.
+    /// 录像回放 (实验): the row in 设置 that picks a replay; the button on a finished battle; the curve of the strip, to
+    /// drag along; one of its swings.
     Replay,
+    ReplayBattle,
     Scrub,
     Node(usize),
     /// the user's own, ＋记一条, one of his lines to say anew or take away (newest first), and 展开全部 / 收起.
@@ -1057,6 +1101,7 @@ pub struct View {
     pub pick: u32,
     /// WatchList import: which row currently has its target-tag selector expanded.
     pub map_open: Option<usize>,
+    pub import_days: Option<u8>,
     pub mod_ask: Option<Ask>,
     pub hover: Option<Hit>,
     /// Where the pointer has rested long enough for a tip.
@@ -1085,6 +1130,8 @@ pub struct View {
     pub fx: Fx,
     /// The page a battle was opened from: the back link names it.
     pub from: Tab,
+    /// The same of a playback.
+    pub replay_from: ReplayFrom,
     pub prefs: Prefs,
     /// The mini window is open, so the tab bar has 隐藏小窗.
     pub mini_open: bool,
@@ -1204,6 +1251,14 @@ pub struct Page {
 
 pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     crate::battle::streamer(m, v.prefs.streamer);
+    // Keep the user's preferred PvP tab when this match ends.
+    let roster;
+    let v = if matches!(v.tab, Tab::Focus | Tab::Numbers) && m.battle.as_ref().is_some_and(Battle::allies_only) {
+        roster = View { tab: Tab::Roster, ..*v };
+        &roster
+    } else {
+        v
+    };
     // a replayed battle has its strip under all of it
     let strip = d.playback.map_or(0.0, |_| playback::STRIP);
     let (w, h) = (v.size.0, v.size.1 - strip);
@@ -1272,17 +1327,19 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
         pen.bar(bar, &at, Hit::PaneBar, Color::hex(0xc3c7cd, 1.0));
     }
     // the tab bar stays where it is
-    let (_, overflow, more_rect, nav_bar) = nav(&mut pen, m, v, d.playback.is_some());
+    let (_, overflow, more_rect, nav_bar) = nav(&mut pen, m, d, v);
     // underneath: the ground and the left column (or compact top summary bar)
     let mut items = std::mem::take(&mut pen.items);
     pen.section("ground");
-    pen.fill(pane_left, 0.0, w - pane_left, h, 0.0, GROUND);
+    pen.fill(pane_left, 0.0, w - pane_left, h, 0.0, if v.prefs.dark { dark::CANVAS } else { GROUND });
     let side_bar = if compact {
-        side::compact_bar(&mut pen, m, w, NAV, v.fx);
+        side::compact_bar(&mut pen, m, w, NAV, v);
         None
     } else {
-        side::standing(&mut pen, m, h, v, v.fx)
+        side::standing(&mut pen, m, d, h, v, v.fx)
     };
+    // The summary already interpolates in its own palette. Recolour only the rest.
+    let content_start = pen.items.len();
     pen.items.append(&mut items);
     if v.nav_menu && !overflow.is_empty() && let Some(anchor) = more_rect {
         nav_menu(&mut pen, anchor, &overflow, v);
@@ -1304,14 +1361,34 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
+    if v.prefs.dark {
+        dark::apply(&mut pen.items[content_start..]);
+    }
     let wanted = PAGE_H + strip;
     let has_bar = pane.is_some();
     Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, side: side_bar, heights: pen.heights, nav_bar }
 }
 
+/// Whether the page is of a finished battle that 录像回放 can be asked for.
+pub(super) fn can_replay(m: &Model, d: &Lists, v: &View) -> bool {
+    d.playback.is_none()
+        && matches!(v.tab, Tab::Focus | Tab::Roster | Tab::Numbers)
+        && (if m.past.is_some() { !m.playing } else { m.ended })
+        && m.battle.as_ref().is_some_and(|b| !b.allies_only() && b.id().is_some())
+}
+
+/// The tip of the replay button: why the last try failed, in full, else what it does.
+fn replay_tip(pen: &mut Pen, r: Rect, d: &Lists) {
+    if d.battle_replay_err.is_empty() || d.replay_at.is_some() {
+        pen.tip(r, "replay_battle");
+    } else {
+        pen.say(r, "replay_battle", Words::Text(d.battle_replay_err.into()), false, 0.0);
+    }
+}
+
 /// The tab bar over the right pane. A battle opened from 战绩 or 历史 has the way back at the left, and that page is
 /// not repeated at the right. Returns `(figs_here, overflow_links, more_button_rect, nav_bar)`.
-fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, String)>, Option<Rect>, Option<(f32, f32)>) {
+fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String)>, Option<Rect>, Option<(f32, f32)>) {
     pen.section("nav");
     let compact = is_compact(v.size);
     let narrow = compact || recent::narrow(f64::from(v.size.0 - SIDE - 26.0));
@@ -1320,21 +1397,28 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
     let start_x = if compact { 26.0 } else { SIDE + 26.0 };
     let right_edge = v.size.0 - 26.0;
     let avail = (right_edge - start_x).max(0.0);
-    let back = (m.past.is_some() || replay).then_some((Hit::Back, match v.from {
-        Tab::Stats => "← 战绩",
-        Tab::Settings => "← 设置",
-        _ => "← 历史",
-    }));
+    // where the way back leads: a playback asked for from a battle goes back to it, and hides no page's link
+    let (back, from) = match (d.playback.is_some(), v.replay_from) {
+        (true, ReplayFrom::After) => (Some("← 赛后"), None),
+        (true, ReplayFrom::Detail) => (Some("← 返回详情"), None),
+        (false, _) if m.past.is_none() => (None, None),
+        _ => (Some(match v.from {
+            Tab::Stats => "← 战绩",
+            Tab::Settings => "← 设置",
+            _ => "← 历史",
+        }), Some(Hit::Tab(v.from))),
+    };
+    let back = back.map(|text| (Hit::Back, text));
     let tabs = [(Hit::Tab(Tab::Focus), "重点"), (Hit::Tab(Tab::Roster), "阵容"), (Hit::Tab(Tab::Numbers), "数据")];
-    let left_items: Vec<(Hit, &str)> = back.into_iter().chain(tabs).collect();
-    let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));
+    let allies_only = m.battle.as_ref().is_some_and(Battle::allies_only);
+    let left_items: Vec<_> = back.into_iter().chain(tabs.into_iter().filter(|(hit, _)| !allies_only || *hit == Hit::Tab(Tab::Roster))).collect();
     let all_links = [
         (Hit::Mini, if v.mini_open { "隐藏小窗" } else { "小窗" }),
         (Hit::Tab(Tab::Settings), "设置"),
         (Hit::Tab(Tab::History), "历史"),
         (Hit::Tab(Tab::Stats), "战绩"),
         (Hit::Tab(Tab::Notebook), "小本本"),
-        (Hit::Tab(Tab::Help), "帮助/赞赏"),
+        (Hit::Tab(Tab::Help), if v.store { "帮助" } else { "帮助/赞赏" }),
     ];
     let mut shown_links: Vec<(Hit, &str)> = all_links.into_iter().filter(|(hit, _)| Some(*hit) != from).collect();
     let found = matches!(v.update, Update::Found | Update::Asking);
@@ -1347,45 +1431,39 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
         Hit::Tab(Tab::Stats),
         Hit::Mini,
     ];
-    let left_width = |tab_sz: f32| -> f32 {
+    let tabs_width = |tab_sz: f32| -> f32 {
         let sum: f32 = left_items.iter().map(|(_, t)| pen.width(t, choice(tab_sz, true, false)) + gap).sum();
         (sum - gap).max(0.0)
     };
+    // Reserve one slot for either the theme icon or the menu, never both.
+    const THEME_W: f32 = 24.0;
     let right_width = |links: &[(Hit, &str)], has_more: bool, link_sz: f32| -> f32 {
-        let mut w = 0.0;
-        let mut count = 0usize;
+        let mut w = if has_more { pen.width("···", (link_sz, 600, INK)) + 8.0 } else { THEME_W };
         if has_unread_reply {
-            if count > 0 {
-                w += right_gap;
-            }
-            w += 25.0;
-            count += 1;
+            w += right_gap + 25.0;
         }
         if found {
-            if count > 0 {
-                w += right_gap;
-            }
-            w += pen.width("有新版", (link_sz, 600, LINK));
-            count += 1;
-        }
-        if has_more {
-            if count > 0 {
-                w += right_gap;
-            }
-            w += pen.width("···", (link_sz, 600, INK)) + 8.0;
-            count += 1;
+            w += right_gap + pen.width("有新版", (link_sz, 600, LINK));
         }
         for (_, t) in links {
-            if count > 0 {
-                w += right_gap;
-            }
-            w += pen.width(t, choice(link_sz, true, false));
-            count += 1;
+            w += right_gap + pen.width(t, choice(link_sz, true, false));
         }
         w
     };
-    let figs = if v.tab == Tab::Roster { pen.width("界面设置", (13.0, 600, INK)) + 20.0 } else { 0.0 };
+    let figs = if v.tab == Tab::Roster { figs_width(pen) } else { 0.0 };
     let min_gap = 12.0;
+    // The replay button stands in the left column. A window without one has it here, in the longest words there is room
+    // for once every link is in the menu.
+    const PLAY: (f32, u16, Color) = (13.0, 600, WARN);
+    let play = (compact && can_replay(m, d, v)).then(|| {
+        let words = match d.replay_at {
+            Some(done) => [crate::lang::fmt("补算中 {}%", &[&done.to_string()]), format!("{done}%")],
+            None => [crate::lang::t(if d.battle_replay_err.is_empty() { "▶ 复盘" } else { "没打开" }).into_owned(), "▶".into()],
+        };
+        let [long, short] = words.map(|t| (pen.wide(&t, PLAY) + 18.0, t));
+        if tabs_width(13.5) + 10.0 + long.0 + min_gap + right_width(&[], true, 12.5) <= avail { long } else { short }
+    });
+    let left_width = |tab_sz: f32| tabs_width(tab_sz) + play.as_ref().map_or(0.0, |p| 10.0 + p.0);
     // Shrink font smoothly (15 -> 12.5 for right links, 18 -> 13.5 for left tabs) as width narrows.
     let mut tab_sz = 18.0f32;
     let mut link_sz = 15.0f32;
@@ -1401,6 +1479,12 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
             link_sz = 14.0;
         }
     }
+    // The proportional estimate also scales fixed gaps. Try the minimum font
+    // sizes before moving any real link into the menu.
+    if left_width(tab_sz) + min_gap + right_width(&shown_links, false, link_sz) > avail {
+        tab_sz = 13.5;
+        link_sz = 12.5;
+    }
     let mut overflow: Vec<(Hit, String)> = Vec::new();
     for drop_hit in collapse_order {
         if left_width(tab_sz) + min_gap + right_width(&shown_links, !overflow.is_empty(), link_sz) <= avail {
@@ -1409,11 +1493,16 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
         if let Some(pos) = shown_links.iter().position(|(h, _)| *h == drop_hit) {
             let (h, t) = shown_links.remove(pos);
             overflow.push((h, t.to_string()));
-            tab_sz = 13.5;
-            link_sz = 12.5;
         }
     }
     let taken = right_width(&shown_links, !overflow.is_empty(), link_sz);
+    let theme = if v.prefs.dark { "浅色模式" } else { "深色模式" };
+    if overflow.is_empty() {
+        // Links run right to left, starting with Mini.
+        shown_links.insert(1, (Hit::NavTheme, theme));
+    } else {
+        overflow.insert(0, (Hit::NavTheme, theme.to_string()));
+    }
     let mut x = start_x;
     let mut nav_bar = None;
     for (hit, text) in &left_items {
@@ -1427,7 +1516,7 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
         pen.hit(Rect::new(x, top, w, 37.0), *hit);
         x += w + gap;
     }
-    let left_end = x - gap;
+    let mut left_end = x - gap;
     if let Some((tx, tw)) = nav_bar {
         let (bx, bw) = match v.fx.nav_from {
             Some((fx, fw)) if v.fx.nav < anim::INDICATOR_D => {
@@ -1439,9 +1528,33 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
         nav_bar = Some((bx, bw));
         pen.fill(bx, top + 35.0, bw, 2.0, 0.0, INK);
     }
+    if let Some((w, words)) = &play {
+        let r = Rect::new(left_end + 10.0, top + 7.0, *w, 24.0);
+        let hover = v.hover == Some(Hit::ReplayBattle);
+        let color = if let Some(done) = d.replay_at {
+            pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(0xdce8fa, 1.0));
+            pen.fill(r.x, r.y, r.w * f32::from(done.min(100)) / 100.0, r.h, 6.0, Color::hex(0x154b73, 0.22));
+            pen.item(Kind::Border { rect: r, radius: 6.0, color: Color::hex(0x9bc0f7, 1.0), width: 1.0 });
+            INK
+        } else if d.battle_replay_err.is_empty() {
+            // the colours of 界面设置 beside it
+            pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(if hover { 0x1a6795 } else { 0x154b73 }, 1.0));
+            FIGS_INK.2
+        } else {
+            pen.fill(r.x, r.y, r.w, r.h, 6.0, if hover { HOVER } else { WHITE });
+            pen.item(Kind::Border { rect: r, radius: 6.0, color: WARN, width: 1.0 });
+            WARN
+        };
+        pen.put(words, r.x + r.w / 2.0, r.y + base(r.h, PLAY.0), Align::Center, (PLAY.0, PLAY.1, color));
+        if d.replay_at.is_none() {
+            pen.hit(r, Hit::ReplayBattle);
+        }
+        replay_tip(pen, r, d);
+        left_end = r.right();
+    }
     let figs_here = figs > 0.0 && left_end + 10.0 + figs + min_gap + taken <= right_edge;
     if v.tab == Tab::Roster && figs_here {
-        figs_button(pen, left_end + 10.0, top + 7.0, v);
+        figs_button(pen, left_end + 10.0, top + 4.0, v);
     }
     let mut rx = right_edge;
     let mut more_rect = None;
@@ -1460,9 +1573,18 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
     for (hit, text) in &shown_links {
         let on = *hit == Hit::Tab(v.tab);
         let ink = choice(link_sz, on, v.hover == Some(*hit));
-        let w = pen.width(text, ink);
-        pen.text(text, rx, top + 7.25 + base(22.5, link_sz), Align::Right, ink);
-        pen.hit(Rect::new(rx - w, top + 7.25, w, 22.5), *hit);
+        let w = if *hit == Hit::NavTheme { THEME_W } else { pen.width(text, ink) };
+        let rect = Rect::new(rx - w, top + 7.25, w, 22.5);
+        if *hit == Hit::NavTheme {
+            if v.hover == Some(*hit) {
+                pen.fill(rect.x, rect.y, w, rect.h, 5.0, HOVER);
+            }
+            theme_icon(pen, v, rx - w / 2.0, rect.y + rect.h / 2.0);
+            pen.tip(rect, "set_dark");
+        } else {
+            pen.text(text, rx, top + 7.25 + base(22.5, link_sz), Align::Right, ink);
+        }
+        pen.hit(rect, *hit);
         rx -= w + right_gap;
     }
     if found {
@@ -1480,6 +1602,12 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) -> (bool, Vec<(Hit, Str
         draw_envelope(pen, rx, top + 7.25, v);
     }
     (figs_here, overflow, more_rect, nav_bar)
+}
+
+fn theme_icon(pen: &mut Pen, v: &View, cx: f32, cy: f32) {
+    let icon = if v.prefs.dark { Icon::Sun } else { Icon::Moon };
+    let color = if v.hover == Some(Hit::NavTheme) { INK } else { MUTE };
+    pen.item(Kind::Icon { icon, rect: Rect::new(cx - 9.0, cy - 9.0, 18.0, 18.0), color, rotation: 0.0 });
 }
 
 pub fn envelope_dy(phase: f32, hovering: bool) -> f32 {
@@ -1528,7 +1656,7 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
     let item_h = 36.0;
     let w = items
         .iter()
-        .map(|(_, t)| pen.width(t, (14.0, 500, INK)))
+        .map(|(hit, t)| pen.width(t, (14.0, 500, INK)) + if *hit == Hit::NavTheme { 26.0 } else { 0.0 })
         .fold(96.0f32, f32::max)
         + 28.0;
     let h = items.len() as f32 * item_h + 8.0;
@@ -1542,6 +1670,9 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
         if v.hover == Some(*hit) || *hit == Hit::Tab(v.tab) {
             pen.fill(r.x, r.y, r.w, r.h, 5.0, HOVER);
         }
+        if *hit == Hit::NavTheme {
+            theme_icon(pen, v, x + w - 23.0, ry + item_h / 2.0);
+        }
         pen.text(text, x + 14.0, ry + base(item_h, 14.0), Align::Left, choice(14.0, *hit == Hit::Tab(v.tab), v.hover == Some(*hit)));
         pen.hit(r, *hit);
     }
@@ -1550,13 +1681,22 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
     pen.hits.extend(before_hits);
 }
 
-/// 界面设置, its top left at `x`, `y`.
+const FIGS_INK: (f32, u16, Color) = (14.0, 700, Color::hex(0xfafdff, 1.0));
+const FIGS_H: f32 = 30.0;
+
+fn figs_width(pen: &Pen) -> f32 {
+    pen.width("界面设置", FIGS_INK) + 2.0 * 10.0 + 18.0 + 6.0
+}
+
 fn figs_button(pen: &mut Pen, x: f32, y: f32, v: &View) {
-    let ink = (13.0, 600, INK);
-    let label = "界面设置";
-    let r = Rect::new(x, y, pen.width(label, ink) + 20.0, 24.0);
-    pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(if v.hover == Some(Hit::Figs) { 0xdde1e5 } else { 0xe6e9ec }, 1.0));
-    pen.text(label, r.x + r.w / 2.0, r.y + base(24.0, 13.0), Align::Center, ink);
+    let r = Rect::new(x, y, figs_width(pen), FIGS_H);
+    let bg = if v.hover == Some(Hit::Figs) { 0x1a6795 } else { 0x154b73 };
+    let t = anim::ease_at(&anim::PODIUM_SPRING, v.fx.figs_press, anim::FIGS_PRESS_D);
+    pen.with_group(0.0, 0.0, 0.96 + 0.04 * t, (x + r.w / 2.0, y + r.h / 2.0), 1.0, |pen| {
+        pen.fill(x, y, r.w, r.h, 6.0, Color::hex(bg, 1.0));
+        pen.item(Kind::Icon { icon: Icon::Gear, rect: Rect::new(x + 10.0, y + 6.0, 18.0, 18.0), color: FIGS_INK.2, rotation: 0.0 });
+        pen.text("界面设置", x + 34.0, y + base(r.h, FIGS_INK.0), Align::Left, FIGS_INK);
+    });
     pen.hit(r, Hit::Figs);
     pen.tip(r, "figs");
 }
@@ -1564,7 +1704,7 @@ fn figs_button(pen: &mut Pen, x: f32, y: f32, v: &View) {
 /// What is under the tab bar, its top at `y`. Returns its bottom.
 fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, mut y: f32) -> f32 {
     pen.section("page");
-    let figs_here = v.tab != Tab::Roster || nav(&mut Pen::new(v, pen.measure), m, v, d.playback.is_some()).0;
+    let figs_here = v.tab != Tab::Roster || nav(&mut Pen::new(v, pen.measure), m, d, v).0;
     // going from page to page: the old one slides away and fades, the new one comes in from the other side
     let (fx, dir) = (v.fx, v.fx.dir);
     let (alpha, dx) = if fx.leave < anim::PAGE_LEAVE_D {
@@ -1579,9 +1719,9 @@ fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, mut y: f32) -> f32 {
     pen.with_group(dx, 0.0, 1.0, (0.0, 0.0), alpha, |pen| {
         // 界面设置 with no room in the tab bar: on a row of its own, at the right
         if v.tab == Tab::Roster && !figs_here {
-            let w = pen.width("界面设置", (13.0, 600, INK)) + 20.0;
+            let w = figs_width(pen);
             figs_button(pen, pen.pane.1 - w, y + 8.0, v);
-            y += 32.0;
+            y += FIGS_H + 8.0;
         }
         bottom = match v.tab {
             Tab::History if d.history.is_none() && d.recent.is_none() => note(pen, y, "读取历史", true),

@@ -77,6 +77,11 @@ impl Row {
     pub fn ship_key(&self) -> Cow<'_, str> {
         if crate::live::lesta::is_client(&self.version) { format!("{}L", self.ship).into() } else { self.ship.as_str().into() }
     }
+
+    fn support(&self) -> Option<crate::support::Support> {
+        let s = self.log.support?;
+        (self.mode == "pvp" && !self.owner_inferred && self.account? > 0 && self.ship.parse::<u64>().ok()? == s.ship && s.notable()).then_some(s)
+    }
 }
 
 /// Matchmaking tier spread of a battle from the player's perspective (1..=11, 11 = supership ★).
@@ -190,6 +195,9 @@ pub struct Log {
     /// Big bottom-tier player spared from blame after settlement due to focus fire / tanking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spared: Option<BlameSpared>,
+    /// Recorder's verified support, independent of a place on the podium.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<crate::support::Support>,
     /// 执行 of a clan battle: the player's own mistakes in its settled frame (`live.clan`). None = not known (another
     /// mode, no log, or a log without that frame), which is not the same as none made.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -227,6 +227,11 @@ impl Capture {
         self.bytes = INPUT_BYTES - room + size;
         self.previous = players;
         self.stats = stats;
+        // A history_refresh can rebuild seats without having the original stats.
+        // Count a stats-bearing client even if every player's XP is missing.
+        if !self.stats.is_empty() && self.data["battle_meta"].is_object() {
+            self.data["battle_meta"]["ship_base_xp_version"] = 1.into();
+        }
         if self.data["inputs"].is_null() {
             self.data["inputs"] = json!([]);
         }
@@ -342,6 +347,54 @@ impl Capture {
 mod tests {
     use super::*;
     use radar_core::log_pack;
+    #[test]
+    fn ship_base_xp_in_research_is_per_seat_and_never_backfills_the_opening_frame() {
+        use radar_core::fetch::{Combat, Status};
+        let catalog = Catalog::load_for(None, false);
+        let arena: Arena = serde_json::from_value(json!({"vehicles":[{"id":1,"name":"Ace","shipId":99,"relation":0}]})).unwrap();
+        let counts = Combat { battles: 19, wins: 10, damage: 500_000, ..Default::default() };
+        let mut p = RawPlayer {
+            status: Status::Ready, account_id: Some("7".into()),
+            ships: [("99".into(), counts), ("98".into(), counts)].into(),
+            ..RawPlayer::new("Ace")
+        };
+        let mut c = Capture::new(&arena, Region::Asia, "live", Some(Mode::NoApi), false, &catalog, &ExpectedMap::new());
+        let plan = json!({"players":[{"name":"Ace","score":1234}]});
+        let mut legacy = Capture::new(&arena, Region::Asia, "history_refresh", None, false, &catalog, &ExpectedMap::new());
+        legacy.snapshot(&plan.to_string(), vec![], None, None, 0, "legacy_head");
+        assert!(legacy.data["battle_meta"].get("ship_base_xp_version").is_none());
+        let stats = |p: &RawPlayer| history(std::slice::from_ref(p), &arena, &catalog);
+        c.record(plan.clone(), stats(&p), Some(0.5), Some(0), 0, "full");
+        assert_eq!(c.data["battle_meta"]["ship_base_xp_version"], 1);
+        p.ship_base_xp = [("99".into(), 19375), ("98".into(), 17236)].into();
+        c.record(plan.clone(), stats(&p), None, Some(12), 1, "stats_only");
+        p.ship_base_xp.insert("98".into(), 17412);
+        c.record(plan, stats(&p), None, Some(14), 2, "stats_only");
+        let head = json!({"research":c.data}).to_string();
+        // The shared head index must identify the cohort without unpacking every
+        // log. Only the selected stats revisions belong in the observation view.
+        let packed = log_pack::pack(head.as_bytes()).unwrap();
+        let slim = log_pack::extract_mode(&packed, log_pack::ExtractMode::HeadOnly).unwrap();
+        let meta = radar_core::research::read(&slim).unwrap();
+        assert_eq!(meta["battle_meta"]["ship_base_xp_version"], 1);
+        assert!(meta.get("inputs").is_none());
+        let obs = log_pack::extract_mode(&packed, log_pack::ExtractMode::ObsOnly).unwrap();
+        let read = radar_core::research::read(&obs).unwrap();
+        assert_eq!(read["battle_meta"]["ship_base_xp_version"], 1);
+        let rows = &read["inputs"];
+        for row in rows.as_array().unwrap() {
+            let recorded = row["stats"].to_string();
+            assert!(!recorded.contains("17236") && !recorded.contains("17412"));
+        }
+        assert!(rows[0]["stats"][0][1]["ship"]["base_xp"].is_null());
+        let late = &rows[1]["stats"][0][1];
+        assert_eq!(late["ship_id"], "99");
+        assert_eq!(late["ship"]["base_xp"], 19375);
+        assert_eq!(late["ship_base_xp_applied"], 19375);
+        assert_eq!(rows[1]["seats"], json!([]));
+        assert_eq!(rows[2]["stats"], json!([]));
+    }
+
     #[test]
     fn a_large_unchanged_seat_cannot_exhaust_the_reader_after_float_expansion() {
         let mut c = Capture {

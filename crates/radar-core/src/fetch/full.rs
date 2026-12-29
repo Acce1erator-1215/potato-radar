@@ -1,8 +1,10 @@
 //! `Mode::Full`'s extra inputs for minute 5: clan memberships, deep stats and the clans' ladder info, asked for
 //! again while some are missing.
 use super::DeepRefresh;
-use super::requests::{accounts, clan_info, player_clan};
-use super::{ClanInfo, Clients, DeepStats, Options, PlayerClan, RawPlayer, Status, Update};
+use super::requests::{accounts, clan_info};
+use super::{ClanInfo, Clients, DeepStats, Options, RawPlayer, Status, Update};
+#[cfg(test)]
+use super::PlayerClan;
 use crate::api::{self, Http};
 use crate::cache::ClanCache;
 use crate::game::Region;
@@ -64,7 +66,7 @@ pub async fn fetch_full_inputs(clients: &Clients, region: Region, players: &[Raw
     }
     // shortcut: unavailable rows do not count as missing, revisit when a different minute-5 prediction is allowed.
     let asked = |p: &RawPlayer| matches!(p.status, Status::Ready | Status::Hidden) && p.account_id.is_some();
-    let lacks = |p: &RawPlayer| asked(p) && (p.deep.is_none() || p.clan.is_none());
+    let lacks = |p: &RawPlayer| asked(p) && p.deep.is_none();
     let row_region = |p: &RawPlayer| if region.is_wg() { p.wg_region().unwrap_or(region) } else { region };
     let mut rows = players.to_vec();
     let (mut filled, mut clans, mut missing) = (BTreeSet::new(), HashMap::new(), 0);
@@ -77,9 +79,9 @@ pub async fn fetch_full_inputs(clients: &Clients, region: Region, players: &[Raw
         tokio::time::sleep(*wait).await;
         let todo: Vec<usize> = (0..rows.len()).filter(|&i| lacks(&rows[i])).collect();
         let ask = |i: usize| tokio::time::timeout(patience, full_extras(clients, row_region(&rows[i]), &rows[i]));
-        let found: Vec<_> = futures::future::join_all(todo.iter().map(|&i| ask(i))).await.into_iter().map(|r| r.unwrap_or((None, None))).collect();
-        for (&i, (deep, clan)) in todo.iter().zip(found) {
-            if deep.is_some() || clan.is_some() {
+        let found: Vec<_> = futures::future::join_all(todo.iter().map(|&i| ask(i))).await.into_iter().map(|r| r.unwrap_or(None)).collect();
+        for (&i, deep) in todo.iter().zip(found) {
+            if deep.is_some() {
                 filled.insert(i);
             }
             let p = &mut rows[i];
@@ -87,7 +89,7 @@ pub async fn fetch_full_inputs(clients: &Clients, region: Region, players: &[Raw
             if deep.is_some() {
                 p.evidence.deep_refresh = refresh;
             }
-            (p.deep, p.clan) = (deep.or(p.deep.take()), clan.or(p.clan.take()));
+            p.deep = deep.or(p.deep.take());
         }
         // cached clans cost nothing, so asking for all of them again only sends the ones that failed
         let mut by_region: Vec<(Region, BTreeSet<i64>)> = Vec::new();
@@ -120,27 +122,22 @@ pub async fn fetch_full_inputs(clients: &Clients, region: Region, players: &[Raw
         let p = &mut rows[i];
         let deep = p.deep.take().filter(|_| players[i].deep.is_none());
         let deep_refresh = p.evidence.deep_refresh.take().filter(|_| deep.is_some());
-        let clan = p.clan.take().filter(|_| players[i].clan.is_none());
-        (i, Update::ExtrasFull { karma: None, recent: None, deep, deep_refresh, clan })
+        (i, Update::ExtrasFull { karma: None, recent: None, deep, deep_refresh, clan: None })
     }).collect();
     Some(FullFetch { filled, inputs: FullInputs { clans, now_utc }, missing })
 }
 
-/// One player's deep stats and clan membership, those of the two `p` lacks: vortex first, then the public API.
-async fn full_extras(clients: &Clients, region: Region, p: &RawPlayer) -> (Option<(DeepStats, DeepRefresh)>, Option<PlayerClan>) {
+/// One player's deep stats if `p` lacks them: vortex first, then the public API.
+async fn full_extras(clients: &Clients, region: Region, p: &RawPlayer) -> Option<(DeepStats, DeepRefresh)> {
     // shortcut: per-player calls share the normal slots, revisit batching and early failover with live outage data.
     let id = p.account_id.clone().unwrap_or_default();
-    let deep = async {
-        if p.deep.is_some() {
-            return None;
-        }
-        if let Some(d) = clients.vortex_account(region, &id).await.ok().and_then(|acc| DeepRefresh::read(&acc, "vortex")) {
-            return Some(d);
-        }
-        accounts(&clients.wg, region, &id, true).await.ok().and_then(|v| DeepRefresh::read(&v["data"][&id], "wg"))
-    };
-    let clan = async { if p.clan.is_some() { None } else { player_clan(&clients.vortex, &clients.wg, region, &id).await } };
-    tokio::join!(deep, clan)
+    if p.deep.is_some() {
+        return None;
+    }
+    if let Some(d) = clients.vortex_account(region, &id).await.ok().and_then(|acc| DeepRefresh::read(&acc, "vortex")) {
+        return Some(d);
+    }
+    accounts(&clients.wg, region, &id, true).await.ok().and_then(|v| DeepRefresh::read(&v["data"][&id], "wg"))
 }
 
 #[cfg(test)]
@@ -238,9 +235,22 @@ mod tests {
         }
         log.lock().unwrap().clear();
 
-        // 2) Mode::Full: parses deep from Vortex /{id}/, fetches /clans/ (incl. hidden p4), WG fallback for p3, deduplicates claninfo
+        // 2) Mode::Full: parses deep from Vortex /{id}/, WG fallback for p3, uses replay clans (no /clans/ or clans/accountinfo), deduplicates claninfo
         let full = Options { karma: true, yuyuko: false, mode: Mode::Full };
-        let plan_full = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, full, crate::cache::KEEP_SECS);
+        let arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"p1","relation":0,"shipId":1},{"id":2,"name":"p2","relation":1,"shipId":1},{"id":3,"name":"p3","relation":2,"shipId":1},{"id":4,"name":"p4","relation":2,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let mut plan_full = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, full, crate::cache::KEEP_SECS);
+        plan_full.know(
+            &arena,
+            &HashMap::from([
+                ("p1".into(), crate::live::replay::RosterAccount { human: Some(1), clan_id: Some(2000), clan_tag: Some("TAG2000".into()), ..Default::default() }),
+                ("p2".into(), crate::live::replay::RosterAccount { human: Some(2), clan_id: Some(2001), clan_tag: Some("TAG2001".into()), ..Default::default() }),
+                ("p3".into(), crate::live::replay::RosterAccount { human: Some(3), clan_id: Some(2000), clan_tag: Some("TAG2000".into()), ..Default::default() }),
+                ("p4".into(), crate::live::replay::RosterAccount { human: Some(4), clan_id: Some(2000), clan_tag: Some("TAG2000".into()), ..Default::default() }),
+            ]),
+        );
         let mut rows_full = plan_full.players.clone();
         let extra_full = rt
             .block_on(async {
@@ -248,6 +258,7 @@ mod tests {
                 fetch_full_inputs(&clients, Region::Asia, &rows_full, full, 1_797_000_000.0, &mut cc, &FULL_TRIES).await
             })
             .unwrap();
+        assert!(!log.lock().unwrap().iter().any(|u| u.contains("/clans/") || u.contains("clans/accountinfo")));
         assert_eq!(rows_full[0].deep.as_ref().unwrap().pvp_xp, 80_000);
         assert_eq!(rows_full[0].deep.as_ref().unwrap().created_at, Some(1_435_274_153));
         assert_eq!(rows_full[0].clan.as_ref().unwrap().clan_id, Some(2000));
@@ -269,7 +280,7 @@ mod tests {
         assert_eq!(log.lock().unwrap().iter().filter(|u| u.contains("claninfo/")).count(), 0);
     }
 
-    /// Clan membership down for a while: asked again until it answers; down for good: every try is used, and what is
+    /// Deep stats down for a while: asked again until they answer; down for good: every try is used, and what is
     /// still missing is counted, for the battle to fall back on the no-request model.
     #[test]
     fn full_inputs_are_asked_again_until_they_come_or_the_tries_run_out() {
@@ -278,15 +289,17 @@ mod tests {
             let seen = calls.clone();
             let mut http = quick_http();
             http.answer = Some(std::sync::Arc::new(move |url: &str| {
-                if url.contains("clans") {
+                if url.contains("accounts/") || url.contains("account/info") {
                     // the vortex and the public API call of one try count as one
-                    let n = if url.contains("accountinfo") { seen.load(Ordering::SeqCst) } else { seen.fetch_add(1, Ordering::SeqCst) + 1 };
-                    return (Duration::ZERO, (n >= answers_from).then(|| serde_json::json!({"status": "ok", "data": {"1": null}})));
+                    let n = if url.contains("account/info") { seen.load(Ordering::SeqCst) } else { seen.fetch_add(1, Ordering::SeqCst) + 1 };
+                    return (
+                        Duration::ZERO,
+                        (n >= answers_from).then(|| serde_json::json!({"status": "ok", "data": {"1": {"created_at": 1_500_000_000, "statistics": {"pvp": {"battles": 10}}}}})),
+                    );
                 }
                 (Duration::ZERO, None)
             }));
-            let deep = DeepStats { has_pvp: true, ..Default::default() };
-            let players = vec![RawPlayer { account_id: Some("1".into()), status: Status::Ready, deep: Some(deep), ..RawPlayer::new("p1") }, RawPlayer { status: Status::Bot, ..RawPlayer::new(":bot:") }];
+            let players = vec![RawPlayer { account_id: Some("1".into()), status: Status::Ready, ..RawPlayer::new("p1") }, RawPlayer { status: Status::Bot, ..RawPlayer::new(":bot:") }];
             let full = Options { mode: Mode::Full, ..Default::default() };
             let got = paused().block_on(fetch_full_inputs(&clients(http), Region::Asia, &players, full, 0.0, &mut ClanCache::load(None), &FULL_TRIES)).unwrap();
             (got, calls.load(Ordering::SeqCst))
@@ -294,26 +307,96 @@ mod tests {
         let (got, calls) = run(3);
         assert_eq!((got.missing, calls), (0, 3));
         assert_eq!(got.filled.len(), 1);
-        assert!(matches!(&got.filled[0], (0, Update::ExtrasFull { clan: Some(c), deep: None, deep_refresh: None, .. }) if c.clan_id.is_none()));
+        assert!(matches!(&got.filled[0], (0, Update::ExtrasFull { deep: Some(_), clan: None, .. })));
         let (got, calls) = run(usize::MAX);
         assert_eq!((got.missing, calls, got.filled.len()), (1, FULL_TRIES.len(), 0));
+    }
+
+    #[test]
+    fn audit_c01_7_no_per_player_clan_requests() {
+        let rt = paused();
+        for (region, arena_json, roster) in [
+            (
+                Region::Cn,
+                br#"{"vehicles":[{"id":1,"name":"cn_free","relation":0,"shipId":1},{"id":2,"name":"cn_hid","relation":2,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#.as_slice(),
+                HashMap::from([
+                    ("cn_free".into(), crate::live::replay::RosterAccount { human: Some(7_000_000_907), clan_id: Some(0), ..Default::default() }),
+                    ("cn_hid".into(), crate::live::replay::RosterAccount { human: Some(7_000_000_009), clan_id: Some(7_000_000_030), clan_tag: Some("CNTAG".into()), ..Default::default() }),
+                ]),
+            ),
+            (
+                Region::Asia,
+                br#"{"vehicles":[{"id":1,"name":"asia_a","relation":0,"shipId":1},{"id":2,"name":"asia_hid","relation":2,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#.as_slice(),
+                HashMap::from([
+                    ("asia_a".into(), crate::live::replay::RosterAccount { human: Some(2_000_000_001), clan_id: Some(2_000_007_496), clan_tag: Some("ASIA".into()), ..Default::default() }),
+                    ("asia_hid".into(), crate::live::replay::RosterAccount { human: Some(2_000_000_002), clan_id: Some(0), ..Default::default() }),
+                ]),
+            ),
+        ] {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = log.clone();
+            let mut http = quick_http();
+            http.answer = Some(std::sync::Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_string());
+                if url.contains("/clans/") || url.contains("clans/accountinfo") {
+                    return (Duration::ZERO, None);
+                }
+                if url.contains("claninfo/") {
+                    return (
+                        Duration::ZERO,
+                        Some(serde_json::json!({"clanview": {"clan": {"tag": "ASIA"}, "wows_ladder": {"league": 3, "division": 1, "public_rating": 1200}}})),
+                    );
+                }
+                let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default();
+                let data = if url.contains("ships/pvp") {
+                    if id.ends_with("009") || id.ends_with("002") {
+                        serde_json::json!({id: {"hidden_profile": true}})
+                    } else {
+                        serde_json::json!({id: {"statistics": {"1": {"pvp": {"battles_count": 10, "wins": 5, "damage_dealt": 500_000, "frags": 8, "survived": 4}}}}})
+                    }
+                } else if id.ends_with("009") || id.ends_with("002") {
+                    serde_json::json!({id: {"hidden_profile": true, "statistics": {"basic": {"created_at": 1_600_000_000}}}})
+                } else {
+                    serde_json::json!({id: {"statistics": {"basic": {"karma": 5, "created_at": 1_500_000_000}, "pvp": {"battles_count": 10, "wins": 5, "damage_dealt": 500_000, "frags": 8, "survived": 4, "original_exp": 12_000}, "pvp_solo": {"battles_count": 10, "wins": 5}}}})
+                };
+                (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": data})))
+            }));
+            let clients = clients(http);
+            let arena = crate::arena::parse_arena_bytes(arena_json).unwrap();
+            let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+            let full = Options { mode: Mode::Full, ..Default::default() };
+            let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, full, crate::cache::KEEP_SECS);
+            plan.know(&arena, &roster);
+            let mut rows = plan.players.clone();
+            let mut cc = ClanCache::load(None);
+            let got = rt
+                .block_on(async {
+                    fetch_progressive(&clients, region, &plan, full, |i, u| rows[i].apply(u)).await;
+                    fetch_full_inputs(&clients, region, &rows, full, 1_797_000_000.0, &mut cc, &FULL_TRIES).await
+                })
+                .unwrap();
+            assert_eq!(got.missing, 0, "{region:?}: missing={}", got.missing);
+            let sent = log.lock().unwrap();
+            assert!(!sent.iter().any(|u| u.contains("/clans/") || u.contains("clans/accountinfo")), "{region:?}: {sent:?}");
+        }
     }
 
     #[test]
     fn audit_x19_cb3_clan_response_keeps_fresh_deep_origin() {
         use serde_json::json;
         let mut http = quick_http();
-        http.answer = Some(std::sync::Arc::new(|_| (Duration::ZERO, Some(json!({"status":"ok","data":{"clan_id":null}})))));
+        http.answer = Some(std::sync::Arc::new(|_| (Duration::ZERO, Some(json!({"status":"ok","data":{}})))));
         let opts = Options { mode: Mode::Full, ..Default::default() };
         let p = RawPlayer { account_id: Some("1".into()), status: Status::Ready, deep: Some(DeepStats::default()), ..RawPlayer::new("A") };
         let got = paused().block_on(fetch_full_inputs(&clients(http), Region::Asia, &[p], opts, 0., &mut ClanCache::load(None), &[Duration::ZERO])).unwrap();
-        let mut current = RawPlayer::new("A");
+        let mut current = RawPlayer { clan: Some(PlayerClan::default()), ..RawPlayer::new("A") };
         let account = json!({"statistics":{"pvp":{"battles":72,"xp":500}}});
         assert!(current.read_account(&account, opts));
         current.evidence.account(&account, "wg", Some(1700001000));
         for (_, update) in got.filled {
             current.apply(update);
         }
+        current.apply(Update::ExtrasFull { karma: None, recent: None, deep: None, deep_refresh: None, clan: Some(PlayerClan::default()) });
         assert!(current.clan.is_some());
         assert_eq!(current.deep.as_ref().unwrap().pvp_xp, 500);
         let catalog = crate::ships::Catalog::load(None);
@@ -372,15 +455,12 @@ mod tests {
     }
 
     #[test]
-    fn full_only_missing_clan_skips_account_and_only_missing_deep_skips_clan() {
+    fn full_only_missing_deep_never_requests_clan() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = log.clone();
         let mut http = quick_http();
         http.answer = Some(std::sync::Arc::new(move |url: &str| {
             seen.lock().unwrap().push(url.to_string());
-            if url.contains("/clans/") {
-                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"clan_id": null}})));
-            }
             let id = url.split("accounts/").nth(1).and_then(|s| s.split('/').next()).unwrap_or_default();
             (
                 Duration::ZERO,
@@ -388,21 +468,17 @@ mod tests {
             )
         }));
         let players = vec![
-            // Player 1 already has deep, only missing clan.
             RawPlayer { account_id: Some("1".into()), status: Status::Ready, deep: Some(DeepStats::default()), clan: None, ..RawPlayer::new("p1") },
-            // Player 2 already has confirmed no-clan, only missing deep.
             RawPlayer { account_id: Some("2".into()), status: Status::Ready, deep: None, clan: Some(PlayerClan::default()), ..RawPlayer::new("p2") },
-            // Player 3 has both deep and confirmed no-clan -> zero requests!
             RawPlayer { account_id: Some("3".into()), status: Status::Ready, deep: Some(DeepStats::default()), clan: Some(PlayerClan::default()), ..RawPlayer::new("p3") },
         ];
         let full = Options { mode: Mode::Full, ..Default::default() };
         let got = paused().block_on(fetch_full_inputs(&clients(http), Region::Asia, &players, full, 0.0, &mut ClanCache::load(None), &FULL_TRIES)).unwrap();
         assert_eq!(got.missing, 0);
         let sent = log.lock().unwrap().clone();
-        assert!(!sent.iter().any(|u| u.ends_with("/1/")), "p1 already has deep: {sent:?}");
-        assert!(sent.iter().any(|u| u.ends_with("/1/clans/")), "p1 missing clan: {sent:?}");
+        assert!(!sent.iter().any(|u| u.contains("/clans/") || u.contains("clans/accountinfo")), "must never request per-player clans: {sent:?}");
+        assert!(!sent.iter().any(|u| u.contains("/1/")), "p1 already has deep: {sent:?}");
         assert!(sent.iter().any(|u| u.ends_with("/2/")), "p2 missing deep: {sent:?}");
-        assert!(!sent.iter().any(|u| u.ends_with("/2/clans/")), "p2 already has confirmed no-clan: {sent:?}");
         assert!(!sent.iter().any(|u| u.contains("/3/")), "p3 already complete: {sent:?}");
     }
 
@@ -413,9 +489,6 @@ mod tests {
         let mut http = quick_http();
         http.answer = Some(std::sync::Arc::new(move |url: &str| {
             seen.lock().unwrap().push(url.to_string());
-            if url.contains("/clans/") {
-                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"clan_id": null}})));
-            }
             let id = url.split("accounts/").nth(1).and_then(|s| s.split('/').next()).unwrap_or_default();
             (
                 Duration::ZERO,
@@ -432,7 +505,7 @@ mod tests {
         let sent = log.lock().unwrap().clone();
         assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.asia/api/accounts/2000000901/")), "{sent:?}");
         assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.eu/api/accounts/500000902/")), "{sent:?}");
-        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.eu/api/accounts/500000902/clans/")), "{sent:?}");
+        assert!(!sent.iter().any(|u| u.contains("/clans/")), "{sent:?}");
         assert!(!sent.iter().any(|u| u.contains("worldofwarships.asia") && u.contains("500000902")), "{sent:?}");
     }
 }

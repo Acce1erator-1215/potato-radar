@@ -29,6 +29,81 @@ fn pick(exe: Option<&Path>, local: Option<OsString>, store: bool) -> PathBuf {
     beside.unwrap_or_else(|| PathBuf::from(local.unwrap_or_default()).join(if store { "potato-radar-store" } else { "potato-radar" }))
 }
 
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn package_family_name() -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFamilyName(len: *mut u32, name: *mut u16) -> u32;
+    }
+    let mut len = 0u32;
+    if unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) } != ERROR_INSUFFICIENT_BUFFER || len <= 1 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    if unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+#[cfg(not(windows))]
+fn package_family_name() -> Option<String> {
+    None
+}
+
+fn resolve_shell_path(
+    path: &Path,
+    canonical: Option<PathBuf>,
+    local_appdata: Option<&Path>,
+    pfn: Option<&str>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let clean = strip_verbatim(path);
+    let canon = canonical.as_deref().map(strip_verbatim);
+    if let Some(c) = &canon {
+        let lower = c.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(r"\localcache\local\") {
+            return c.clone();
+        }
+    }
+    if let (Some(local), Some(pfn)) = (local_appdata, pfn.filter(|s| !s.is_empty())) {
+        let clean_str = clean.to_string_lossy();
+        let local_str = local.to_string_lossy();
+        let local_trim = local_str.trim_end_matches(['\\', '/']);
+        if clean_str.get(..local_trim.len()).is_some_and(|p| p.eq_ignore_ascii_case(local_trim))
+            && clean_str.as_bytes().get(local_trim.len()).is_some_and(|b| matches!(*b, b'\\' | b'/'))
+        {
+            let rel = clean_str[local_trim.len() + 1..].trim_start_matches(['\\', '/']);
+            let candidate = local.join("Packages").join(pfn).join("LocalCache").join("Local").join(rel);
+            if exists(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    canon.unwrap_or(clean)
+}
+
+/// Physical folder path safe to pass to unpackaged processes such as Explorer (`ShellExecuteW`), resolving MSIX
+/// `%LOCALAPPDATA%` write-virtualized paths to `Packages\<PFN>\LocalCache\Local\...` when present.
+pub fn shell_path(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let pfn = package_family_name();
+    resolve_shell_path(path, canonical, local.as_deref(), pfn.as_deref(), |p| p.exists())
+}
+
 /// for no release and puts none in, uses its own data folder, and only asks the author's server, sending up nothing.
 pub const fn store() -> bool {
     cfg!(feature = "msix")
@@ -78,5 +153,39 @@ mod tests {
         // no test exe has a `data` folder beside it, so the environment decides, as before this function
         let leaf = if cfg!(feature = "msix") { "potato-radar-store" } else { "potato-radar" };
         assert_eq!(dir(), PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(leaf));
+    }
+
+    #[test]
+    fn resolve_shell_path_remaps_msix_virtualized_localappdata_and_strips_verbatim() {
+        let local = Path::new(r"C:\Users\Alice\AppData\Local");
+        let logical = Path::new(r"c:\users\alice\appdata\local\potato-radar-store\friends-mod");
+        let physical = PathBuf::from(r"C:\Users\Alice\AppData\Local\Packages\Simohara.potatoradar_k5yaxbazceb8w\LocalCache\Local\potato-radar-store\friends-mod");
+
+        // 1. OS canonical path already pointing into LocalCache\Local is stripped of \\?\ and used directly.
+        let got_canon = resolve_shell_path(
+            logical,
+            Some(PathBuf::from(format!(r"\\?\{}", physical.display()))),
+            Some(local),
+            Some("Simohara.potatoradar_k5yaxbazceb8w"),
+            |_| false,
+        );
+        assert_eq!(got_canon, physical);
+
+        // 2. When canonicalize still sees the virtual overlay, remap via PFN to physical LocalCache\Local if it exists.
+        let got_pfn = resolve_shell_path(
+            logical,
+            Some(PathBuf::from(format!(r"\\?\{}", logical.display()))),
+            Some(local),
+            Some("Simohara.potatoradar_k5yaxbazceb8w"),
+            |p| p == physical,
+        );
+        assert_eq!(got_pfn, physical);
+
+        // 3. Unpackaged processes leave custom/temp paths untouched (only stripped of \\?\).
+        let temp = Path::new(r"D:\tmp\friends-mod");
+        assert_eq!(
+            resolve_shell_path(temp, Some(PathBuf::from(r"\\?\D:\tmp\friends-mod")), Some(local), None, |_| false),
+            temp
+        );
     }
 }

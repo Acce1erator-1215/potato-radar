@@ -579,16 +579,8 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => return LRESULT(1),
-            WM_NCLBUTTONDBLCLK => {
-                if wp.0 == HTCAPTION as usize {
-                    with_state(hwnd, |s| {
-                        if !s.locked {
-                            s.emit(MiniEvent::Click(Hit::Big));
-                        }
-                    });
-                }
-                return LRESULT(0);
-            }
+            // in the game it is a salvo (public issue 29): it must call nothing up
+            WM_NCLBUTTONDBLCLK => return LRESULT(0),
             // from outside only (a task killer's polite try): the program closes it by dropping `MiniWin`
             WM_CLOSE => {
                 with_state(hwnd, |s| s.emit(MiniEvent::Click(Hit::MiniClose)));
@@ -1042,6 +1034,19 @@ mod tests {
             assert_eq!(mini_wndproc(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0, MA_NOACTIVATE as isize);
             DestroyWindow(hwnd).unwrap();
         }
+    }
+
+    /// Public issue 29 (2026-12-28): a double click is a salvo in the game, and one fired with the pointer over the
+    /// unlocked mini window called the big window up over the game, which then took the next shots.
+    #[test]
+    fn a_salvo_over_the_unlocked_window_calls_nothing_up() {
+        let (post, news) = std::sync::mpsc::channel();
+        // SAFETY: a waker is a window's handle and nothing else; one of no window wakes nothing.
+        let waker = unsafe { std::mem::transmute::<isize, Waker>(0) };
+        let win = MiniWin::open(Some((40, 40)), MINI, 1.0, 1.0, post, waker).unwrap();
+        let ground = LPARAM((120 << 16) | 100);
+        mini_wndproc(win.hwnd, WM_NCLBUTTONDBLCLK, WPARAM(HTCAPTION as usize), ground);
+        assert!(news.try_recv().is_err(), "the double click was passed on to the program");
     }
 
     /// OBS leaves tool windows out of its list, names the others by their titles, and picks how to capture by the class

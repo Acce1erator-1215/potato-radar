@@ -146,6 +146,10 @@ pub fn mod_in(game: &Path) -> bool {
     !contacts::mod_dirs(game).0.is_empty()
 }
 
+pub fn mod_in_latest(game: &Path) -> bool {
+    contacts::dir(game).is_some_and(|dir| dir.join("Main.py").is_file())
+}
+
 /// As `mod_in`, but a folder that could not be looked into counts as holding it: whether to keep saying it did not go.
 pub fn mod_maybe_in(game: &Path) -> bool {
     let (dirs, _, looked) = contacts::mod_dirs(game);
@@ -465,6 +469,22 @@ mod tests {
         fs::write(root.join("replays").join("temp.korablireplay"), b"").unwrap();
         assert!(is_lesta(&root));
         assert_eq!(link(&root), Link::Unsupported);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mod_in_latest_ignores_old_build_after_game_update() {
+        let root = std::env::temp_dir().join(format!("potato-radar-streamer-latest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let old = root.join(r"bin\100\res_mods\PnFMods\PotatoRadarFriends");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("Main.py"), "# old").unwrap();
+        assert!(mod_in(&root) && mod_in_latest(&root));
+
+        fs::create_dir_all(root.join(r"bin\200")).unwrap();
+        assert!(mod_in(&root));
+        assert!(!mod_in_latest(&root));
+        assert_eq!(link(&root), Link::Missing);
         fs::remove_dir_all(&root).unwrap();
     }
 }

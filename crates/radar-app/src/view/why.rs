@@ -1,5 +1,6 @@
 //! tells it in numbers and seats (`radar_cli::story`); here they are only put to words, already in the window's language.
 use super::*;
+use crate::deficit::points;
 use crate::lang::{fmt, t};
 use super::pen::Words as Tip;
 use super::side::blend;
@@ -62,13 +63,6 @@ pub(super) fn ring(pen: &mut Pen, r: Rect) {
     pen.next();
 }
 
-/// "+1.2", "−15.2".
-fn points(v: f64) -> String {
-    match (v * 10.0).round() / 10.0 {
-        0.0 => "0".into(),
-        r => format!("{}{:.1}", if r < 0.0 { "−" } else { "+" }, r.abs()),
-    }
-}
 fn side(v: f64) -> Color {
     match points(v).chars().next() {
         Some('+') => US,
@@ -124,6 +118,8 @@ struct Words<'a> {
     m: &'a Model,
     b: &'a Battle,
     zh: bool,
+    /// Of a playback, which has no deep pages (`WhyTab::deep`): they would more than double the wait for it.
+    replay: bool,
 }
 
 impl Words<'_> {
@@ -276,7 +272,7 @@ impl Words<'_> {
     /// One of the ten amounts the chance stands on.
     fn amount(&self, i: u8, s: Option<&Stand>) -> Told {
         let i = usize::from(i.min(9));
-        let name = ["舰况与交火", "比分", "占点", "位置与视野", "其余局面", "综合局势", "双方战绩", "其余开局因素", "之前的战况", "显示平滑"][i];
+        let name = crate::deficit::AMOUNTS[i];
         let what = s.map_or(String::new(), |s| match i {
             0 => with("存活", versus(s.alive)),
             1 => versus(s.score),
@@ -321,10 +317,7 @@ impl Words<'_> {
     /// The model's own `p` points at `t` (already carrying local hidden + server bias + 个人修正) as the window shows them: with
     /// those away then in it.
     fn shown(&self, p: f64, t: i32) -> f64 {
-        match shift(self.away(), t.into()) {
-            0.0 => p,
-            d => 100.0 * moved(p / 100.0, d),
-        }
+        crate::deficit::shown(self.away(), p, t)
     }
     fn named(&self, a: &Away) -> String {
         let name = self.b.player(a.account).map_or("?".into(), |p| t(p.ship_name(self.zh)));
@@ -370,7 +363,7 @@ fn basis(k: Of) -> &'static str {
 }
 
 /// 胜率解读, its switch and 详情 on its heading. Nothing where the battle has none.
-pub(super) fn card(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> f32 {
+pub(super) fn card(pen: &mut Pen, m: &Model, b: &Battle, v: &View, replay: bool, y: f32) -> f32 {
     let Some(j) = m.joint.as_ref().filter(|j| j.active && j.seats.len() == 24) else { return y };
     let on = v.prefs.why;
     let (left, right) = pen.pane;
@@ -393,7 +386,7 @@ pub(super) fn card(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> f3
         pen.text("等待战况", left + 16.0, top + 14.0 + base(24.0, 16.0), Align::Left, (16.0, 400, MUTE));
         return top + LINE_H * LINES as f32;
     };
-    let words = Words { m, b, zh: v.prefs.zh };
+    let words = Words { m, b, zh: v.prefs.zh, replay };
     if let Some(w) = s.window.as_ref().filter(|w| s.t - w.t <= LAST_S) {
         let net = format!("{} {}", span(w.from, w.t), with("净变化", points(words.shown(w.p[1], w.t) - words.shown(w.p[0], w.from))));
         let x = left + 2.0 + pen.width("胜率解读", (17.0, 600, INK)) + 12.0;
@@ -417,7 +410,7 @@ fn under(pen: &mut Pen, words: &Words, j: &JointDisplay, s: &Story, v: &View, to
     let (since, (from, tall)) = (v.fx.why_turn, v.fx.why_from);
     let draw = |pen: &mut Pen, what: Option<WhyTab>, named: bool, y: f32| match what {
         Some(tab) => {
-            let y = if named { y } else { tabs(pen, tab, v, y) };
+            let y = if named { y } else { tabs(pen, tab, v, words.replay, y) };
             details(pen, words, s, tab, v, y)
         }
         None => lines(pen, words, j, s, v, y),
@@ -430,7 +423,7 @@ fn under(pen: &mut Pen, words: &Words, j: &JointDisplay, s: &Story, v: &View, to
     let (began, hits, tips) = (pen.items.len(), pen.hits.len(), pen.tips.len());
     // from page to page their names stay, and the new one comes from its side; otherwise it comes the way the card goes
     let both = from.zip(v.why);
-    let y = both.map_or(top, |(_, tab)| tabs(pen, tab, v, top));
+    let y = both.map_or(top, |(_, tab)| tabs(pen, tab, v, words.replay, top));
     let (dx, dy) = match both {
         Some((was, now)) => (if now as u8 > was as u8 { 14.0 } else { -14.0 }, 0.0),
         None => (0.0, if v.why.is_some() { -10.0 } else { 10.0 }),
@@ -620,11 +613,11 @@ fn pinned(pen: &mut Pen, words: &Words, s: &Story, key: u8, v: &View, y: f32) ->
     two_lines(pen, &told, figure, y, Some(key), v, glow(v, key), "why_pin")
 }
 
-/// The names of the five pages, a bar under the one on show: it slides over from the one before. Returns the bottom.
-fn tabs(pen: &mut Pen, tab: WhyTab, v: &View, y: f32) -> f32 {
+/// The names of the pages, a bar under the one on show: it slides over from the one before. Returns the bottom.
+fn tabs(pen: &mut Pen, tab: WhyTab, v: &View, replay: bool, y: f32) -> f32 {
     let mut x = pen.pane.0 + 16.0;
     let (mut was, mut now) = (None, (0.0, 0.0));
-    for (to, name, tip) in WhyTab::ALL {
+    for (to, name, tip) in WhyTab::ALL.into_iter().filter(|t| !(replay && t.0.deep())) {
         let ink = choice(15.0, tab == to, v.hover == Some(Hit::WhyTab(to)));
         let w = pen.width(name, ink);
         pen.text(name, x, y + 8.0 + base(22.0, 15.0), Align::Left, ink);

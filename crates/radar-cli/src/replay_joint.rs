@@ -33,7 +33,7 @@ pub(crate) fn of_log(data: &Path, models: &Path, plans: Option<Plans>, log: &[u8
     let mut parts = opening::Job::default();
 
     let (mut steps, mut frames, mut pos) = (Vec::new(), Vec::new(), 0);
-    let mut curve = Vec::new();
+    let (mut curve, mut explains) = (Vec::new(), true);
     for line in lines {
         let Some(clock) = line["clock"].as_f64().filter(|_| line["live"].is_object() && line["live"]["settled"] != true) else { continue };
         let from = pos;
@@ -63,6 +63,7 @@ pub(crate) fn of_log(data: &Path, models: &Path, plans: Option<Plans>, log: &[u8
                 runner.show_damage(answer, false);
             }
         }
+        explains = explains && runner.explain_wait();
         let now = runner.display();
         if now.rev != rev {
             let same = now.curve.iter().zip(&curve).take_while(|(a, b)| a == b).count();
@@ -86,66 +87,4 @@ pub(crate) fn of_log(data: &Path, models: &Path, plans: Option<Plans>, log: &[u8
     (!steps.is_empty()).then(|| json!({ "steps": steps, "over": over, "swings": swings }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use radar_core::{data, history, plan_a::Mode, recent::store};
-    use std::path::PathBuf;
-    use std::time::Instant;
 
-    /// The battles of RADAR_REPLAY_JOINT (replays, `;` between) from this machine's history: how long each takes, how
-    /// much goes to the window, how many steps have which number. RADAR_REPLAY_JOINT_NOW=1: played as if today, as the
-    /// library takes no battle of before 2026-12-20. RADAR_REPLAY_JOINT_OUT=<folder>: what the window is handed, as <id>.json.
-    #[test]
-    #[ignore = "reads replays, the history and the models of this machine"]
-    fn a_replay_has_the_joint_numbers_of_its_battle() {
-        let files = std::env::var("RADAR_REPLAY_JOINT").expect("RADAR_REPLAY_JOINT");
-        let (data, plans) = (data::dir(), Plans::load(Mode::NoApi).ok());
-        let models = crate::models_dir(&data);
-        for file in files.split(';').map(PathBuf::from) {
-            let id = store::replay_id(file.file_name().unwrap().to_str().unwrap()).unwrap();
-            let log = history::read_log(&data.join("live-log"), id).expect(id);
-            let (mut header, stream) = replay::read(&file).unwrap();
-            if std::env::var_os("RADAR_REPLAY_JOINT_NOW").is_some() {
-                header["dateTime"] = "24.12.2026 05:00:00".into();
-            }
-            let began = Instant::now();
-            let Some(out) = of_log(&data, &models, plans, &log, &header, &stream, |_| {}) else {
-                eprintln!("{id}: nothing, {:.1}s", began.elapsed().as_secs_f64());
-                continue;
-            };
-            if let Some(dir) = std::env::var_os("RADAR_REPLAY_JOINT_OUT") {
-                std::fs::write(Path::new(&dir).join(format!("{id}.json")), json!({ "joint": out }).to_string()).unwrap();
-            }
-            let (took, size) = (began.elapsed().as_secs_f64(), out.to_string().len());
-            let steps = out["steps"].as_array().unwrap();
-            let count = |has: &dyn Fn(&Value) -> bool| steps.iter().filter(|s| has(&s[1])).count();
-            eprintln!(
-                "{id}: {took:.1}s, {} KB, {} steps, win {} sinking {} volatility {} damage {} parts {} after {} curve {} swings {} stop {} last {}",
-                size >> 10,
-                steps.len(),
-                count(&|j| j["display_p"].is_number()),
-                count(&|j| j["sink_rows"].as_array().is_some_and(|r| !r.is_empty())),
-                count(&|j| j["volatility"].is_object()),
-                count(&|j| j["damage_live"].as_array().is_some_and(|r| !r.is_empty())),
-                count(&|j| j["parts"].is_object()),
-                out["over"]["damage_final"].as_array().map_or(0, Vec::len),
-                out["over"]["curve"].as_array().map_or(0, Vec::len),
-                out["swings"].as_array().map_or(0, Vec::len),
-                out["over"]["d19_stop"],
-                out["over"]["display_p"],
-            );
-            // the curve put together from the steps is the whole one, but for what the end added
-            let mut curve: Vec<Value> = Vec::new();
-            for s in steps {
-                let new = s[1]["curve"].as_array().unwrap();
-                if let Some(first) = new.first() {
-                    curve.retain(|c| c[0].as_i64() < first[0].as_i64());
-                }
-                curve.extend(new.iter().cloned());
-            }
-            let whole = out["over"]["curve"].as_array().unwrap();
-            assert!(whole.starts_with(&curve) || curve.is_empty(), "{id}: {} of {}", curve.len(), whole.len());
-        }
-    }
-}

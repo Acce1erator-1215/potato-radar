@@ -19,7 +19,7 @@ fn day_of(date: &str) -> (String, String) {
     (recent::today(&stamp), part(11..16).to_string())
 }
 
-/// Logged battles visible under the current account filter (all accounts when none is selected), keyed by battle id.
+/// Logged battles visible under the current account filter (all accounts when none is selected), keyed by replay id.
 pub(super) fn logged_map<'a>(d: &'a Lists<'a>) -> HashMap<&'a str, &'a Past> {
     let acc_filter = d.recent.and_then(|g| {
         let a = &g.answer;
@@ -31,12 +31,12 @@ pub(super) fn logged_map<'a>(d: &'a Lists<'a>) -> HashMap<&'a str, &'a Past> {
         .unwrap_or(&[])
         .iter()
         .filter(|p| acc_filter.is_none_or(|(id, is_default)| p.account == Some(id) || (p.account.is_none() && is_default)))
-        .map(|p| (p.id.as_str(), p))
+        .map(|p| (p.recent_id(), p))
         .collect()
 }
 
 /// What /recent and /history know, by day, newest first. A logged battle /recent has no line for gets one from its
-/// log, without verdict, damage and rank; a battle /recent has and the app did not log stays grey.
+/// log, with any personal figures recovered from port; a battle /recent has and the app did not log stays grey.
 pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
     let logged = logged_map(d);
     let waiting: std::collections::HashSet<&str> = d.recent.and_then(|g| g.answer.import.as_ref()).map(|i| i.waiting.iter().map(String::as_str).collect()).unwrap_or_default();
@@ -47,6 +47,9 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
             .map(|b| {
                 let past = logged.get(b.id.as_str());
                 let mut brief = b.clone();
+                if let Some(p) = past {
+                    brief.id.clone_from(&p.id);
+                }
                 if let Some(m) = past.map(|p| p.battle.mode.as_str()).filter(|m| !m.is_empty()) {
                     brief.mode = m.to_string();
                 } else if brief.mode.is_empty() {
@@ -57,24 +60,8 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
             .collect()
     });
     let known: std::collections::HashSet<&str> = d.recent.into_iter().flat_map(|g| g.answer.battles.values().map(|b| b.id.as_str())).collect();
-    for p in logged.values().copied().filter(|p| !known.contains(p.id.as_str())) {
-        let (day, t) = day_of(&p.battle.date_time);
-        let brief = Brief {
-            id: p.id.clone(),
-            ship: p.own().map(|o| o.ship.id.clone()).unwrap_or_default(),
-            own_ship: p.own().map(|o| recent::ShipInfo { name: o.ship.name.clone(), tier: o.ship.tier, kind: o.ship.kind.clone(), lesta: o.ship.lesta, ..Default::default() }),
-            t,
-            win: u8::from(p.result == Some(Outcome::Win)),
-            draw: p.result == Some(Outcome::Draw),
-            unsettled: p.result.is_none(),
-            v: String::new(),
-            map: p.battle.map.clone(),
-            margin: p.battle.win.margin,
-            mode: if p.battle.mode.is_empty() { "pvp".into() } else { p.battle.mode.clone() },
-            day,
-            ..Default::default()
-        };
-        all.push(Entry { brief, logged: true, waiting: waiting.contains(p.id.as_str()), imported: p.battle.imported });
+    for p in logged.values().copied().filter(|p| !known.contains(p.recent_id())) {
+        all.push(Entry { brief: log_brief(p), logged: true, waiting: waiting.contains(p.recent_id()), imported: p.battle.imported });
     }
     // ids are yyyymmdd_hhmmss: newest first by id
     all.sort_by(|a, b| b.brief.id.cmp(&a.brief.id));
@@ -86,6 +73,38 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
         }
     }
     days
+}
+
+pub(super) fn log_brief(p: &Past) -> Brief {
+    let (day, t) = day_of(&p.battle.date_time);
+    let mut brief = Brief {
+        id: p.id.clone(),
+        ship: p.own().map(|o| o.ship.id.clone()).unwrap_or_default(),
+        own_ship: p.own().map(|o| recent::ShipInfo { name: o.ship.name.clone(), tier: o.ship.tier, kind: o.ship.kind.clone(), lesta: o.ship.lesta, ..Default::default() }),
+        t,
+        win: u8::from(p.result == Some(Outcome::Win)),
+        draw: p.result == Some(Outcome::Draw),
+        unsettled: p.result.is_none(),
+        v: String::new(),
+        map: p.battle.map.clone(),
+        margin: p.battle.win.margin,
+        mode: if p.battle.mode.is_empty() { "pvp".into() } else { p.battle.mode.clone() },
+        day,
+        ..Default::default()
+    };
+    if let Some(r) = &p.recovery {
+        brief.recovered = true;
+        brief.p5 = r.p5;
+        if brief.mode != "clan" {
+            brief.margin = r.pre.or(brief.margin);
+            brief.wo = r.without;
+            brief.with = r.with;
+        }
+        brief.damage = r.damage as f64;
+        brief.kills = r.kills;
+        brief.alive = r.alive;
+    }
+    brief
 }
 
 /// Counts per supported mode (`pvp`, `ranked`, `clan`), omitting zero-count modes and ignoring others (`pve`).
@@ -259,7 +278,7 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                     }
                 }
                 if y + 36.0 >= vis_top {
-                    battle_row(pen, a, &e.brief, &cols, Rect::new(left, y, row_right - left, 36.0), 12.0, Rows::Hist, v, e.logged, e.waiting, e.imported);
+                    battle_row(pen, a, &e.brief, &cols, Rect::new(left, y, row_right - left, 36.0), 12.0, Rows::Hist, v, e.logged.then_some(e.brief.id.as_str()), e.waiting, e.imported);
                 }
                 y += 36.0;
             }
@@ -310,6 +329,61 @@ fn day_head(pen: &mut Pen, a: &Answer, mode: recent::BattleMode, day: &str, row:
         // beside the day, clear of the figures' columns
         mid_ell(pen, &recent::day_counts(card), at, c, right - at, (15.0, 500, MUTE));
     }
+}
+
+/// Port notices include rewards, but no team ranks or base XP.
+pub(super) fn recovered(pen: &mut Pen, r: &Recovery, y: f32) -> f32 {
+    use crate::lang::t;
+    let mut facts = vec![t(if r.alive { "存活" } else { "沉没" }).into_owned()];
+    if let Some(weapon) = r.killer_weapon.filter(|_| !r.alive) {
+        let label = match radar_core::recent::digest::weapon_kind(weapon.into()).unwrap_or_default() {
+            "main" => Some(("主炮", match weapon { 1 => " AP", 2 => " HE", 32 => " SAP", _ => "" })),
+            "atba" => Some(("副炮", "")),
+            "torpedo" => Some(("鱼雷", "")),
+            "plane" => Some(("飞机", "")),
+            "fire" => Some(("起火", "")),
+            "flood" => Some(("进水", "")),
+            "ram" => Some(("撞击", "")),
+            "dbomb" => Some(("深弹", "")),
+            _ => None,
+        };
+        if let Some((name, suffix)) = label {
+            facts[0] = format!("{}（{}{suffix}）", facts[0], t(name));
+        }
+    }
+    if r.afk { facts.push(t("挂机").into_owned()); }
+    if r.leaver { facts.push(t("提前离场").into_owned()); }
+    for (label, value) in [
+        ("伤害", Some(r.damage)),
+        ("击杀", Some(u64::from(r.kills))),
+        ("银币", r.credits),
+        ("经验收益", r.exp),
+        ("精英经验", r.elite_xp),
+        ("全局经验", r.free_xp),
+        ("指挥官经验", r.crew_xp),
+        ("成就", (!r.achievements.is_empty()).then(|| r.achievements.iter().map(|(_, n)| u64::from(*n)).sum())),
+    ] {
+        if let Some(n) = value {
+            facts.push(format!("{} {}", t(label), recent::sp(Some(n as f64))));
+        }
+    }
+    let (left, right) = pen.pane;
+    let room = right - left - 24.0;
+    let heading = (15.0, 600, Color::hex(0x775000, 1.0));
+    let body = (15.0, 500, INK);
+    let title = wrap(&t(recent::RECOVERY_NOTE), room, &|s| pen.wide(s, heading));
+    let lines = wrap(&facts.join(" · "), room, &|s| pen.wide(s, body));
+    let top = y + 10.0;
+    let height = 16.0 + 23.0 * (title.len() + lines.len()) as f32;
+    pen.fill(left, top, right - left, height, 0.0, RECOVERY);
+    let mut line = top + 8.0 + base(23.0, 15.0);
+    for (text, ink) in [(title, heading), (lines, body)] {
+        for s in text {
+            pen.put(&s, left + 12.0, line, Align::Left, ink);
+            line += 23.0;
+        }
+    }
+    top + height
 }
 
 /// At the top of an opened battle's 重点: its ship, and which battle it was. Returns the bottom.

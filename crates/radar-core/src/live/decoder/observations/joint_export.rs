@@ -399,6 +399,7 @@ mod tests {
             account: Some(101),
             name: Some("p1".into()),
             clan: None,
+            clan_tag: None,
             team: Some(0),
             ship: Some(1001),
             avatar: Some(10),
