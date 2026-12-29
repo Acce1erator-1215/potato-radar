@@ -980,6 +980,8 @@ pub enum Hit {
     /// drag along; one of its swings.
     Replay,
     ReplayBattle,
+    /// Battle id and the displayed second of a post-battle swing.
+    ReplayTurn(Id, u32),
     Scrub,
     Node(usize),
     /// the user's own, ＋记一条, one of his lines to say anew or take away (newest first), and 展开全部 / 收起.
@@ -1368,6 +1370,9 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     let has_bar = pane.is_some();
     Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, side: side_bar, heights: pen.heights, nav_bar }
 }
+
+/// Seconds of context before a turn selected on the post-battle page.
+pub(super) const TURN_LEAD: u32 = 15;
 
 /// Whether the page is of a finished battle that 录像回放 can be asked for.
 pub(super) fn can_replay(m: &Model, d: &Lists, v: &View) -> bool {

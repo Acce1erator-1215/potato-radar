@@ -460,6 +460,128 @@ fn a_replay_opens_at_its_start_and_goes_wherever_it_is_dragged_or_sent() {
     assert_eq!((r.view.tab, r.playback.is_none(), r.lists().playback.is_none()), (Tab::Settings, true, true));
 }
 
+#[test]
+fn a_post_battle_turn_opens_fifteen_seconds_early_and_returns_to_the_same_row() {
+    use crate::battle::Outcome;
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut p = just_opened();
+    let id = p.battle.id().unwrap();
+    let key = Id::of(&id);
+    p.swings[1].to = 410.0;
+    r.view.size = (1060.0, 520.0);
+    r.history = Some(vec![Past { id: id.clone(), battle: p.battle.clone(), result: Some(Outcome::Win),
+        duration: Some(p.end), account: None, replay_id: None, recovery: None }]);
+    r.go(Tab::History);
+    r.open(key);
+    let m = &mut r.opened.as_mut().unwrap().1;
+    m.review = Some(crate::view::tests::podium());
+    // The display is ordered by time. Neither its index nor the replay's original index is the target.
+    m.swings = p.swings.iter().rev().cloned().collect();
+    r.settle();
+    let bar = r.bars.get()[0].unwrap();
+    r.view.pane.fit(bar.area.h, bar.content);
+    r.view.pane.jump(bar.content);
+    r.settle();
+    let scroll = r.view.pane.offset();
+    assert!(scroll > 0.);
+    let hit = Hit::ReplayTurn(key, 410);
+    let rect = r.at(hit).unwrap();
+    assert!(rect.w > 600.);
+    r.pointer(Pointer::Move, rect.right() - 18., rect.y + 19.);
+    r.frame();
+    assert!(r.hand());
+    r.press(hit);
+    assert_eq!(r.replay_target.as_ref().unwrap().turn, Some(410));
+    r.click(Hit::ReplayTurn(key, 200));
+    tell.send(News::Replaying(47)).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.at(hit).is_none());
+    assert_eq!(r.replay_target.as_ref().unwrap().turn, Some(410));
+    p.no_replay = true;
+    tell.send(News::Replay(Ok((p, String::new())))).unwrap();
+    r.woken();
+    r.settle();
+    let playback = r.playback.as_ref().unwrap();
+    assert_eq!((playback.at, playback.preview_turn, playback.no_replay), (395., Some(410), true));
+    assert_eq!(r.view.replay_from, view::ReplayFrom::Detail);
+    assert!(r.model().frame.as_ref().unwrap().sec.unwrap() <= 395.);
+    assert!(r.scene().items.iter().any(|it| matches!(&it.kind, kit::scene::Kind::Text { text, .. } if text == "6:35")));
+    assert!(r.at(hit).is_none());
+    r.press(Hit::Node(1));
+    let playback = r.playback.as_ref().unwrap();
+    assert_eq!((playback.at, playback.preview_turn), (410., None));
+    r.press(Hit::Back);
+    assert_eq!((r.opened.as_ref().unwrap().0.as_str(), r.view.pane.offset()), (id.as_str(), scroll));
+    assert!(r.at(hit).is_some());
+    r.press(Hit::Back);
+    assert_eq!(r.view.tab, Tab::History);
+}
+
+#[test]
+fn turn_lead_in_stays_in_the_available_log_and_never_leaks_to_another_open() {
+    for (to, at) in [(7_u32, 0.), (15, 0.), (16, 1.), (410, 395.), (700, 576.)] {
+        let (tell, news) = channel();
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        let p = just_opened();
+        let id = Id::of(&p.battle.id().unwrap());
+        r.view.size = (840., 1200.);
+        r.live = Model { battle: Some(p.battle.clone()), ended: true, swings: p.swings.clone(), ..Default::default() };
+        r.live.swings[0].to = f64::from(to) + 0.75;
+        r.go(Tab::Focus);
+        r.settle();
+        let hit = Hit::ReplayTurn(id, to);
+        r.press(hit);
+        // A recomputed replay may have a different set of nodes.
+        tell.send(News::Replay(Ok((p, String::new())))).unwrap();
+        r.woken();
+        r.settle();
+        assert_eq!(r.playback.as_ref().unwrap().at, at);
+        assert_eq!(r.playback.as_ref().unwrap().preview_turn, Some(to));
+        assert_eq!(r.view.replay_from, view::ReplayFrom::After);
+        r.press(Hit::Back);
+        r.press(Hit::ReplayBattle);
+        tell.send(News::Replay(Ok((just_opened(), String::new())))).unwrap();
+        r.woken();
+        let full = r.playback.as_ref().unwrap();
+        assert_eq!((full.at, full.preview_turn), (0., None));
+    }
+}
+
+#[test]
+fn a_turn_request_is_scoped_to_the_finished_battle_including_failures() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let p = just_opened();
+    let id = Id::of(&p.battle.id().unwrap());
+    let hit = Hit::ReplayTurn(id, 400);
+    r.view.size = (840., 1200.);
+    r.live = Model { battle: Some(p.battle.clone()), ended: true, swings: p.swings.clone(), ..Default::default() };
+    r.go(Tab::Focus);
+    r.settle();
+    r.click(Hit::ReplayTurn(Id::of("20260101_010000"), 400));
+    r.click(Hit::ReplayTurn(id, 410));
+    assert!(r.replay_target.is_none());
+    r.press(hit);
+    tell.send(News::Replay(Err("no log".into()))).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.replay_target.is_none() && r.playback.is_none());
+    assert_eq!(r.lists().battle_replay_err, "no log");
+    r.press(hit);
+    assert!(r.lists().battle_replay_err.is_empty());
+    r.live.battle.as_mut().unwrap().date_time = "12.12.2026 09:24:35".into();
+    tell.send(News::Replay(Ok((p, "ready".into())))).unwrap();
+    r.woken();
+    assert!(r.replay_target.is_none() && r.playback.is_none() && r.replay_return.is_none());
+    assert!(!r.replaying.load(Ordering::Acquire));
+    r.click(Hit::ReplayBattle);
+    tell.send(News::Replay(Ok((just_opened(), String::new())))).unwrap();
+    r.woken();
+    assert_eq!(r.playback.as_ref().unwrap().at, 0.);
+}
+
 /// 录像回放 of a finished battle: ← goes back to it as it was, and from there to the list. What comes for it meanwhile
 /// is not lost, and one that comes after the user has left does not pull them back.
 #[test]
@@ -484,7 +606,7 @@ fn a_replay_opened_from_a_battle_goes_back_to_it_as_it_was() {
     r.go(Tab::Focus);
     r.settle();
     r.press(Hit::ReplayBattle);
-    assert_eq!(r.replay_target.as_ref(), Some(&id));
+    assert_eq!(r.replay_target.as_ref().map(|target| &target.id), Some(&id));
     r.go(Tab::Roster);
     r.view.size.1 = 440.0;
     r.settle();

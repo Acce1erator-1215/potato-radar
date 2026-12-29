@@ -1683,7 +1683,7 @@ fn every_region_has_its_tip() {
     novice.overall.as_mut().unwrap().battles = 1.;
     look(&Model { battle: Some(few), ..Default::default() });
     // the keyed tips, and those in their own words: rows, tags, chart marks, table heads
-    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
+    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "replay_turn", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
     assert_eq!(seen, all);
     let mut left = left.into_inner();
@@ -8717,6 +8717,77 @@ fn replay_contrast(p: &Page, r: Rect) -> f32 {
     });
     let (a, b) = (light(ground.expect("no ground")), light(ink.expect("no words")));
     a.max(b) / a.min(b)
+}
+
+#[test]
+fn a_turn_jump_keeps_its_selected_node_in_a_narrow_replay_strip() {
+    let mut p = just_opened();
+    let v = View { tab: Tab::Focus, size: (480., 700.), ..view() };
+    p.swings = (0..6).map(|i| Swing { to: 600. + 30. * f64::from(i), ..p.swings[1].clone() }).collect();
+    (p.at, p.end, p.preview_turn) = (735., 900., Some(750));
+    let render = |p: &Playback| super::page(&p.model(), &Lists { playback: Some(p), ..Default::default() }, &v, &Flat);
+    let shot = render(&p);
+    assert!(shot.hits.iter().any(|(r, h)| *h == Hit::Node(5) && r.right() <= v.size.0));
+    assert!(texts(&shot).contains(&"12:15"));
+}
+
+#[test]
+fn a_turn_beyond_a_short_log_does_not_label_an_unrelated_event() {
+    let mut p = just_opened();
+    p.no_replay = true;
+    p.swings.truncate(1);
+    (p.at, p.end, p.preview_turn) = (395., 405., Some(410));
+    let v = View { tab: Tab::Focus, size: (480., 700.), ..view() };
+    let shot = super::page(&p.model(), &Lists { playback: Some(&p), ..Default::default() }, &v, &Flat);
+    assert!(texts(&shot).contains(&"6:35"));
+    assert!(texts(&shot).contains(&"记录只到 6:45"));
+}
+
+#[test]
+fn only_replayable_post_battle_rows_link_to_the_turns_that_are_shown() {
+    let p = just_opened();
+    let id = Id::of(&p.battle.id().unwrap());
+    let mut m = Model { battle: Some(p.battle.clone()), ended: true, swings: p.swings.clone(), ..Default::default() };
+    let mut start = p.swings[0].clone();
+    start.causes[0].kind = "start".into();
+    start.to = 120.;
+    m.swings.insert(0, start);
+    let hits = |p: &Page| p.hits.iter().filter_map(|(r, h)| match h {
+        Hit::ReplayTurn(key, sec) => Some((*key, *sec, *r)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let full = View { tab: Tab::Focus, size: (1060., 1800.), ..view() };
+    let none = Lists::default();
+    for mode in ["pvp", "ranked", "clan"] {
+        m.battle.as_mut().unwrap().mode = mode.into();
+        for lang in Lang::ALL.map(|(l, _)| l) {
+            for (width, dark) in [(480., false), (1060., true)] {
+                let v = View { size: (width, 1800.), prefs: Prefs { lang, dark, ..full.prefs }, ..full };
+                let shown = super::page(&m, &none, &v, &Flat);
+                let rows = hits(&shown);
+                assert_eq!(rows.iter().map(|(k, t, _)| (*k, *t)).collect::<Vec<_>>(), [(id, 200), (id, 400)]);
+                for (_, _, r) in rows {
+                    assert!(r.x >= 0. && r.right() <= width && r.h >= 38.);
+                    assert!(shown.tips.iter().any(|(area, tip)| *tip == "replay_turn" && *area == r));
+                }
+            }
+        }
+    }
+    for mode in ["pve", "cooperative"] {
+        m.battle.as_mut().unwrap().mode = mode.into();
+        assert!(hits(&page(&m, &full)).is_empty());
+    }
+    m.battle.as_mut().unwrap().mode = "pvp".into();
+    assert!(hits(&super::page(&m, &Lists { replay_at: Some(27), ..none }, &full, &Flat)).is_empty());
+    assert!(hits(&super::page(&m, &Lists { playback: Some(&p), ..none }, &full, &Flat)).is_empty());
+    m.ended = false;
+    assert!(hits(&page(&m, &full)).is_empty());
+    m.past = Some((None, None));
+    m.playing = true;
+    assert!(hits(&page(&m, &full)).is_empty());
+    m.playing = false;
+    m.battle.as_mut().unwrap().date_time.clear();
+    assert!(hits(&page(&m, &full)).is_empty());
 }
 
 #[test]

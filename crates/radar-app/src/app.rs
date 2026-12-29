@@ -234,6 +234,12 @@ struct Kept {
     ships: Scroll,
 }
 
+/// Keep the clicked battle and turn together until its asynchronous replay arrives.
+struct ReplayTarget {
+    id: String,
+    turn: Option<u32>,
+}
+
 /// What a playback opened from a battle covers, to be there again on the way back. None while the playback is one
 /// picked in 设置, whose way back is `View::from` and `Kept`.
 struct ReplayReturn {
@@ -282,9 +288,12 @@ fn prepare_replay(port: u16, post: Sender<News>, waker: Waker, replaying: Arc<At
                 drop(over);
                 opened
             });
+            // Hold the slot until the window has consumed this result. Another click must
+            // not replace the pending battle or turn while its reply is in the queue.
             tell(opened);
+        } else {
+            replaying.store(false, Ordering::Release);
         }
-        replaying.store(false, Ordering::Release);
     });
 }
 
@@ -478,7 +487,7 @@ pub struct Radar {
     replay_at: Option<u8>,
     replaying: Arc<AtomicBool>,
     /// The battle the one being prepared was asked for from; None = picked in 设置.
-    replay_target: Option<String>,
+    replay_target: Option<ReplayTarget>,
     replay_return: Option<ReplayReturn>,
     /// Why the playback of a battle did not open: its id, and the words.
     battle_replay_err: Option<(String, String)>,
@@ -1797,18 +1806,18 @@ impl Radar {
     }
 
     /// 录像回放 of the finished battle on show, one at a time with those of 设置.
-    fn replay_shown(&mut self) {
+    fn replay_shown(&mut self, turn: Option<u32>) {
         let target = match &self.opened {
             Some((id, m)) => (id != REPLAY && !m.playing).then(|| id.clone()),
             None => self.ended_id(),
         };
         let Some(id) = target else { return };
-        if self.replaying.swap(true, Ordering::AcqRel) {
+        if self.replay_at.is_some() || self.replaying.swap(true, Ordering::AcqRel) {
             return;
         }
         let what = format!("id:{id}");
-        (self.battle_replay_err, self.replay_target) = (None, Some(id));
-        let Some((post, waker)) = self.post.clone() else { return self.replaying.store(false, Ordering::Release) };
+        (self.battle_replay_err, self.replay_target) = (None, Some(ReplayTarget { id, turn }));
+        let Some((post, waker)) = self.post.clone() else { return };
         prepare_replay(self.port, post, waker, self.replaying.clone(), self.view.prefs.lang, move || Some(what));
     }
 
@@ -1819,8 +1828,8 @@ impl Radar {
 
     /// A replayed battle comes in: on show at once, with the way back to 设置, or to the battle it was asked for from. Of a
     /// battle the user has left meanwhile it is dropped.
-    fn show_replay(&mut self, p: Playback) {
-        if let Some(id) = self.replay_target.take() {
+    fn show_replay(&mut self, mut p: Playback) {
+        if let Some(ReplayTarget { id, turn }) = self.replay_target.take() {
             let here = match &self.opened {
                 Some(o) => o.0 == id,
                 None => matches!(self.view.tab, Tab::Focus | Tab::Roster | Tab::Numbers) && self.ended_id().as_ref() == Some(&id),
@@ -1829,6 +1838,10 @@ impl Radar {
             if !here || self.pending.is_some() {
                 self.replay.clear(); // it says 已打开
                 return self.bump_scene();
+            }
+            if let Some(to) = turn {
+                p.at = f64::from(to.saturating_sub(view::TURN_LEAD)).min(p.end);
+                p.preview_turn = Some(to);
             }
             let v = &self.view;
             self.replay_return = Some(ReplayReturn { id, tab: v.tab, open: v.open, note_all: v.note_all, pane: v.pane, side: v.side, flash: v.stats.flash, detail: self.opened.take() });
@@ -1853,7 +1866,8 @@ impl Radar {
     fn seek(&mut self, sec: f64) {
         let Some(p) = self.playback.as_mut() else { return };
         let at = sec.clamp(0.0, p.end).round();
-        if at != p.at {
+        if at != p.at || p.preview_turn.is_some() {
+            p.preview_turn = None;
             p.at = at;
             self.opened = Some((REPLAY.into(), p.model()));
             self.bump_scene();
@@ -2512,7 +2526,17 @@ impl Radar {
                 self.save();
             }
             Hit::Replay => self.pick_replay(),
-            Hit::ReplayBattle => self.replay_shown(),
+            Hit::ReplayBattle => self.replay_shown(None),
+            Hit::ReplayTurn(id, to) => {
+                // The list can be reordered or replaced while a button is held down.
+                let m = self.model();
+                if self.view.tab == Tab::Focus && view::can_replay(m, &self.lists(), &self.view)
+                    && m.battle.as_ref().and_then(Battle::id).as_deref() == Some(id.as_str())
+                    && m.swings.iter().any(|s| s.to.is_finite() && s.to >= 0.0 && s.to as u32 == to)
+                {
+                    self.replay_shown(Some(to));
+                }
+            }
             Hit::Node(i) => {
                 if let Some(to) = self.playback.as_ref().and_then(|p| p.swings.get(i)).map(|s| s.to) {
                     self.seek(to);
@@ -4019,15 +4043,17 @@ impl App for Radar {
                     }
                 }
                 News::Replay(Ok((p, note))) => {
+                    self.replaying.store(false, Ordering::Release);
                     self.replay = note;
                     self.replay_at = None;
                     self.show_replay(p);
                 }
                 News::Replay(Err(why)) => {
+                    self.replaying.store(false, Ordering::Release);
                     self.replay_at = None;
                     match self.replay_target.take() {
                         None => self.replay = why,
-                        Some(id) => {
+                        Some(ReplayTarget { id, .. }) => {
                             self.replay.clear();
                             self.battle_replay_err = Some((id, why));
                         }

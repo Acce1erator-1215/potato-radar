@@ -15,7 +15,12 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     pen.fill(0.0, top, w, STRIP, 0.0, GROUND);
     pen.hairline(0.0, top, w);
     let b = &p.battle;
-    let current = p.current();
+    // At the lead-in, the previous swing would describe the wrong event. Match by time:
+    // the replay may have been recomputed with different swing indices.
+    let current = match p.preview_turn {
+        Some(to) => p.swings.iter().position(|s| s.to <= p.end && s.to as u32 == to),
+        None => p.current(),
+    };
 
     // the curve: what is past dark, what is to come pale, the playhead in gold
     let r = Rect::new(x0, top + 22.0, x1 - x0, 54.0);
@@ -49,6 +54,16 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let x = at_x(p.at);
     pen.fill(x - 1.0, r.y - 6.0, 2.0, r.h + 10.0, 0.0, GOLD);
     pen.fill(x - 5.0, r.y - 12.0, 10.0, 10.0, 5.0, GOLD);
+    if p.preview_turn.is_some() {
+        let stamp = mmss(p.at);
+        let ink = (14.0, 600, INK);
+        let (at, align) = if x + 10.0 + pen.width(&stamp, ink) <= x1 {
+            (x + 10.0, Align::Left)
+        } else {
+            (x - 10.0, Align::Right)
+        };
+        pen.text(&stamp, at, top + 3.0 + base(20.0, 14.0), align, ink);
+    }
     pen.hit(Rect::new(r.x - 8.0, r.y - 14.0, r.w + 16.0, r.h + 20.0), Hit::Scrub);
     pen.tip(Rect::new(r.x - 8.0, r.y - 14.0, r.w + 16.0, r.h + 20.0), "replay_curve");
     pen.next();
@@ -59,6 +74,11 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let widths: Vec<f32> = p.swings.iter().map(|s| pen.width(&label(s), ink(false, true)) + 16.0).collect();
     let fits = |from: usize, to: usize| widths[from..to].iter().map(|w| w + 6.0).sum::<f32>() - 6.0 <= x1 - x0;
     let mut first = current.unwrap_or(0).saturating_sub(4);
+    if let Some(i) = current {
+        while first < i && !fits(first, i + 1) {
+            first += 1;
+        }
+    }
     while first > 0 && fits(first - 1, widths.len()) {
         first -= 1;
     }
@@ -88,7 +108,16 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     // in the narrowest window the time of a swing and what it moved keep their 190
     let tag_w = pen.ell(tag, x1, line, x1 - x0 - 190.0, Align::Right, tag_ink) + 12.0;
     let Some(s) = current.map(|i| &p.swings[i]) else {
-        pen.text("还没有拐点", x0, line, Align::Left, (16.0, 400, MUTE));
+        if let Some(to) = p.preview_turn {
+            let label = if f64::from(to) > p.end {
+                format!("记录只到 {}", mmss(p.end))
+            } else {
+                format!("{} → {}", mmss(p.at), mmss(f64::from(to)))
+            };
+            pen.ell(&label, x0, line, x1 - x0 - tag_w, Align::Left, (16.0, 600, INK));
+        } else {
+            pen.text("还没有拐点", x0, line, Align::Left, (16.0, 400, MUTE));
+        }
         return;
     };
     let when = mmss(s.to);

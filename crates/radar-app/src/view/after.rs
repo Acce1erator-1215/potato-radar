@@ -62,7 +62,7 @@ pub(super) fn after(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y
         y = review::moments(pen, r, b, y);
     }
     y = review::analysis(pen, r, b, y);
-    turns(pen, m, b, y)
+    turns(pen, m, b, d, v, y)
 }
 
 fn who(p: &Player) -> String {
@@ -684,27 +684,55 @@ fn blamed(pen: &mut Pen, r: &Review, b: &Battle, battle: &str, y: f32) -> f32 {
 }
 
 /// 拐点 of a battle that is over: when, what, from where to where, how far.
-fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
+pub(super) fn turns(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y: f32) -> f32 {
     let (rows, note) = focus::swings(m, b, pen.zh);
     if rows.is_empty() {
         return y;
     }
     let top = pen.heading(y, "拐点", &note);
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
-    let h = 38.0 * rows.len() as f32;
+    let row_h = if b.mode == "clan" { 48.0 } else { 38.0 };
+    let h = row_h * rows.len() as f32;
+    let target = b.id().filter(|_| d.replay_at.is_none() && can_replay(m, d, v)).map(|id| Id::of(&id));
+    if target.is_some() {
+        let hint = "点击从 15 秒前复盘";
+        let x = left + 2.0 + pen.width("拐点", (17.0, 600, INK)) + 12.0;
+        if x + pen.width(hint, SMALL) + 12.0 <= left + w - 16.0 - pen.width(&note, SMALL) {
+            pen.text(hint, x, y + 14.0 + base(25.5, 17.0), Align::Left, SMALL);
+        }
+    }
+    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "swings");
     pen.fill(left, top, w, h, 8.0, WHITE);
     for (i, s) in rows.into_iter().enumerate() {
-        let row = Row::new(pen, Rect::new(left, top + 38.0 * i as f32, w, 38.0), i > 0);
-        mid(pen, &s.at, row.x, row.c, Align::Left, SMALL);
+        let rect = Rect::new(left, top + row_h * i as f32, w, row_h);
+        let time = mmss(s.to);
+        let jump = target.filter(|_| s.to.is_finite() && s.to >= 0.0);
+        if let Some(id) = jump {
+            let hit = Hit::ReplayTurn(id, s.to as u32);
+            if v.hover == Some(hit) {
+                pen.fill(left, rect.y, w, row_h, 6.0, HOVER);
+            }
+            pen.hit(rect, hit);
+            let at = mmss(f64::from((s.to as u32).saturating_sub(TURN_LEAD)));
+            let tip = crate::lang::fmt("从 {} 开始复盘", &[&at]);
+            pen.say(rect, "replay_turn", Words::Text(tip), true, NAV);
+        }
+        let row = Row::new(pen, rect, i > 0);
+        let (start, ink) = if jump.is_some() {
+            mid(pen, "▶", row.x, row.c, Align::Left, (12.0, 600, LINK));
+            (row.x + 17.0, (15.0, 600, LINK))
+        } else {
+            (row.x, SMALL)
+        };
+        mid(pen, &time, start, row.c, Align::Left, ink);
         let figure = (19.0, 600, if s.up { US } else { THEM });
         mid(pen, &s.moved, row.right, row.c, Align::Right, figure);
         let end = row.right - pen.width(&s.moved, figure) - 10.0;
-        let x = row.x + 48.0;
+        let x = start + 48.0_f32.max(pen.width(&time, ink) + 10.0);
         let why = mid_ell(pen, &s.why, x, row.c, end - x, (16.0, 600, INK)) + 10.0;
         if pen.width(&s.beside, SMALL) <= end - x - why {
             mid(pen, &s.beside, x + why, row.c, Align::Left, SMALL);
         }
     }
-    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "swings");
     top + h
 }

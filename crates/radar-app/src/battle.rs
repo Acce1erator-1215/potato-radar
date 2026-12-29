@@ -1290,6 +1290,8 @@ pub struct Playback {
     pub curve: Vec<(f64, f64)>,
     pub end: f64,
     pub at: f64,
+    /// The upcoming turn selected on the post-battle page, until the first manual seek.
+    pub preview_turn: Option<u32>,
     /// The replay is missing or unreadable: this is only the saved live-log.
     pub no_replay: bool,
     /// What the joint models said along the way; None = a battle they do not read, all of it is the original model's.
@@ -1317,7 +1319,7 @@ impl Playback {
         let frames: Vec<Frame> = lines.filter_map(|l| serde_json::from_slice(l).ok()).collect();
         let curve: Vec<(f64, f64)> = frames.iter().filter_map(|f| Some((f.live.sec?, f.live.p?))).collect();
         let end = frames.iter().filter_map(|f| f.live.sec).fold(0.0, f64::max);
-        Some(Playback { battle, frames, swings, curve, end, at: 0.0, no_replay: false, joint: None })
+        Some(Playback { battle, frames, swings, curve, end, at: 0.0, preview_turn: None, no_replay: false, joint: None })
     }
 
     /// With the joint models' numbers as the backend handed them over: the strip then has their curve and swings.

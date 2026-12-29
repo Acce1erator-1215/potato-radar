@@ -52,7 +52,7 @@ pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, 
         // a clan battle is told by its swings first, then by who did what
         _ if !clan && (m.ended || m.past.is_some()) => y = after::after(pen, m, b, d, v, y),
         _ if m.ended || m.past.is_some() => {
-            y = turns(pen, m, b, y);
+            y = after::turns(pen, m, b, d, v, y);
             if let Some(r) = &m.review {
                 y = review::review(pen, r, b, y);
             }
@@ -238,7 +238,7 @@ pub(super) fn moved(s: &Swing) -> String {
 
 /// A swing in words: when, what it is put down to, from where to where, how far, and whether it was for us.
 pub(super) struct Turn {
-    pub at: String,
+    pub to: f64,
     pub why: String,
     pub beside: String,
     pub moved: String,
@@ -259,7 +259,7 @@ pub(super) fn swings(m: &Model, b: &Battle, zh: bool) -> (Vec<Turn>, String) {
             (false, _, Some(theirs)) => format!("敌方已{theirs:.0}分"),
             _ => format!("{from:.0}→{to:.0}%"),
         };
-        Turn { at: mmss(s.to), why, beside, moved: moved(s), up: to > from }
+        Turn { to: s.to, why, beside, moved: moved(s), up: to > from }
     }).collect();
     (rows, if more > 0 { format!("另有 {more} 处小波动") } else { "10秒内变8个点以上".into() })
 }
@@ -270,7 +270,7 @@ fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
     if rows.is_empty() {
         return y;
     }
-    let rows: Vec<_> = rows.into_iter().map(|s| (s.why, format!("{}　{}", s.at, s.beside), vec![(s.moved, if s.up { US } else { THEM })])).collect();
+    let rows: Vec<_> = rows.into_iter().map(|s| (s.why, format!("{}　{}", mmss(s.to), s.beside), vec![(s.moved, if s.up { US } else { THEM })])).collect();
     pen.list(y, "拐点", &note, "swings", 17.0, &rows)
 }
 
