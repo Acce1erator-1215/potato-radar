@@ -35,23 +35,20 @@ pub struct Store {
 }
 
 /// Prefer the confirmed row. Legacy rows can instead be anchored by the log's own player.
-fn matches_recorder(logs: &Path, id: &str, confirmed: Option<i64>, arena: &Value, results: &Value) -> bool {
-    let raw = &results["accountDBID"];
-    let packet_id = raw.as_i64().or_else(|| raw.as_str()?.parse().ok()).filter(|&a| a > 0);
+fn matches_recorder(logs: &Path, id: &str, confirmed: Option<i64>, recorder: Option<i64>, player: Option<&str>) -> Result<bool> {
     if let Some(owner) = confirmed {
-        return packet_id.is_none_or(|a| a == owner);
+        return Ok(recorder.is_none_or(|a| a == owner));
     }
     let path = logs.join(format!("{id}.jsonl"));
     if crate::own::absent(&path) && crate::own::absent(&path.with_extension("pack")) {
-        return true;
+        return Ok(true);
     }
-    let Ok(head) = crate::history::try_read_head(logs, id) else { return false };
-    let Some(head) = head else { return true };
+    let Some(head) = crate::history::try_read_head(logs, id)? else { return Ok(true) };
     let (owner, _, name) = crate::history::battle_owner(&head["battle"]);
-    if let Some((expected, actual)) = owner.zip(packet_id) {
-        return expected == actual;
+    if let Some((expected, actual)) = owner.zip(recorder) {
+        return Ok(expected == actual);
     }
-    name.as_deref().zip(arena["playerName"].as_str()).is_none_or(|(a, b)| a == b)
+    Ok(name.as_deref().zip(player).is_none_or(|(a, b)| a == b))
 }
 
 /// How far the running sync is, readable without the store's lock: replays opened so far, and to open.
@@ -182,27 +179,27 @@ impl Store {
         for dir in replay_dirs {
             replays(dir, &mut files);
         }
-        // Never fill a missing owner or room from whichever same-second header happened to be last.
-        let mut replay_by_id = HashMap::<String, Option<PathBuf>>::new();
+        // Only collisions need an extra allocation. Defer header reads until a row needs backfilling.
+        let mut replay_by_id = HashMap::<&str, &Path>::new();
+        let mut copies = HashMap::<&str, Vec<&Path>>::new();
         for file in &files {
             if let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(replay_id) {
-                replay_by_id.entry(id.to_owned()).and_modify(|p| {
-                    if p.as_ref() != Some(file) {
-                        *p = None;
-                    }
-                }).or_insert_with(|| Some(file.clone()));
+                let first = *replay_by_id.entry(id).or_insert(file);
+                if first != file.as_path() {
+                    copies.entry(id).or_default().push(file);
+                }
             }
         }
         let extra_path = self.path.with_file_name("ships-extra.json");
         let catalog_stamp = (file_stamp(&extra_path), file_stamp(&self.path.with_file_name("ships-testing.json")));
         // only the replays to open count, so a sync with nothing new shows 0 / 0 rather than 0 / every replay
         let todo: Vec<(PathBuf, (u64, SystemTime))> = files
-            .into_iter()
+            .iter()
             .filter(|f| f.file_name().and_then(|n| n.to_str()).and_then(replay_id)
                 .is_some_and(|id| read_now(id, floor) && (!known.contains_key(id) || (!self.seen_blocked && !noted(id)))))
             .filter_map(|f| {
-                let now = file_stamp(&f)?;
-                (self.tried.get(&f) != Some(&now) && self.tried_test.get(&f) != Some(&(now, catalog_stamp))).then_some((f, now))
+                let now = file_stamp(f)?;
+                (self.tried.get(f) != Some(&now) && self.tried_test.get(f) != Some(&(now, catalog_stamp))).then(|| (f.clone(), now))
             })
             .collect();
         self.progress.done.store(0, Ordering::Relaxed);
@@ -244,10 +241,23 @@ impl Store {
             // The startup mode recheck runs before this sync. A different recorder's training
             // battle at the same second must not mark our random battle as non-random in seen.
             let owner = known.get(id).copied().flatten();
-            let multiple = replay_by_id.get(id).is_some_and(Option::is_none);
-            if (has_row || multiple || !crate::arena::random_json(&arena)) && !matches_recorder(log_dir, id, owner, &arena, &results) {
-                self.progress.done.fetch_add(1, Ordering::Relaxed);
-                continue;
+            let multiple = copies.contains_key(id);
+            if has_row || multiple || !crate::arena::random_json(&arena) {
+                let raw = &results["accountDBID"];
+                let recorder = raw.as_i64().or_else(|| raw.as_str()?.parse().ok()).filter(|&a| a > 0);
+                match matches_recorder(log_dir, id, owner, recorder, arena["playerName"].as_str()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.tried.insert(file, now);
+                        self.progress.done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(_) => {
+                        // A locked log can still confirm this replay on the next sync.
+                        self.progress.done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
             }
             let noted = seen.as_ref().map_or(Ok(true), |s| s.try_record(&arena, &results, id));
             self.seen_blocked |= noted.is_err();
@@ -295,6 +305,22 @@ impl Store {
             }
             false
         };
+        // Same-second files can be copies or different players' battles. For multiple files
+        // require a readable, identical recorder on every header, once per sync for both passes.
+        let mut checked = HashMap::new();
+        let mut header = |id: &str| {
+            let (&id, &path) = replay_by_id.get_key_value(id)?;
+            let Some(others) = copies.get(id) else { return replay::header_info(path) };
+            checked.entry(id).or_insert_with(|| {
+                let (account, name) = replay::header_info(path)?;
+                let owner = account?;
+                // A local log can identify a different player, or still be locked by the game.
+                if !matches_recorder(log_dir, id, None, account, name.as_deref()).ok()? {
+                    return None;
+                }
+                others.iter().all(|p| replay::owner_account(p) == Some(owner)).then_some((account, name))
+            }).clone()
+        };
         let mut filled_any = false;
         for row in self.rows.iter_mut().filter(|r| r.owner_inferred || r.account.is_none() || r.region.is_none() || r.name.is_none()) {
             if let Some(battle) = crate::history::first_battle(log_dir, &row.id) {
@@ -311,14 +337,12 @@ impl Store {
                     }
                 }
             }
-            if let Some(Some(path)) = replay_by_id.get(&row.id) {
-                if let Some((acc, name)) = replay::header_info(path) {
-                    if row.owner_inferred || row.account.zip(acc).is_none_or(|(a, b)| a == b) {
-                        filled_any |= confirm(row, acc);
-                        if row.name.is_none() && name.is_some() {
-                            row.name = name;
-                            filled_any = true;
-                        }
+            if let Some((acc, name)) = header(&row.id) {
+                if row.owner_inferred || row.account.zip(acc).is_none_or(|(a, b)| a == b) {
+                    filled_any |= confirm(row, acc);
+                    if row.name.is_none() && name.is_some() {
+                        row.name = name;
+                        filled_any = true;
                     }
                 }
             }
@@ -396,11 +420,11 @@ impl Store {
             let room = crate::history::first_battle(log_dir, &row.id)
                 .and_then(|b| log::room_from_battle(&b, row.account.unwrap_or(0)))
                 .or_else(|| {
-                    replay_by_id
-                        .get(&row.id)
-                        .and_then(Option::as_ref)
-                        .and_then(|p| replay::header_arena(p))
-                        .and_then(|a| room_from_arena(&a, |sid| catalog.tier(sid)))
+                    let path = replay_by_id.get(row.id.as_str())?;
+                    if copies.contains_key(row.id.as_str()) && header(&row.id)?.0 != row.account {
+                        return None;
+                    }
+                    room_from_arena(&replay::header_arena(path)?, |sid| catalog.tier(sid))
                 });
             if let Some(room) = room {
                 row.room = Some(room);
@@ -1108,6 +1132,68 @@ mod tests {
     }
 
     #[test]
+    fn same_second_foreign_replay_is_read_once_until_it_changes() {
+        let dir = temp("foreign-tried");
+        let id = "20261212_031000";
+        let file = dir.join(format!("{id}_x.wowsreplay"));
+        std::fs::write(&file, "other").unwrap();
+        let dirs = std::slice::from_ref(&dir);
+        let a = arena("15,11,0,1");
+        let result = |who| packet(who, 0, vec![player(who, 0, 0, true, 700.)]);
+        let path = dir.join("recent.jsonl");
+        let row = digest::row(&a, &result(1), id).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+        let seen = Arc::new(crate::seen::Table::open(dir.join(crate::seen::FILE)));
+        let mut store = Store::open(path).with_seen(seen.clone());
+        let reads = Cell::new(0);
+        let read = |p: &Path| {
+            reads.set(reads.get() + 1);
+            let who = if std::fs::read(p)? == b"other" { 2 } else { 1 };
+            Ok((a.clone(), Some(result(who))))
+        };
+        for _ in 0..6 {
+            assert_eq!(store.sync_with(dirs, &dir, &read).unwrap(), 0);
+        }
+        assert!(!seen.has(id));
+        assert_eq!(reads.get(), 1);
+        // Replacing the file with our own recording must still backfill the seen table.
+        std::fs::write(&file, "mine").unwrap();
+        store.sync_with(dirs, &dir, &read).unwrap();
+        assert_eq!(reads.get(), 2);
+        assert!(seen.has(id));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_owner_log_does_not_cache_a_recorder_mismatch() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("locked-owner");
+        let id = "20261212_031000";
+        std::fs::write(dir.join(format!("{id}_x.wowsreplay")), "done").unwrap();
+        let log = dir.join(format!("{id}.jsonl"));
+        let head = serde_json::json!({"battle":{"allies":{"players":[{"is_self":true,"account_id":"1"}]}}});
+        std::fs::write(&log, format!("{head}\n")).unwrap();
+        let a = arena("15,11,0,1");
+        let r = packet(1, 0, vec![player(1, 0, 0, true, 700.)]);
+        let mut row = digest::row(&a, &r, id).unwrap();
+        row.account = None;
+        let path = dir.join("recent.jsonl");
+        std::fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+        let seen = Arc::new(crate::seen::Table::open(dir.join(crate::seen::FILE)));
+        let mut store = Store::open(path).with_seen(seen.clone());
+        let dirs = std::slice::from_ref(&dir);
+        let read = |_: &Path| Ok((a.clone(), Some(r.clone())));
+        let lock = std::fs::File::options().read(true).share_mode(0).open(&log).unwrap();
+        store.sync_with(dirs, &dir, &read).unwrap();
+        assert!(!seen.has(id));
+        drop(lock);
+        store.sync_with(dirs, &dir, &read).unwrap();
+        assert!(seen.has(id));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_replay_goes_into_the_seen_table_once() {
         let dir = temp("seen");
         std::fs::write(dir.join("20261212_031000_x.wowsreplay"), "done").unwrap();
@@ -1361,6 +1447,69 @@ mod tests {
         assert_eq!(sync(&mut Store::open(early))[0], (false, me, Some(2)), "there at the start: both at once");
         assert_eq!(sync(&mut store)[0], (false, me, Some(2)));
         assert_eq!(sync(&mut Store::open(path.clone()))[0], (false, me, Some(2)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matching_replay_copies_confirm_the_owner_and_room_only_when_all_headers_agree() {
+        let dir = temp("matching-copies");
+        let path = dir.join("recent.jsonl");
+        let id = "20261214_100000";
+        let (me, guess) = (500_000_901, 2_000_000_910);
+        let mut row = digest::row(&arena("15,11,0,1"), &packet(1, 1, vec![player(1, 0, 0, true, 700.0)]), id).unwrap();
+        (row.account, row.owner_inferred, row.room) = (Some(guess), true, None);
+        (row.region, row.name) = (Some(crate::game::Region::Asia), Some("guess".into()));
+        std::fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+
+        let header = |owner: &str| {
+            let mut bytes = vec![0x12, 0x32, 0x34, 0x11];
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            let arena = br#"{"playerName":"me","vehicles":[{"relation":0,"shipId":3248404240},{"relation":2,"shipId":4276041424}]}"#;
+            for block in [arena.as_slice(), b"{}", owner.as_bytes()] {
+                bytes.extend_from_slice(&(block.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(block);
+            }
+            bytes
+        };
+        let first = dir.join(format!("{id}_first.wowsreplay"));
+        let second = dir.join(format!("{id}_second.wowsreplay"));
+        std::fs::write(&first, header("500000901.1")).unwrap();
+        let mut store = Store::open(path.clone());
+        let sync = |s: &mut Store| {
+            s.sync_with(std::slice::from_ref(&dir), &dir, &|_| panic!("headers suffice for an existing row")).unwrap();
+        };
+        for other in [header("2000000910.1"), header(""), b"truncated".to_vec()] {
+            std::fs::write(&second, other).unwrap();
+            sync(&mut store);
+            let r = &store.rows()[0];
+            assert_eq!((r.account, r.owner_inferred, r.room), (Some(guess), true, None));
+        }
+
+        std::fs::copy(first, second).unwrap();
+        #[cfg(windows)]
+        {
+            // Equal headers do not prove ownership while the local log is locked.
+            use std::os::windows::fs::OpenOptionsExt;
+            let log = dir.join(format!("{id}.jsonl"));
+            let head = serde_json::json!({"battle":{"allies":{"players":[{"is_self":true,"account_id":guess}]}}});
+            std::fs::write(&log, format!("{head}\n")).unwrap();
+            let lock = std::fs::File::options().read(true).share_mode(0).open(&log).unwrap();
+            let mut locked = Store::open(path.clone());
+            sync(&mut locked);
+            let r = &locked.rows()[0];
+            assert_eq!((r.account, r.owner_inferred, r.room), (Some(guess), true, None));
+            drop(lock);
+            sync(&mut locked);
+            let r = &locked.rows()[0];
+            assert_eq!((r.account, r.owner_inferred, r.room), (Some(guess), false, None));
+            std::fs::remove_file(log).unwrap();
+        }
+        sync(&mut store);
+        let reopened = Store::open(path);
+        let r = &reopened.rows()[0];
+        assert_eq!((r.account, r.owner_inferred), (Some(me), false));
+        assert_eq!((r.region, r.name.as_deref()), (Some(crate::game::Region::Eu), Some("me")));
+        assert_eq!(r.room, Some(TierRoom { my: 8, top: 10, min: 8, higher: 1 }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

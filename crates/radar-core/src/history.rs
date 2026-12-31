@@ -1743,12 +1743,17 @@ fn unrecorded_label(arena: &Value) -> &str {
     }
 }
 
+enum ModeReplay {
+    Unfinished,
+    Foreign,
+    Finished(Value, Value),
+}
+
 /// The timestamp alone cannot authorize moving a log. Keep the usual one-random-replay
 /// path cheap, but check the recorder before a replay can remove a battle or change seen.
-fn mode_replay(files: &[PathBuf], mut log: Option<(&Path, &str)>) -> anyhow::Result<Option<(Value, Value)>> {
-    let mut selected: Option<(Value, Value)> = None;
+fn mode_replay(files: &[PathBuf], mut log: Option<(&Path, &str)>) -> anyhow::Result<ModeReplay> {
+    let mut selected = ModeReplay::Unfinished;
     let (mut owner, mut name) = (None, None);
-    let mut foreign = false;
     for file in files {
         let (arena, stream) = match replay::read(file) {
             Ok(pair) => pair,
@@ -1757,7 +1762,7 @@ fn mode_replay(files: &[PathBuf], mut log: Option<(&Path, &str)>) -> anyhow::Res
         };
         let Some(results) = replay::results(&stream) else { continue };
         if files.len() == 1 && crate::arena::random_json(&arena) && crate::arena::recorded_json(&arena) {
-            return Ok(Some((arena, results)));
+            return Ok(ModeReplay::Finished(arena, results));
         }
         if let Some((logs, id)) = log.take() {
             if let Some(head) = try_read_head(logs, id)? {
@@ -1775,10 +1780,12 @@ fn mode_replay(files: &[PathBuf], mut log: Option<(&Path, &str)>) -> anyhow::Res
             None => name.as_deref().zip(player).is_none_or(|(a, b)| a == b),
         };
         if !same {
-            foreign = true;
+            if matches!(selected, ModeReplay::Unfinished) {
+                selected = ModeReplay::Foreign;
+            }
             continue;
         }
-        if let Some((prior, packet)) = &selected {
+        if let ModeReplay::Finished(prior, packet) = &selected {
             anyhow::ensure!(
                 packet["arenaUniqueID"] == results["arenaUniqueID"]
                     && packet["accountDBID"] == results["accountDBID"]
@@ -1787,10 +1794,9 @@ fn mode_replay(files: &[PathBuf], mut log: Option<(&Path, &str)>) -> anyhow::Res
                 "同一秒有不同对局，保留原记录"
             );
         } else {
-            selected = Some((arena, results));
+            selected = ModeReplay::Finished(arena, results);
         }
     }
-    anyhow::ensure!(selected.is_some() || !foreign, "录像和日志的玩家不同，保留原记录");
     Ok(selected)
 }
 
@@ -1833,7 +1839,8 @@ pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::T
             continue;
         }
         let finished = match mode_replay(copies, has_log.then_some((logs, id.as_str()))) {
-            Ok(pair) => pair,
+            Ok(ModeReplay::Unfinished) => continue, // The log alone can still tell us the mode.
+            Ok(result) => result,
             Err(e) => {
                 eprintln!("{id}: 模式复查暂缓，下次再试: {e}");
                 report.deferred = true;
@@ -1841,8 +1848,9 @@ pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::T
                 continue;
             }
         };
-        if let Some((arena, results)) = finished {
-            handled.insert(id.clone());
+        // A different recorder is conclusive. Leave the log and seen intact without retrying on every startup.
+        handled.insert(id.clone());
+        if let ModeReplay::Finished(arena, results) = finished {
             let recorded = crate::arena::recorded_json(&arena);
             if !recorded || (needs_seen && !crate::arena::random_json(&arena)) {
                 // Keep the log available for a retry until seen has the correction on disk.
@@ -3072,12 +3080,33 @@ mod tests {
         let dirs = [foreign.clone(), own.clone()];
         run("foreign-first", me.clone(), &dirs, false, true);
         run("own-first", me.clone(), &[own, foreign.clone()], false, true);
-        run("only-foreign", me, &dirs[..1], false, false);
+        run("only-foreign", me, &dirs[..1], false, true);
         run("anonymous", json!({"is_self":true}), &dirs, false, false);
         run("legacy-name", json!({"is_self":true,"name":"b"}), &dirs, true, true);
         std::fs::write(foreign.join(format!("{id}_another.korablireplay")), other).unwrap();
         run("same-room-twice", json!({"is_self":true,"account_id":"8"}), &dirs, true, true);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recheck_finishes_when_only_a_different_players_replay_exists() {
+        let (dir, _) = aged_logs("history-mode-foreign");
+        let (logs, files) = (dir.join("live-log"), dir.join("replays"));
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::create_dir(&files).unwrap();
+        let id = "20261218_050200";
+        let log = log_file(&logs, id);
+        let head = json!({"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"account_id":"8"}]}}});
+        std::fs::write(&log, format!("{head}\n")).unwrap();
+        // The finished training room belongs to account 7, not the owner of the log.
+        std::fs::write(files.join(format!("{id}_other.korablireplay")), replay::training_room(true)).unwrap();
+        let seen = crate::seen::Table::open(dir.join(crate::seen::FILE));
+        let report = recheck_modes(&logs, std::slice::from_ref(&files), &seen);
+        assert!(!report.deferred && report.removed.is_empty(), "{report:?}");
+        assert!(log.exists() && !seen.not_random(id));
+        mark_modes_checked(&logs, &report);
+        assert!(dir.join(MODES_CHECKED).is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]

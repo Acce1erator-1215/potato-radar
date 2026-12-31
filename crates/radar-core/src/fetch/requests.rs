@@ -34,14 +34,17 @@ pub async fn clan_info(http: &Http, region: Region, clan_id: i64) -> Result<Opti
 
 /// ships/stats of the public API: every ship of one account.
 pub(super) async fn ship_stats(
-    http: &Http, region: Region, id: &str, ship_id: Option<u64>, replacing: bool,
+    http: &Http, region: Region, id: &str, ship_id: Option<u64>, zero_battles: bool, replacing: bool,
 ) -> Result<(HashMap<String, Combat>, super::evidence::ShipEvidence)> {
     let fields = "ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.survived_battles";
     let v = http.wg_json(&http.wg_url(region, "ships/stats", &[("account_id", id), ("fields", fields)])?).await?;
     let at = super::evidence::now();
-    let records = &v["data"][id];
-    // An explicit [] is a fleet with no ships. A missing or null entry tells us nothing.
     let unavailable = || api::busy("单舰战绩暂不可用");
+    let records = v["data"].get(id).ok_or_else(unavailable)?;
+    // For a new account WG can return an explicit null instead of an empty fleet.
+    if zero_battles && records.is_null() {
+        return Ok((HashMap::new(), super::evidence::ShipEvidence::read(None, at, true)));
+    }
     let list = records.as_array().ok_or_else(unavailable)?;
     let mut seen = std::collections::HashSet::new();
     let bounded = list.len() <= 2048;
@@ -127,7 +130,7 @@ mod tests {
             ]}});
             (Duration::ZERO, Some(v))
         }));
-        let (ships, raw) = crate::fetch::tests::paused().block_on(ship_stats(&http, Region::Asia, "1", Some(99), false)).unwrap();
+        let (ships, raw) = crate::fetch::tests::paused().block_on(ship_stats(&http, Region::Asia, "1", Some(99), false, false)).unwrap();
         assert_eq!(ships["99"].battles, 7); // unchanged legacy row
         assert_eq!(raw.raw, Some(Value::Null));
         use crate::fetch::{RawPlayer, Status};

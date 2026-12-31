@@ -282,9 +282,9 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
         }
         .boxed()
     };
-    let ships_job = |i: usize, id: String| async move {
+    let ships_job = |i: usize, id: String, zero_battles: bool| async move {
         let replacing = plan.bases.get(i).is_some_and(Option::is_some);
-        Step::Ships(i, ship_stats(wg, region, &id, plan.players[i].evidence.ship_id, replacing).await)
+        Step::Ships(i, ship_stats(wg, region, &id, plan.players[i].evidence.ship_id, zero_battles, replacing).await)
     }.boxed();
     let report_stats = |p: &RawPlayer| {
         let mut fresh = p.clone();
@@ -347,7 +347,7 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     }
                     // a refetched player: account/info answered last time, only ships/stats did not
                     (_, Some(id)) if p.overall.battles > 0 => {
-                        work.push(ships_job(i, id));
+                        work.push(ships_job(i, id, false));
                         None
                     }
                     _ => {
@@ -405,7 +405,10 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     }
                     if accepted && players[i].status == Status::Ready {
                         // the row is complete only with its per-ship stats (PR, average tier and the ship score need them)
-                        work.push(ships_job(i, id));
+                        // A missing or invalid total can also parse to zero. Require WG's explicit count.
+                        let pvp = &account["statistics"]["pvp"];
+                        let zero_battles = pvp["battles"].as_u64() == Some(0) && evidence::five(pvp);
+                        work.push(ships_job(i, id, zero_battles));
                         continue;
                     }
                     players[i].evidence.received_at = evidence::now();
@@ -474,6 +477,46 @@ mod tests {
     use super::*;
     use crate::api::{ApiConfig, Http};
     use crate::fetch::tests::{clients, paused, quick_http};
+
+    #[test]
+    fn wg_null_ship_list_is_empty_only_for_a_confirmed_zero_battle_account() {
+        use serde_json::json;
+        let run = |pvp: Value, ships: Value| {
+            let mut http = quick_http();
+            http.answer = Some(Arc::new(move |url: &str| {
+                let data = if url.contains("account/info") {
+                    json!({"1":{"statistics":{"pvp":pvp}}})
+                } else if url.contains("ships/stats") {
+                    ships.clone()
+                } else {
+                    return (Duration::ZERO, None); // vortex down
+                };
+                (Duration::ZERO, Some(json!({"status":"ok","data":data})))
+            }));
+            let opts = Options::default();
+            let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["Synthetic".to_string()], opts, crate::cache::KEEP_SECS);
+            plan.players[0].account_id = Some("1".into());
+            let mut row = plan.players[0].clone();
+            paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, opts, |_, update| row.apply(update)));
+            row
+        };
+        let row = run(json!({"battles":0}), json!({"1":null}));
+        assert_eq!(row.status, Status::Ready);
+        assert_eq!(row.overall.battles, 0);
+        assert!(row.ships.is_empty() && row.pending.is_empty() && row.error.is_none() && !row.transient);
+
+        for (pvp, ships) in [
+            (json!({"battles":12}), json!({"1":null})),
+            (json!({}), json!({"1":null})),
+            (json!({"battles":0,"wins":1}), json!({"1":null})),
+            (json!({"battles":0}), json!({"2":null})),
+            (json!({"battles":0}), json!({"1":{}})),
+        ] {
+            let row = run(pvp, ships);
+            assert_eq!(row.status, Status::Unavailable);
+            assert!(row.transient && row.error.is_some());
+        }
+    }
 
     #[test]
     fn a_wg_refresh_needs_the_accounts_ship_list_before_replacing_cached_stats() {
