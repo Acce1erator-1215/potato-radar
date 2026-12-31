@@ -711,12 +711,13 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         };
         // read from disk on every call: the past battles with their results, or one battle's win-rate curve or players
         let history = move |path: &str| {
+            let query = RecentQuery::new;
             let (base, account) = split_account_query(path);
             if base == http::LAYOUT {
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
             if base == "/recent" {
-                return recent_json(&store, &importing, &replays, &data, RecentQuery::new(&local_now(), account)).ok();
+                return recent_json(&store, &importing, &replays, &data, query(&local_now(), account)).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -1027,6 +1028,35 @@ fn tick_refresh(
     refresher.tick(relay, cfg);
 }
 
+// Keep only references in the sorted index. Each brief can be dropped as soon as it
+// has been written, even if the account has thousands of battles.
+struct RecentBattle<'a> {
+    row: &'a Row,
+    verdict: &'static str,
+    expected: &'a expected::ExpectedMap,
+}
+
+impl serde::Serialize for RecentBattle<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Entry {
+            #[serde(flatten)]
+            brief: summary::Brief,
+            // In period cards Brief omits the default mode. The battle index always includes it.
+            #[serde(rename = "mode", skip_serializing_if = "Option::is_none")]
+            pvp_mode: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mistakes: Option<radar_core::recent::Mistakes>,
+        }
+        Entry {
+            brief: summary::brief(self.row, self.verdict, self.expected),
+            pvp_mode: (self.row.mode == "pvp").then_some("pvp"),
+            mistakes: self.row.log.mistakes.filter(|_| self.row.mode == "clan"),
+        }
+        .serialize(serializer)
+    }
+}
+
 /// `recent.jsonl`, and a copy of its rows that a request reads without waiting for a sync: the HTTP loop serves one
 /// connection at a time, so /battle and /live would hang behind it.
 pub(crate) struct Recent {
@@ -1121,21 +1151,21 @@ impl Recent {
 struct RecentQuery<'a> {
     now: &'a str,
     account: Option<i64>,
+    days: i64,
 }
 
 impl<'a> RecentQuery<'a> {
     fn new(now: &'a str, account: Option<i64>) -> Self {
-        Self { now, account }
+        Self { now, account, days: summary::DAYS }
     }
 }
 
-// Serialize directly to the HTTP body without first allocating a JSON tree for every battle.
 #[derive(serde::Serialize)]
-struct RecentReply<'a> {
+struct RecentReply<'a, B> {
     history_revision: u64,
     summary: &'a summary::Summary,
     summaries: BTreeMap<&'static str, &'a summary::Summary>,
-    battles: BTreeMap<&'a str, RecentBattle<'a>>,
+    battles: B,
     ships: serde_json::Map<String, serde_json::Value>,
     portrait: radar_core::recent::portrait::Portrait,
     accounts: Vec<serde_json::Value>,
@@ -1146,35 +1176,8 @@ struct RecentReply<'a> {
     import: serde_json::Value,
     import_last: serde_json::Value,
     unread_before: Option<String>,
-}
-
-// Keep only references in the sorted index. Each brief can be dropped as soon as it
-// has been written, even if the account has thousands of battles.
-struct RecentBattle<'a> {
-    row: &'a Row,
-    verdict: &'static str,
-    expected: &'a expected::ExpectedMap,
-}
-
-impl serde::Serialize for RecentBattle<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(serde::Serialize)]
-        struct Entry {
-            #[serde(flatten)]
-            brief: summary::Brief,
-            // In period cards Brief omits the default mode. The battle index always includes it.
-            #[serde(rename = "mode", skip_serializing_if = "Option::is_none")]
-            pvp_mode: Option<&'static str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            mistakes: Option<radar_core::recent::Mistakes>,
-        }
-        Entry {
-            brief: summary::brief(self.row, self.verdict, self.expected),
-            pvp_mode: (self.row.mode == "pvp").then_some("pvp"),
-            mistakes: self.row.log.mistakes.filter(|_| self.row.mode == "clan"),
-        }
-        .serialize(serializer)
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_days: Option<i64>,
 }
 
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
@@ -1183,7 +1186,7 @@ impl serde::Serialize for RecentBattle<'_> {
 /// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
 /// rows without an account belong to the one last played.
 fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, query: RecentQuery<'_>) -> serde_json::Result<String> {
-    let RecentQuery { now, account } = query;
+    let RecentQuery { now, account, days } = query;
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
@@ -1227,32 +1230,36 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
     let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
     accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let default_id = accounts.first().map(|a| a.0);
+    let summarize = summary::summary_of;
     let selected = if account == Some(ALL) { None } else { account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id) };
     let rows: Vec<Row> = match selected {
         Some(sel) => all_rows.into_iter().filter(|r| r.account == Some(sel) || (r.account.is_none() && Some(sel) == default_id)).collect(),
         None => all_rows,
     };
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
-    let summary = summary::summary(&rows, now, &expected);
-    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summary::summary_of(&rows, now, &expected, "ranked"));
-    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summary::summary_of(&rows, now, &expected, "clan"));
+    let summary = summarize(&rows, now, &expected, "pvp");
+    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summarize(&rows, now, &expected, "ranked"));
+    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summarize(&rows, now, &expected, "clan"));
 
     // Index every mode for history, even when the current summary has no battles.
-    let pvp = rows.iter().any(|r| r.mode == "pvp").then_some(&summary);
     let mut summaries = BTreeMap::new();
-    let mut verdicts = HashMap::new();
+    let mut verdicts: HashMap<&str, &'static str> = HashMap::new();
+    let pvp = rows.iter().any(|r| r.mode == "pvp").then_some(&summary);
     for (mode, card) in [("pvp", pvp), ("ranked", ranked.as_ref()), ("clan", clan.as_ref())] {
         if let Some(card) = card {
             verdicts.extend(card.verdicts.iter().map(|(id, &v)| (id.as_str(), v)));
             summaries.insert(mode, card);
         }
     }
-    let battles = rows.iter().filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked" | "clan")).map(|row| {
-        let verdict = verdicts.get(row.id.as_str()).copied().unwrap_or("");
-        (row.id.as_str(), RecentBattle { row, verdict, expected: &expected })
-    }).collect();
-
-    // Resolve each ship only once, keeping distinct keys for WG and Lesta.
+    let battles = rows
+        .iter()
+        .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked" | "clan"))
+        .map(|r| {
+            let verdict = verdicts.get(r.id.as_str()).copied().unwrap_or("");
+            (r.id.as_str(), RecentBattle { row: r, verdict, expected: &expected })
+        })
+        .collect::<BTreeMap<_, _>>();
+    // each row's ship in its realm's table, by the client version it was played on (an id can be two ships)
     let tables = [false, true].map(|lesta| ships::Catalog::load_for(Some(data.join("ships-extra.json")), lesta));
     let mut ships = serde_json::Map::new();
     for r in &rows {
@@ -1281,6 +1288,7 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
         summary: &summary, summaries, battles, ships, portrait, accounts: accounts_json,
         account: selected, now, syncing, sync, import: importing.json(p),
         import_last: importing.last_json(), unread_before: store::unread_prompt(data),
+        stats_days: (days != summary::DAYS).then_some(days),
     })
 }
 
