@@ -1416,6 +1416,8 @@ fn every_region_has_its_tip() {
     };
     let mut two = answer();
     two_accounts(&mut two, Some(0));
+    let mut month = answer();
+    month.answer.stats_days = Some(30);
     let mut look = |m: &Model| {
         let mut views: Vec<(Lists, View)> = [Tab::Focus, Tab::Roster, Tab::Numbers, Tab::History, Tab::Settings, Tab::Stats].into_iter().map(|tab| (lists(&got, &history), View { tab, open: Some((false, 0)), ..view() })).collect();
         for day in days.iter().map(|d| Some(*d)).chain([None]) {
@@ -1423,6 +1425,7 @@ fn every_region_has_its_tip() {
             views.push((lists(&got, &history), View { tab: Tab::Stats, stats, ..view() }));
         }
         views.push((lists(&two, &history), View { tab: Tab::Stats, ..view() }));
+        views.push((lists(&month, &history), View { tab: Tab::Stats, ..view() }));
         for mode in [recent::BattleMode::Ranked, recent::BattleMode::Clan] {
             views.push((lists(&got, &history), View { tab: Tab::Stats, mode, ..view() }));
             views.push((lists(&got, &history), View { tab: Tab::History, mode, ..view() }));
@@ -1683,7 +1686,7 @@ fn every_region_has_its_tip() {
     novice.overall.as_mut().unwrap().battles = 1.;
     look(&Model { battle: Some(few), ..Default::default() });
     // the keyed tips, and those in their own words: rows, tags, chart marks, table heads
-    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
+    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "period_point", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
     assert_eq!(seen, all);
     let mut left = left.into_inner();

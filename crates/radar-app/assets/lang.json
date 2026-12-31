@@ -3984,6 +3984,12 @@
 "平均経験値（勝利ボーナス込・プレ垢別）。",
 "每場平均經驗，含勝方加成，不含加值帳號。"
 ],
+"每周胜率": ["Weekly WR", "週間勝率", "每週勝率"],
+"每月胜率": ["Monthly WR", "月間勝率", "每月勝率"],
+"近 {} 天 · 周一起算": ["Last {} days · Weeks start Monday", "直近 {} 日間 · 月曜始まり", "近 {} 天 · 週一起算"],
+"{} 至 {} · {} 胜 / {} 场 · 胜率 {}": ["{} to {} · {} wins / {} battles · WR {}", "{} ～ {} · {} 勝 / {} 戦 · 勝率 {}", "{} 至 {} · {} 勝 / {} 場 · 勝率 {}"],
+"点左侧天数更改统计范围。超过 14 天只列合计，单日详情可从历史打开。": ["Select the day count to change the range. For more than 14 days, only the total is listed. Open History for individual days.", "左の日数を選ぶと集計期間を変更できます。15 日以上は合計のみ表示します。日別の詳細は履歴から確認できます。", "點左側天數更改統計範圍。超過 14 天只列合計，單日詳情可從歷史開啟。"],
+"按所选时段内的胜场和总场数计算胜率。只显示有对局的周或月，移到圆点上查看日期和场数。": ["Win rate is wins divided by battles in the selected range. Only weeks or months with battles are shown. Hover over a point for dates and counts.", "選択期間の勝数を戦闘数で割った勝率です。戦闘のある週や月のみ表示します。点にカーソルを合わせると日付と戦闘数を確認できます。", "依所選期間內的勝場與總場數計算勝率。只顯示有對局的週或月，移到圓點上查看日期和場數。"],
 "每日胜率": [
 "Daily WR",
 "日別勝率",

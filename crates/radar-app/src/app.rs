@@ -2021,6 +2021,9 @@ impl Radar {
     /// The rows of the day list, top down: the total, then the days newest first.
     fn day_index(&self, day: Option<Day>) -> f32 {
         let Some(day) = day else { return 0.0 };
+        if !self.shows_daily_list() {
+            return 1.0; // History opens just the total and this day.
+        }
         self.active_summary().and_then(|s| s.days.keys().rev().position(|k| k == day.as_str()))
             .map_or(0.0, |i| (i % view::stats::DAYS_PER_PAGE + 1) as f32)
     }

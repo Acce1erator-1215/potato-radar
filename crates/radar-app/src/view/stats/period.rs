@@ -7,8 +7,18 @@ pub(super) fn trigger(pen: &mut Pen, v: &View, name: &str, x: f32, c: f32, room:
     let ink = if v.stats.period_open || v.hover == Some(hit) { LINK } else { INK };
     let arrow = if v.pending_days.is_some() { "…" } else if v.stats.period_open { "▴" } else { "▾" };
     let label = format!("{name} {arrow}");
-    let fit = (size * room / pen.wide(&label, (size, 600, ink)).max(room)).max(11.0);
-    let width = mid_ell(pen, &label, x, c, room, (fit, 600, ink));
+    // A long translated label or four-digit battle count can crowd the arrow.
+    // Keep it visible even if the period itself has to be shortened.
+    let fit = (size * (room - 1.0) / pen.wide(&label, (size, 600, ink)).max(room - 1.0)).max(11.0);
+    let style = (fit, 600, ink);
+    let width = if pen.wide(&label, style) <= room {
+        mid_ell(pen, &label, x, c, room, style)
+    } else {
+        let tail = pen.wide(arrow, style) + 3.0;
+        let used = mid_ell(pen, name, x, c, (room - tail).max(0.0), style);
+        mid(pen, arrow, x + used + 3.0, c, Align::Left, style);
+        used + tail
+    };
     pen.hit(Rect::new(x - 4.0, c - 18.0, width + 8.0, 36.0), hit);
 }
 

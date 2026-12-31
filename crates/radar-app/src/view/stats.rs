@@ -3,6 +3,10 @@ use super::parts::*;
 use super::*;
 use crate::recent::{Answer, Card, Group};
 mod period;
+mod trend;
+
+/// The period the server returned controls this choice, including on sparse accounts.
+pub(crate) const DAILY_LIMIT: u16 = 14;
 
 pub(crate) const DAYS_PER_PAGE: usize = 7;
 
@@ -212,10 +216,18 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, per
         (false, false) => (16.0, &[92.0, 48.0, 0.0, 68.0, 72.0, 50.0]),
     };
     let (left, right) = pen.pane;
-    let pages = summary.days.len().div_ceil(DAYS_PER_PAGE);
+    let detailed = a.window_days() <= DAILY_LIMIT;
+    let pages = if detailed { summary.days.len().div_ceil(DAYS_PER_PAGE) } else { 1 };
     let page = v.stats.day_page.min(pages.saturating_sub(1));
-    let active_days = summary.days.keys().rev().skip(page * DAYS_PER_PAGE).take(DAYS_PER_PAGE);
-    let keys: Vec<_> = std::iter::once(None).chain(active_days.map(Some)).collect();
+    let mut keys = vec![None];
+    if detailed {
+        keys.extend(summary.days.keys().rev().skip(page * DAYS_PER_PAGE).take(DAYS_PER_PAGE).map(Some));
+    } else if let Some(day) = v.stats.day.or(v.stats.shown)
+        && let Some((key, _)) = summary.days.get_key_value(day.as_str())
+    {
+        // History can open a specific day even when the overview is grouped.
+        keys.push(Some(key));
+    }
     let bg = pen.card(top);
     let extra = period::picker(pen, v, a.window_days(), left + pad, top + 72.0, right - left - 2.0 * pad);
     let footer = top + 32.0 + 40.0 * keys.len() as f32 + extra;
@@ -223,7 +235,13 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, per
     let frame = Rect::new(left, top, right - left, height);
     pen.grow(bg, height);
     if pages > 1 { period::pager(pen, v, page, pages, footer); }
-    let col = grid(left + pad, right - pad, cols, 0.0);
+    let mut col = grid(left + pad, right - pad, cols, 0.0);
+    if !detailed {
+        // Leave the arrow visible beside a three-digit period and a four-digit count.
+        let spare = (col[2].1 - col[2].0 - 72.0).clamp(0.0, 42.0);
+        col[1].1 += spare;
+        col[2].0 += spare;
+    }
     let today = today(a);
     // the marker, under the rows
     let picked = keys.iter().position(|k| k.map(|k| Day::of(k)) == v.stats.day).unwrap_or(0) as f32;
@@ -238,7 +256,7 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, per
     let head = (15.0, 500, MUTE);
     let c = top + 16.0;
     let mode_name = crate::lang::t(mode.label());
-    pen.tip(Rect::new(left, top, frame.w, 32.0), "days");
+    pen.tip(Rect::new(left, top, frame.w, 32.0), if detailed { "days" } else { "period_total" });
     let (x, room) = (col[0].0, col[2].1 - col[0].0);
     if let Some(who) = account_label(a) {
         account_switch(pen, v, &format!("{who} · {mode_name}"), x, c, room);
@@ -365,6 +383,9 @@ fn summary_block(pen: &mut Pen, a: &Answer, card: &Card, one_day: bool, clan: bo
 fn chart(pen: &mut Pen, a: &Answer, summary: &recent::Summary, card: &Card, day: Option<&str>, clan: bool, logged: &HashMap<&str, &Past>, v: &View, y: f32) -> f32 {
     let place = recent::place(day, a.window_days());
     let Some(day) = day else {
+        if a.window_days() > DAILY_LIMIT {
+            return trend::draw(pen, summary, card, a.window_days(), clan, y);
+        }
         let top = heading(pen, y, "每日胜率", if clan { "daily_clan" } else { "daily" }, &[(place, false)], None, 0.0);
         return daily(pen, summary, card, clan, v, top);
     };
@@ -1099,6 +1120,44 @@ mod perf_tests {
         s.fit(100.0, 1e5);
         s.jump(at);
         s
+    }
+
+    #[test]
+    fn only_short_windows_offer_a_daily_list_and_clickable_points() {
+        for n in [1u16, 7, 14, 15, 30, 90, 91, 365] {
+            let mut a = recent::Answer { stats_days: Some(n), ..Default::default() };
+            for i in 0..n {
+                let date = recent::local_date(1_735_689_600 + u64::from(i) * 86_400);
+                let total = Group { battles: 8, wins: 3, win: 37.5, ..Default::default() };
+                a.summary.days.insert(date, Card { total, ..Default::default() });
+            }
+            let total = Group { battles: u32::from(n) * 8, wins: u32::from(n) * 3, win: 37.5, ..Default::default() };
+            a.summary.periods.insert("selected".into(), Some(Card { total, ..Default::default() }));
+            let got = Got { answer: a, down: false };
+            let d = lists(&got, &[]);
+            for (width, height) in [(480., 720.), (1060., 720.), (1366., 768.), (2560., 1440.)] {
+                for (lang, _) in Lang::ALL {
+                    let prefs = Prefs { lang, ..Default::default() };
+                    let v = View { tab: Tab::Stats, size: (width, height), prefs, ..Default::default() };
+                    let p = super::super::page(&Model::default(), &d, &v, &Flat);
+                    assert!(p.hits.iter().any(|h| h.1 == Hit::PeriodToggle));
+                    let has_days = p.hits.iter().any(|h| matches!(h.1, Hit::Day(Some(_))));
+                    assert_eq!(has_days, n <= 14);
+                    assert_eq!(p.hits.iter().any(|h| matches!(h.1, Hit::DayPage(_))), n == 14);
+                    if n > 14 {
+                        assert!(!p.tips.iter().any(|t| matches!(t.1, "daily_win" | "daily_wo")));
+                        let points = p.tips.iter().filter(|t| t.1 == "period_point").count();
+                        let expected = match n { 15 => 3, 30 => 5, 90 => 14, 91 => 4, 365 => 12, _ => unreachable!() };
+                        assert_eq!(points, expected, "{n} days at {width} in {lang:?}");
+                        let title = crate::lang::t(if n <= 90 { "每周胜率" } else { "每月胜率" });
+                        assert!(p.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, .. } if text == &*title)));
+                        assert!(p.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, .. } if text.ends_with('▾'))),
+                            "period arrow: {n} days at {width} in {lang:?}");
+                    }
+                }
+            }
+        }
+        crate::lang::set(Lang::Zh);
     }
 
     #[test]

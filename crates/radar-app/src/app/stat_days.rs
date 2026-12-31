@@ -66,8 +66,16 @@ impl Radar {
         });
     }
 
+    /// While a request is pending the visible data still belongs to the previous range.
+    pub(super) fn shows_daily_list(&self) -> bool {
+        self.recent.as_ref().is_some_and(|g| g.answer.window_days() <= view::stats::DAILY_LIMIT)
+    }
+
     pub(super) fn turn_day_page(&mut self, page: usize) {
-        if self.view.tab != Tab::Stats || self.active_summary().is_none_or(|s| page >= s.days.len().div_ceil(view::stats::DAYS_PER_PAGE)) {
+        if self.view.tab != Tab::Stats
+            || !self.shows_daily_list()
+            || self.active_summary().is_none_or(|s| page >= s.days.len().div_ceil(view::stats::DAYS_PER_PAGE))
+        {
             return;
         }
         let stats = &mut self.view.stats;
@@ -84,16 +92,22 @@ impl Radar {
         let Some(summary) = self.active_summary() else { return };
         let days = &summary.days;
         let size = view::stats::DAYS_PER_PAGE;
+        let detailed = self.shows_daily_list();
         if let Some(day) = self.view.stats.day {
-            if let Some(at) = days.keys().rev().position(|d| d == day.as_str()) {
-                self.view.stats.day_page = at / size;
+            let page = if detailed {
+                days.keys().rev().position(|d| d == day.as_str()).map(|i| i / size)
+            } else {
+                days.contains_key(day.as_str()).then_some(0)
+            };
+            if let Some(page) = page {
+                self.view.stats.day_page = page;
             } else {
                 let stats = &mut self.view.stats;
                 (stats.day_page, stats.day, stats.shown, stats.pick, stats.split) = (0, None, None, None, None);
                 self.marks.marker = None;
             }
         } else {
-            self.view.stats.day_page = self.view.stats.day_page.min(days.len().saturating_sub(1) / size);
+            self.view.stats.day_page = if detailed { self.view.stats.day_page.min(days.len().saturating_sub(1) / size) } else { 0 };
         }
     }
 }

@@ -768,6 +768,54 @@ fn period_pages_keep_totals_and_overflow_dates_reachable() {
 }
 
 #[test]
+fn sparse_long_period_keeps_history_day_access_and_returns_to_the_summary() {
+    let (tx, rx) = channel();
+    let mut r = radar(720.);
+    r.news = rx;
+    r.view.size = (1060., 720.);
+    r.settle();
+    let deliver = |r: &mut Radar, days| {
+        let mut a = answer().answer;
+        if days != 7 {
+            a.stats_days = Some(days);
+            let period = a.summary.periods["7d"].clone();
+            a.summary.periods.insert("selected".into(), period);
+        }
+        assert_eq!(r.selection.get().days, days);
+        tx.send(News::Recent(r.selection.get(), Some(a))).unwrap();
+        r.woken();
+        r.settle();
+    };
+    let day_hits = |r: &Radar| r.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::Day(Some(_)) | Hit::DayPage(_))).count();
+    // Both windows contain only two active days. The requested range decides the layout.
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(14));
+    deliver(&mut r, 14);
+    let daily = day_hits(&r);
+    assert!(daily >= 2);
+    r.press(Hit::PeriodToggle);
+    tx.send(News::PeriodText(r.filter_seq, "15".into())).unwrap();
+    r.woken();
+    r.settle();
+    assert_eq!((r.view.pending_days, day_hits(&r)), (Some(15), daily));
+    deliver(&mut r, 15);
+    assert_eq!(day_hits(&r), 0);
+
+    r.go(Tab::History);
+    r.settle();
+    let day = Day::of("2026-12-11");
+    r.press(Hit::DayLink(day));
+    assert_eq!((r.view.tab, r.view.stats.shown, day_hits(&r)), (Tab::Stats, Some(day), 1));
+    assert_eq!(r.marker().y, r.at(Hit::Day(Some(day))).unwrap().y);
+    r.press(Hit::Day(None));
+    assert_eq!((r.view.stats.shown, r.requested_days(), day_hits(&r)), (None, 15, 0));
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(7));
+    deliver(&mut r, 7);
+    assert_eq!(day_hits(&r), daily);
+}
+
+#[test]
 fn period_picker_and_paging_work_at_the_minimum_size() {
     for (lang, _) in Lang::ALL {
         let mut r = radar(400.);
