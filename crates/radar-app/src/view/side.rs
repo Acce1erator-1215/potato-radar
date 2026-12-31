@@ -979,7 +979,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         }
     }
     fade(&mut pen, &back, v.prefs.mini_opacity);
-    Page { scene: Scene { height: wanted, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted, pane: None, list: None, rows: None, ships: None, split_bounds: None, log: None, side: None, heights: [0.0; 3], has_bar: false, nav_bar: None }
+    Page { scene: Scene { height: wanted, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted, pane: None, list: None, rows: None, ships: None, log: None, side: None, heights: [0.0; 3], has_bar: false, nav_bar: None }
 }
 
 fn compact_warns(m: &Model) -> (Vec<String>, bool) {

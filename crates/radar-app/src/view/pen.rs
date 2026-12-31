@@ -30,7 +30,6 @@ pub(super) struct Pen<'a> {
     pub(super) list: Option<Bar>,
     pub(super) rows: Option<Bar>,
     pub(super) ships: Option<Bar>,
-    pub(super) split_bounds: Option<Rect>,
     /// The releases listed in the window about an update.
     pub(super) log: Option<Bar>,
     /// As drawn: the two tables of 战绩, and 胜率解读 under its heading.
@@ -84,7 +83,6 @@ impl<'a> Pen<'a> {
             list: None,
             rows: None,
             ships: None,
-            split_bounds: None,
             log: None,
             heights: [0.0; 3],
             said: Vec::new(),

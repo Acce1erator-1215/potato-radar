@@ -1690,403 +1690,84 @@ fn ape_default_migration_runs_once_and_preserves_custom_layout() {
     assert_eq!(r.view.prefs.group, Some(true));
 }
 
-
 #[test]
-fn ship_split_drills_into_the_same_rows_and_restores_both_scroll_positions() {
-    use view::history_filter::Field;
+fn ship_row_opens_the_whole_history_and_keeps_the_division_on_back() {
     let ship = Id::of("3552524080");
-    let mut r = radar(700.);
-    r.view.size.0 = 480.;
-    r.refresh_hist_days();
-    r.go(Tab::Stats);
-    r.settle();
-    let pane = r.bars.get()[0].unwrap();
-    r.view.pane.fit(pane.area.h, pane.content);
-    r.view.pane.jump(pane.content);
-    r.settle();
-    r.press(Hit::ShipSplit(ship));
-    let saved = (r.view.pane.offset(), r.view.stats.ships.offset());
-    assert!(saved.0 > 0.);
-    let visible = |r: &Radar| r.hist_days.iter().flat_map(|(_, rows)| rows).filter(|e| e.visible).map(|e| e.brief.clone()).collect::<Vec<_>>();
-    for (div, count) in [(1, 31), (2, 4), (3, 6)] {
-        r.press(Hit::SplitHistory(ship, div));
-        assert_eq!((r.view.tab, r.filters.count()), (Tab::History, 3));
-        let rows = visible(&r);
-        assert_eq!(rows.len(), count);
-        assert!(rows.iter().all(|b| b.ship == ship.as_str() && b.div == div));
-        if div == 1 {
-            r.press(Hit::HistoryFilter(FilterAction::Menu(Field::Result)));
-            r.press(Hit::HistoryFilter(FilterAction::Pick(2)));
-            r.refresh_hist_days();
-            r.settle();
-            let losses = visible(&r);
-            assert_eq!(losses.len(), 13);
-            assert!(losses.iter().all(|b| b.win == 0 && !b.is_draw()));
-            let hit = r.hits.borrow().iter().find_map(|(_, h)| matches!(h, Hit::Open(_)).then_some(*h)).unwrap();
-            r.press(hit);
-            r.press(Hit::Back);
-            assert_eq!(r.view.tab, Tab::History);
-            assert_eq!(visible(&r).len(), 13);
-        }
-        r.press(Hit::HistoryFilter(FilterAction::Return));
-        assert_eq!((r.view.tab, r.view.stats.split), (Tab::Stats, Some(ship)));
-        assert_eq!((r.view.pane.offset(), r.view.stats.ships.offset()), saved);
-        assert!(r.at(Hit::SplitHistory(ship, div)).is_some());
-    }
-    r.press(Hit::ShipSplit(ship));
-    assert!(r.view.stats.split.is_none());
-}
-
-#[test]
-fn history_search_blur_keeps_stable_clicks_and_rejects_old_results() {
-    use view::history_filter::Field;
-    let (tx, rx) = channel();
     let mut r = radar(720.);
-    r.news = rx;
-    r.refresh_hist_days();
-    r.go(Tab::History);
-    r.settle();
-    let hit = Hit::HistoryFilter;
-    let menu = |f| hit(FilterAction::Menu(f));
-    let blur_click = |r: &mut Radar, action: Hit, text: &str| {
-        // WM_KILLFOCUS posts the EDIT reply between button down and up.
-        let a = r.at(action).unwrap();
-        let (x, y) = (a.x + a.w / 2., a.y + a.h / 2.);
-        r.noting.store(true, Ordering::Release);
-        r.pointer(Pointer::Down, x, y);
-        tx.send(News::HistoryQuery(r.filter_seq, text.into())).unwrap();
-        r.woken();
-        r.pointer(Pointer::Up, x, y);
-        r.settle();
-        assert!(!r.noting.load(Ordering::Acquire));
-    };
-    r.press(hit(FilterAction::Toggle));
-    r.press(menu(Field::Ship));
-    r.press(hit(FilterAction::Next));
-    let ship = r.hits.borrow().iter().find_map(|(_, h)| matches!(h, Hit::HistoryFilter(FilterAction::Pick(_))).then_some(*h)).unwrap();
-    blur_click(&mut r, ship, "");
-    assert!(r.filters.ship.is_some());
-    r.press(hit(FilterAction::Clear));
-    r.press(menu(Field::Ship));
-    blur_click(&mut r, menu(Field::Map), "bismarck");
-    assert_eq!(r.filters.menu, Some(Field::Map));
-    assert!(r.filters.query.is_empty());
-    blur_click(&mut r, hit(FilterAction::Pick(1)), "no-match-at-all");
-    assert!(r.filters.map.is_none());
-    assert_eq!(r.filters.query, "no-match-at-all");
-    assert_eq!(r.filters.menu, Some(Field::Map));
-}
-
-#[test]
-fn history_search_anchor_moves_when_service_notice_appears() {
-    let (tx, rx) = channel();
-    let mut r = radar(720.);
-    r.news = rx;
-    r.refresh_hist_days();
-    r.go(Tab::History);
-    r.settle();
-    let hit = Hit::HistoryFilter;
-    r.press(hit(FilterAction::Toggle));
-    r.press(hit(FilterAction::Menu(view::history_filter::Field::Map)));
-    let before = r.at(hit(FilterAction::Search)).unwrap();
-    // Arm a pending editor without creating a real HWND or invoking the native dialog.
-    r.noting.store(true, Ordering::Release);
-    input::arm_multiline(&r.note_hwnd);
-    let pending = r.note_hwnd.load(Ordering::Acquire);
-    tx.send(News::Recent(None)).unwrap();
-    r.woken();
-    r.settle();
-    let after = r.at(hit(FilterAction::Search)).unwrap();
-    assert!(after.y > before.y);
-    assert_ne!(r.note_hwnd.load(Ordering::Acquire), pending, "native input left behind above its search field");
-}
-
-#[test]
-fn history_search_never_opens_a_clipped_native_editor() {
-    for lang in [Lang::Zh, Lang::Tw, Lang::Ja, Lang::En] {
-        let mut r = radar(400.);
-        r.view.size.0 = 480.;
-        r.view.prefs.lang = lang;
-        r.refresh_hist_days();
-        r.go(Tab::History);
-        r.settle();
-        let hit = Hit::HistoryFilter;
-        r.press(hit(FilterAction::Toggle));
-        r.press(hit(FilterAction::Menu(view::history_filter::Field::Ship)));
-        let field = r.at(hit(FilterAction::Search)).unwrap();
-        assert_eq!(field.h, 28.);
-        let pane = r.bars.get()[0].unwrap();
-        r.view.pane.fit(pane.area.h, pane.content);
-        r.view.pane.jump(field.y - pane.area.y + 10.);
-        r.settle();
-        assert!(r.at(hit(FilterAction::Search)).is_none_or(|a| a.h >= 27.5), "{lang:?}");
-    }
-}
-#[test]
-fn history_menu_from_a_temporary_mode_cannot_filter_the_first_recent_reply() {
-    let (tx, rx) = channel();
-    let mut r = Radar::bare(0, Box::new(Flat), rx, None, Saved::default());
-    r.view.size = (840., 720.);
-    let mut battle = crate::view::tests::fixture();
-    battle.mode = "ranked".into();
-    battle.date_time = "11.12.2026 18:00:00".into();
-    battle.map = "test_ranked_map".into();
-    let row = Past { replay_id: None, recovery: None, id: "20261211_180000".into(), battle, result: None, duration: None, account: None };
-    tx.send(News::History(0, Some(vec![row]))).unwrap();
-    r.woken();
-    r.go(Tab::History);
-    r.settle();
-    assert_eq!(r.shown_mode(), recent::BattleMode::Ranked);
-    let hit = Hit::HistoryFilter;
-    r.press(hit(FilterAction::Toggle));
-    r.press(hit(FilterAction::Menu(view::history_filter::Field::Map)));
-    let seq = r.filter_seq;
-    let choice = r.at(hit(FilterAction::Pick(1))).unwrap();
-    let (x, y) = (choice.x + 3., choice.y + 3.);
-    r.pointer(Pointer::Down, x, y);
-    tx.send(News::Recent(Some(answer().answer))).unwrap();
-    r.woken();
-    assert_eq!(r.shown_mode(), recent::BattleMode::Pvp);
-    r.pointer(Pointer::Up, x, y);
-    tx.send(News::HistoryQuery(seq, "old ranked search".into())).unwrap();
-    r.woken();
-    assert!(r.filters.map.is_none(), "an option belonging to the old mode was applied to the new mode");
-    assert!(r.filters.menu.is_none());
-    assert!(r.filters.query.is_empty());
-}
-
-#[test]
-fn ship_split_stays_visible_after_sorting_expanded_table() {
-    let mut r = radar(560.);
-    r.refresh_hist_days();
-    r.settle();
-    let pane = r.bars.get()[0].unwrap();
-    r.view.pane.fit(pane.area.h, pane.content);
-    r.view.pane.jump(pane.content);
-    r.settle();
-    let ship = Id::of("3552524080");
-    r.press(Hit::Fold(Table::Ships));
-    assert!(r.view.stats.open[1] && r.bars.get()[3].is_none());
-    r.press(Hit::ShipSplit(ship));
-    assert!(r.at(Hit::SplitHistory(ship, 3)).is_some());
-    let by_battles = Hit::Sort(Some(recent::By::Battles));
-    r.press(by_battles);
-    r.press(by_battles);
-    assert_eq!(r.view.stats.sort, Some((recent::By::Battles, false)));
-    assert_eq!(r.view.stats.split, Some(ship));
-    assert!(r.at(Hit::ShipSplit(ship)).is_some(), "sorting moved the expanded ship offscreen");
-    assert!(r.at(Hit::SplitHistory(ship, 3)).is_some(), "the breakdown must stay visible after sorting");
-}
-
-#[test]
-fn ship_split_follows_selected_last_ship_when_unfolding_and_back() {
-    let mut r = radar(560.);
-    r.refresh_hist_days();
-    r.settle();
-    let pane = r.bars.get()[0].unwrap();
-    r.view.pane.fit(pane.area.h, pane.content);
-    r.view.pane.jump(pane.content);
-    r.settle();
-    let ship = Id::of("3552524080");
-    r.press(Hit::ShipSplit(ship));
-    let by_battles = Hit::Sort(Some(recent::By::Battles));
-    r.press(by_battles);
-    r.press(by_battles);
-    let saved = (r.view.pane.offset(), r.view.stats.ships.offset());
-    assert!(saved.0 > 0. && saved.1 > 0.);
-    r.press(Hit::SplitHistory(ship, 3));
-    r.press(Hit::HistoryFilter(FilterAction::Return));
-    assert_eq!((r.view.pane.offset(), r.view.stats.ships.offset()), saved);
-    assert!(r.at(Hit::SplitHistory(ship, 3)).is_some());
-    r.press(Hit::Fold(Table::Ships));
-    assert!(r.view.stats.open[1]);
-    assert!(r.at(Hit::SplitHistory(ship, 3)).is_some(), "unfolding hid the selected ship");
-    r.press(Hit::Fold(Table::Ships));
-    assert!(!r.view.stats.open[1]);
-    assert!(r.at(Hit::SplitHistory(ship, 3)).is_some(), "folding hid the selected ship");
-}
-
-#[test]
-fn ship_split_changing_visible_ship_keeps_the_new_header_visible() {
-    let mut r = radar(560.);
-    r.settle();
-    let pane = r.bars.get()[0].unwrap();
-    r.view.pane.fit(pane.area.h, pane.content);
-    r.view.pane.jump(pane.content);
-    r.settle();
-    r.press(Hit::Fold(Table::Ships));
-    r.press(Hit::ShipSplit(Id::of("3552524080")));
-    let ship = Id::of("3763255280");
-    let target = r.at(Hit::ShipSplit(ship)).unwrap();
-    let pane = r.bars.get()[0].unwrap();
-    r.view.pane.jump(r.view.pane.offset() + target.y - pane.area.y - 10.);
-    r.settle();
-    r.press(Hit::ShipSplit(ship));
-    assert_eq!(r.view.stats.split, Some(ship));
-    assert!(r.at(Hit::ShipSplit(ship)).is_some(), "collapsing the first ship moved the second above the clip");
-    assert!(r.at(Hit::SplitHistory(ship, 1)).is_some());
-}
-
-#[test]
-fn ship_split_click_while_previous_day_is_fading_does_not_reopen_on_new_day() {
-    let mut r = radar(3000.);
-    let ship = Id::of("3552524080");
-    let day = Day::of("2026-12-11");
-    r.settle();
-    r.press(Hit::ShipSplit(ship));
-    r.click(Hit::Day(Some(day)));
-    r.frame();
-    assert_eq!((r.view.stats.shown, r.view.stats.day, r.view.stats.split), (None, Some(day), None));
-    if r.at(Hit::ShipSplit(ship)).is_some() {
-        r.press(Hit::ShipSplit(ship));
-    }
-    r.settle();
-    assert_eq!((r.view.stats.shown, r.view.stats.split), (Some(day), None));
-}
-
-#[test]
-fn history_search_does_not_hit_an_unpainted_result() {
-    let (tx, rx) = channel();
-    let mut r = radar(720.);
-    r.news = rx;
-    r.refresh_hist_days();
-    r.go(Tab::History);
-    r.settle();
-    let hit = Hit::HistoryFilter;
-    r.press(hit(FilterAction::Toggle));
-    r.press(hit(FilterAction::Menu(view::history_filter::Field::Ship)));
-    let first = r.at(hit(FilterAction::Pick(0))).unwrap();
-    // All is still painted while the wake and mouse messages drain in the same frame.
-    tx.send(News::HistoryQuery(r.filter_seq, "bismarck".into())).unwrap();
-    r.woken();
-    for kind in [Pointer::Down, Pointer::Up] {
-        r.pointer(kind, first.x + 8., first.y + 8.);
-    }
-    r.settle();
-    assert!(r.filters.ship.is_none() && r.filters.menu.is_some());
-    assert_eq!(r.filters.query, "bismarck");
-}
-
-#[test]
-fn ship_split_survives_a_resize_that_introduces_an_inner_scrollbar() {
-    let mut r = radar(560.);
-    r.refresh_hist_days();
-    r.settle();
-    r.press(Hit::Day(Some(Day::of("2026-12-10"))));
-    let pane = r.bars.get()[0].unwrap();
-    r.view.pane.fit(pane.area.h, pane.content);
-    r.view.pane.jump(pane.content);
-    r.settle();
-    let ship = Id::of("3539940816");
-    r.press(Hit::ShipSplit(ship));
-    assert!(r.bars.get()[3].is_none());
-    assert!(r.at(Hit::SplitHistory(ship, 2)).is_some());
-    r.tick(r.now + 1. / 60., (840., 440.), 1.);
-    r.settle();
-    assert!(r.bars.get()[3].is_some());
-    assert!(r.at(Hit::SplitHistory(ship, 2)).is_some(), "lost the breakdown when the ship table shrank");
-    // A later resize must not drag the user back after they scroll away.
-    r.view.pane.jump(0.);
-    r.settle();
-    r.tick(r.now + 1. / 60., (840., 560.), 1.);
-    r.settle();
-    assert_eq!(r.view.pane.offset(), 0.);
-}
-
-#[test]
-fn ship_split_returns_to_the_week_if_its_day_has_expired() {
-    let mut r = radar(700.);
-    let ship = Id::of("3552524080");
-    let day = Day::of("2026-12-11");
-    r.refresh_hist_days();
-    r.view.stats.day = Some(day);
-    r.view.stats.shown = Some(day);
-    r.view.stats.split = Some(ship);
-    r.click(Hit::SplitHistory(ship, 1));
-    r.settle();
-    r.recent.as_mut().unwrap().answer.summary.days.remove(day.as_str());
-    r.refresh_hist_days();
-    r.settle();
-    assert_eq!(r.hist_days.iter().flat_map(|d| &d.1).filter(|e| e.visible).count(), 8);
-    r.press(Hit::HistoryFilter(FilterAction::Return));
-    assert_eq!((r.view.stats.day, r.view.stats.shown), (None, None));
-    assert!(r.at(Hit::ShipSplit(ship)).is_some());
-}
-
-#[test]
-fn history_chooser_search_paging_stale_reply_and_empty_results() {
-    use view::history_filter::Field;
-    let (tx, rx) = channel();
-    let mut r = radar(720.);
-    r.news = rx;
-    r.view.prefs.lang = Lang::Tw;
-    r.refresh_hist_days();
-    r.go(Tab::History);
-    r.settle();
-    let hit = Hit::HistoryFilter;
-    r.press(hit(FilterAction::Toggle));
-    r.press(hit(FilterAction::Menu(Field::Ship)));
-    r.press(hit(FilterAction::Next));
-    assert!(r.at(hit(FilterAction::Prev)).is_some());
-    r.press(hit(FilterAction::Prev));
-    let seq = r.filter_seq;
-    tx.send(News::HistoryQuery(seq, "bismarck".into())).unwrap();
-    r.woken();
-    r.settle();
-    let options = |r: &Radar| r.hits.borrow().iter().filter_map(|(_, h)| matches!(h, Hit::HistoryFilter(FilterAction::Pick(_))).then_some(*h)).collect::<Vec<_>>();
-    let matches = options(&r);
-    assert_eq!(matches.len(), 1);
-    r.press(matches[0]);
-    assert_eq!(r.filters.ship.as_deref(), Some("3552524080"));
-    r.press(hit(FilterAction::Menu(Field::Map)));
-    tx.send(News::HistoryQuery(seq, "old name".into())).unwrap();
-    r.woken();
-    r.settle();
-    assert_eq!(r.filters.query, "");
-    tx.send(News::HistoryQuery(r.filter_seq, "north".into())).unwrap();
-    r.woken();
-    r.settle();
-    assert!(options(&r).len() > 1);
-    assert!(r.key_down(0x1B, 0));
-    r.settle();
-    assert!(r.filters.menu.is_none());
-    r.press(hit(FilterAction::Menu(Field::Result)));
-    r.press(hit(FilterAction::Pick(4))); // no pending battle for this ship
-    assert!(r.hist_days.iter().flat_map(|(_, rows)| rows).all(|e| !e.visible));
-    r.press(hit(FilterAction::Clear));
-    assert_eq!(r.filters.count(), 0);
-    assert!(r.hist_days.iter().flat_map(|(_, rows)| rows).all(|e| e.visible));
-    r.press(hit(FilterAction::Menu(Field::Date)));
-    r.press(hit(FilterAction::Pick(2)));
-    assert_eq!(r.filters.count(), 1);
-    r.press(Hit::Mode(recent::BattleMode::Ranked));
-    assert_eq!(r.filters.count(), 0);
-}
-
-#[test]
-fn ship_breakdown_uses_the_visible_day_and_resets_on_account_change() {
-    let mut r = radar(860.);
-    let ship = Id::of("3552524080");
-    let day = Day::of("2026-12-11");
+    r.view.size.0 = 1060.;
     let got = r.recent.as_mut().unwrap();
-    got.answer.accounts = vec![
-        recent::Account { id: 2_000_000_910, region: "ASIA".into(), name: "alpha".into() },
-        recent::Account { id: 500_000_901, region: "EU".into(), name: "bravo".into() },
-    ];
-    got.answer.account = Some(2_000_000_910);
+    // Keep the statistics cards intact. The third match is outside even the week.
+    got.answer.battles.clear();
+    for (id, day, div, key) in [
+        ("20261211_120000", "2026-12-11", 1, ship.as_str()),
+        ("20261210_120000", "2026-12-10", 2, ship.as_str()),
+        ("20261101_120000", "2026-11-01", 3, ship.as_str()),
+        ("20261209_120000", "2026-12-09", 1, "4276041424"),
+    ] {
+        got.answer.battles.insert(id.into(), recent::Brief {
+            id: id.into(), ship: key.into(), day: day.into(), t: "12:00".into(), div,
+            mode: "pvp".into(), margin: Some(0.55), ..Default::default()
+        });
+    }
+    r.history = Some(logged(got));
     r.refresh_hist_days();
-    r.go(Tab::Stats);
-    r.view.mode = recent::BattleMode::Pvp;
-    r.view.stats.day = Some(day);
-    r.view.stats.shown = Some(day);
-    r.view.stats.split = Some(ship);
-    r.click(Hit::SplitHistory(ship, 1));
     r.settle();
-    let visible: Vec<_> = r.hist_days.iter().flat_map(|d| &d.1).filter(|e| e.visible).collect();
-    assert_eq!(visible.len(), 8);
-    assert!(visible.iter().all(|e| e.brief.day == day.as_str()));
-    r.press(Hit::Account);
-    assert!(r.filters.count() == 0 && r.split_return.is_none() && r.view.stats.split.is_none());
+    r.press(Hit::Day(Some(Day::of("2026-12-11"))));
+    let pane = r.bars.get()[0].unwrap();
+    r.view.pane.fit(pane.area.h, pane.content);
+    r.view.pane.jump(pane.content);
+    r.settle();
+    let row = r.at(Hit::ShipHistory(ship)).unwrap();
+    for x in [row.x + 4., row.right() - 4.] {
+        assert_eq!(r.hit(x, row.y + row.h / 2.), Some(Hit::ShipHistory(ship)));
+    }
+    r.press(Hit::ShipHistory(ship));
+    assert_eq!(r.view.tab, Tab::History);
+    assert_eq!(r.view.ship_filter, Some(view::ShipFilter { ship, division: None }));
+    let matches = |r: &Radar| r.hits.borrow().iter().filter_map(|(_, h)| match h {
+        Hit::Open(id) => Some(*id),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let all = ["20261211_120000", "20261210_120000", "20261101_120000"].map(Id::of);
+    assert_eq!(matches(&r), all);
+    for (size, id) in [(1, all[0]), (2, all[1]), (3, all[2])] {
+        r.press(Hit::ShipDivision(Some(size)));
+        assert_eq!(matches(&r), [id]);
+    }
+    r.press(Hit::Open(all[2]));
+    assert_eq!(r.opened.as_ref().unwrap().0, all[2].as_str());
+    r.press(Hit::Back);
+    assert_eq!(r.view.tab, Tab::History);
+    assert_eq!(r.view.ship_filter, Some(view::ShipFilter { ship, division: Some(3) }));
+    assert_eq!(matches(&r), [all[2]]);
+    r.press(Hit::ShipDivision(None));
+    assert_eq!(matches(&r), all);
+    r.press(Hit::ClearShip);
+    assert!(r.view.ship_filter.is_none() && r.at(Hit::ShipDivision(None)).is_none());
+    assert!(r.at(Hit::Open(Id::of("20261209_120000"))).is_some());
+}
+
+#[test]
+fn empty_ship_history_still_allows_clearing_and_switching_mode_or_account() {
+    for exit in [Hit::ClearShip, Hit::Mode(recent::BattleMode::Ranked), Hit::Account] {
+        let mut r = radar(1800.);
+        let a = &mut r.recent.as_mut().unwrap().answer;
+        a.accounts = vec![
+            recent::Account { id: 2_000_000_910, region: "ASIA".into(), name: "alpha".into() },
+            recent::Account { id: 500_000_901, region: "EU".into(), name: "bravo".into() },
+        ];
+        a.account = Some(a.accounts[0].id);
+        for b in a.battles.values_mut() { b.div = 1; }
+        r.refresh_hist_days();
+        r.settle();
+        r.press(Hit::ShipHistory(Id::of("3552524080")));
+        r.press(Hit::ShipDivision(Some(2)));
+        assert!(!r.hits.borrow().iter().any(|(_, h)| matches!(h, Hit::Open(_))));
+        assert!(r.at(Hit::ShipDivision(None)).is_some());
+        r.press(exit);
+        assert!(r.view.ship_filter.is_none(), "{exit:?}");
+        assert!(r.at(Hit::ClearShip).is_none());
+    }
 }
 
 #[test]
