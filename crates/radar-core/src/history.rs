@@ -3,7 +3,6 @@
 
 use crate::live::{due, model::Blame, replay, swings};
 use crate::log_pack;
-use crate::upload::find_replay;
 use crate::win::Token;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -66,6 +65,23 @@ fn log_cache() -> &'static Mutex<VecDeque<LogCacheEntry>> {
 fn list_cache() -> &'static Mutex<VecDeque<ListCacheDir>> {
     static CACHE: OnceLock<Mutex<VecDeque<ListCacheDir>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn find_replay<'a>(dirs: &'a [PathBuf], id: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    let entries = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten();
+    dirs.iter().flat_map(move |dir| entries(dir)).flat_map(move |e| {
+        let nested = e.file_type().is_ok_and(|t| t.is_dir()).then(|| entries(&e.path())).into_iter().flatten();
+        std::iter::once(e).chain(nested)
+    }).filter_map(move |item| {
+        let name = item.file_name();
+        let s = name.to_str()?;
+        let stem = s.get(..15)?;
+        if stem != id || !is_id(stem) || s.as_bytes().get(15) != Some(&b'_') || !item.file_type().ok()?.is_file() {
+            return None;
+        }
+        let path = item.path();
+        replay::is_replay(&path).then_some(path)
+    })
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -182,29 +198,28 @@ fn recorder<'a>(
     Some((None, &mut copies[i..=i]))
 }
 
-fn replay_files<'a>(dirs: &'a [PathBuf], wanted: impl Fn(&str) -> bool + 'a) -> impl Iterator<Item = (String, PathBuf)> + 'a {
-    let entries = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten();
-    dirs.iter().flat_map(move |dir| entries(dir)).flat_map(move |e| {
-        let nested = e.file_type().is_ok_and(|t| t.is_dir()).then(|| entries(&e.path())).into_iter().flatten();
-        std::iter::once(e).chain(nested)
-    }).filter_map(move |item| {
-        let name = item.file_name();
-        let s = name.to_str()?;
-        let id = s.get(..15)?;
-        if s.as_bytes().get(15) != Some(&b'_') || !is_id(id) || !wanted(id) || !item.file_type().ok()?.is_file() {
-            return None;
-        }
-        let path = item.path();
-        replay::is_replay(&path).then(|| (id.to_owned(), path))
-    })
-}
-
 fn replay_map(dirs: &[PathBuf], ids: &std::collections::HashSet<&str>) -> HashMap<String, Vec<ReplayCopy>> {
-    let mut map = HashMap::<String, Vec<ReplayCopy>>::new();
-    for (id, file) in replay_files(dirs, |id| ids.contains(id)) {
-        let copies = map.entry(id).or_insert_with(|| Vec::with_capacity(1));
-        if !copies.iter().any(|c| c.file == file) {
-            copies.push(ReplayCopy::new(file));
+    let entries = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten();
+    let mut map = HashMap::new();
+    for d in dirs {
+        for e in entries(d) {
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let nested = is_dir.then(|| entries(&e.path())).into_iter().flatten();
+            for item in std::iter::once(e).chain(nested) {
+                let name = item.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(id) = s.get(..15).filter(|id| is_id(id) && s.as_bytes().get(15) == Some(&b'_')) else { continue };
+                if item.file_type().ok().is_some_and(|t| t.is_file()) {
+                    if !ids.contains(id) { continue; }
+                    let path = item.path();
+                    if replay::is_replay(&path) {
+                        let copies = map.entry(id.to_owned()).or_insert_with(|| Vec::<ReplayCopy>::with_capacity(1));
+                        if !copies.iter().any(|c| c.file == path) {
+                            copies.push(ReplayCopy::new(path));
+                        }
+                    }
+                }
+            }
         }
     }
     map
@@ -212,10 +227,10 @@ fn replay_map(dirs: &[PathBuf], ids: &std::collections::HashSet<&str>) -> HashMa
 
 // Single-battle paths needn't scan past the first usable packet for a known player.
 fn from_replays<T>(
-    dirs: &[PathBuf], id: &str, account: Option<i64>, name: Option<&str>,
+    files: impl IntoIterator<Item = PathBuf>, account: Option<i64>, name: Option<&str>,
     mut read: impl FnMut(&Path, Option<i64>) -> Option<T>,
 ) -> Option<T> {
-    let mut files = replay_files(dirs, |candidate| candidate == id).map(|(_, file)| file);
+    let mut files = files.into_iter();
     if account.is_some() {
         return files.find_map(|file| read(&file, account));
     }
@@ -269,7 +284,7 @@ pub fn record_result_for(cache: &Path, replay_dirs: &[PathBuf], defs: &Path, id:
     }
     let account = log_owner.or(recorder);
     let found = known_outcome.filter(|_| account == recorder).map(|end| (end, account)).or_else(|| {
-        from_replays(replay_dirs, id, account, name.as_deref(), |file, owner| {
+        from_replays(find_replay(replay_dirs, id), account, name.as_deref(), |file, owner| {
             let (arena, stream) = replay::read(file).ok()?;
             Some((replay_end(defs, &arena, &stream, owner)?, owner))
         })
@@ -591,7 +606,7 @@ fn review_with_log(
     let (account, _, name) = battle_owner(battle);
     let mut partial = None;
     let mut other_end = None;
-    let replay = from_replays(replay_dirs, id, account, name.as_deref(), |file, owner| {
+    let replay = from_replays(find_replay(replay_dirs, id), account, name.as_deref(), |file, owner| {
         let (arena, stream) = replay::read(file).ok()?;
         if !replay_matches_log(&head, &arena) {
             return None;
@@ -751,7 +766,7 @@ impl Settler {
                 }
                 continue;
             }
-            let Some(file) = find_replay(std::slice::from_ref(&self.replays), &id) else {
+            let Some(file) = crate::upload::find_replay(std::slice::from_ref(&self.replays), &id) else {
                 self.append_retries.remove(&id);
                 continue;
             };
