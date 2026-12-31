@@ -13,7 +13,7 @@ impl Radar {
 
     pub(super) fn close_period(&mut self) {
         if self.view.stats.period_open {
-            self.filter_seq = self.filter_seq.wrapping_add(1);
+            self.period_seq = self.period_seq.wrapping_add(1);
             self.dismiss_note_input();
             self.view.stats.period_open = false;
             self.view.stats.invalid_days = false;
@@ -41,7 +41,6 @@ impl Radar {
             return;
         }
         // Only replace the old table when its successor arrives, never relabel stale data.
-        self.view.stats.split = None;
         self.view.pending_days = Some(days);
         self.request_recent();
     }
@@ -52,9 +51,9 @@ impl Radar {
         let Some(rect) = self.hits.borrow().iter().find(|h| h.1 == Hit::PeriodCustom).map(|h| h.0) else { return };
         if self.noting.swap(true, Ordering::AcqRel) { return; }
         input::arm_multiline(&self.note_hwnd);
-        self.filter_seq = self.filter_seq.wrapping_add(1);
+        self.period_seq = self.period_seq.wrapping_add(1);
         let (owner, scale, slot) = (dialog::owner(), self.view.scale.max(0.5), self.note_hwnd.clone());
-        let (seq, text, busy) = (self.filter_seq, self.requested_days().to_string(), self.noting.clone());
+        let (seq, text, busy) = (self.period_seq, self.requested_days().to_string(), self.noting.clone());
         std::thread::spawn(move || {
             // Allow pasting more than three digits so an out-of-range value is rejected, not truncated.
             if let Some(text) = input::ask_on_enter(owner, rect, scale, &text, 32, slot) {
@@ -79,7 +78,7 @@ impl Radar {
             return;
         }
         let stats = &mut self.view.stats;
-        (stats.day_page, stats.day, stats.shown, stats.pick, stats.split) = (page, None, None, None, None);
+        (stats.day_page, stats.day, stats.shown, stats.pick) = (page, None, None, None);
         stats.rows = Scroll::default();
         stats.ships = Scroll::default();
         (self.marks.out, self.marks.marker) = (None, None);
@@ -103,7 +102,7 @@ impl Radar {
                 self.view.stats.day_page = page;
             } else {
                 let stats = &mut self.view.stats;
-                (stats.day_page, stats.day, stats.shown, stats.pick, stats.split) = (0, None, None, None, None);
+                (stats.day_page, stats.day, stats.shown, stats.pick) = (0, None, None, None);
                 self.marks.marker = None;
             }
         } else {

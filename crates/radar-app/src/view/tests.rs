@@ -1685,8 +1685,10 @@ fn every_region_has_its_tip() {
     novice.flags = Flags::default();
     novice.overall.as_mut().unwrap().battles = 1.;
     look(&Model { battle: Some(few), ..Default::default() });
+    // The 30-day sample must also reach the weekly trend tooltip.
+    assert!(seen.remove("period_point"));
     // the keyed tips, and those in their own words: rows, tags, chart marks, table heads
-    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "period_point", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
+    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
     assert_eq!(seen, all);
     let mut left = left.into_inner();
