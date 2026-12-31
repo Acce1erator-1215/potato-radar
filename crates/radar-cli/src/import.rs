@@ -368,6 +368,7 @@ fn commit_log(logs: &Path, staged: &Path, dest: &Path, account: i64) -> Result<L
 /// reason that may pass).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
 pub(crate) async fn bench_once(
     cfg: &Arc<Cfg>,
     recent: &Arc<Recent>,

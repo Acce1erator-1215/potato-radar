@@ -230,22 +230,26 @@ impl LiveFeed {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
     pub(crate) fn wait_damage(&mut self) -> bool {
         let answer = self.damage.as_mut().and_then(damage::live::Live::wait_sync);
         self.joint.as_mut().zip(answer).is_some_and(|(runner, answer)| runner.show_damage(answer, false))
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
     pub(crate) fn damage_asks_sent(&self) -> u64 {
         self.damage.as_ref().map_or(0, damage::live::Live::asks_sent)
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
     pub(crate) fn has_damage(&self) -> bool {
         self.damage.is_some()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
     pub(crate) fn joint_d19(&self) -> Option<&radar_joint::live_damage::D19> {
         self.joint.as_ref().and_then(crate::joint::JointRunner::d19)
     }
