@@ -8,7 +8,7 @@ use radar_core::history::{self, Settler};
 use radar_core::recent::store::{self, Progress, Store};
 use radar_core::recent::{summary, Log, Row};
 use radar_core::{arena, expected, fetch, game, live, relay, seen, ships, upload};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -720,14 +720,14 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         };
         // read from disk on every call: the past battles with their results, or one battle's win-rate curve or players
         let history = move |path: &str| {
+            let query = RecentQuery::new;
             let (base, account) = split_account_query(path);
             if base == http::LAYOUT {
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
+            let query = |now, account| RecentQuery { days: stats_days(path), ..query(now, account) };
             if base == "/recent" {
-                let now = local_now();
-                let query = RecentQuery { days: stats_days(path), ..RecentQuery::new(&now, account) };
-                return recent_json(&store, &importing, &replays, &data, query).ok();
+                return recent_json(&store, &importing, &replays, &data, query(&local_now(), account)).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -1142,11 +1142,11 @@ impl<'a> RecentQuery<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct RecentReply<'a> {
+struct RecentReply<'a, B> {
     history_revision: u64,
-    summary: summary::Summary,
-    summaries: serde_json::Map<String, serde_json::Value>,
-    battles: serde_json::Map<String, serde_json::Value>,
+    summary: &'a summary::Summary,
+    summaries: BTreeMap<&'static str, &'a summary::Summary>,
+    battles: B,
     ships: serde_json::Map<String, serde_json::Value>,
     portrait: radar_core::recent::portrait::Portrait,
     accounts: Vec<serde_json::Value>,
@@ -1211,39 +1211,32 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
     let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
     accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let default_id = accounts.first().map(|a| a.0);
+    let summarize = summary::summary_of;
     let selected = if account == Some(ALL) { None } else { account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id) };
+    let summarize = |rows: &[Row], now: &str, expected: &expected::ExpectedMap, mode: &str| {
+        if days == summary::DAYS { summarize(rows, now, expected, mode) }
+        else { summary::summary_for_days(rows, now, expected, mode, days) }
+    };
     let rows: Vec<Row> = match selected {
         Some(sel) => all_rows.into_iter().filter(|r| r.account == Some(sel) || (r.account.is_none() && Some(sel) == default_id)).collect(),
         None => all_rows,
     };
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
-    let summarize = |mode| summary::summary_for_days(&rows, now, &expected, mode, days);
-    let summary = summarize("pvp");
-    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summarize("ranked"));
-    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summarize("clan"));
+    let summary = summarize(&rows, now, &expected, "pvp");
+    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summarize(&rows, now, &expected, "ranked"));
+    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summarize(&rows, now, &expected, "clan"));
 
     // Index every mode for history, even when the current summary has no battles.
-    let mut summaries = serde_json::Map::new();
+    let mut summaries = BTreeMap::new();
     let mut verdicts: HashMap<&str, &'static str> = HashMap::new();
-    if rows.iter().any(|r| r.mode == "pvp") {
-        for (id, &v) in &summary.verdicts {
-            verdicts.insert(id.as_str(), v);
+    let pvp = rows.iter().any(|r| r.mode == "pvp").then_some(&summary);
+    for (mode, card) in [("pvp", pvp), ("ranked", ranked.as_ref()), ("clan", clan.as_ref())] {
+        if let Some(card) = card {
+            verdicts.extend(card.verdicts.iter().map(|(id, &v)| (id.as_str(), v)));
+            summaries.insert(mode, card);
         }
-        summaries.insert("pvp".into(), serde_json::json!(&summary));
     }
-    if let Some(s) = &ranked {
-        for (id, &v) in &s.verdicts {
-            verdicts.insert(id.as_str(), v);
-        }
-        summaries.insert("ranked".into(), serde_json::json!(s));
-    }
-    if let Some(s) = &clan {
-        for (id, &v) in &s.verdicts {
-            verdicts.insert(id.as_str(), v);
-        }
-        summaries.insert("clan".into(), serde_json::json!(s));
-    }
-    let battles: serde_json::Map<String, serde_json::Value> = rows
+    let battles = rows
         .iter()
         .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked" | "clan"))
         .map(|r| {
@@ -1254,7 +1247,7 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
             }
             (r.id.clone(), v)
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     // each row's ship in its realm's table, by the client version it was played on (an id can be two ships)
     let tables = [false, true].map(|lesta| ships::Catalog::load_for(Some(data.join("ships-extra.json")), lesta));
     let ships: serde_json::Map<String, serde_json::Value> = rows
@@ -1278,7 +1271,7 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
         .collect();
     serde_json::to_string(&RecentReply {
         history_revision: recent.recovery.revision.load(Ordering::Acquire),
-        summary, summaries, battles, ships, portrait, accounts: accounts_json,
+        summary: &summary, summaries, battles, ships, portrait, accounts: accounts_json,
         account: selected, now, syncing, sync, import: importing.json(p),
         import_last: importing.last_json(), unread_before: store::unread_prompt(data),
         stats_days: (days != summary::DAYS).then_some(days),
