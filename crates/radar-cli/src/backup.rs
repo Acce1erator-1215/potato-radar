@@ -194,7 +194,7 @@ impl Backup {
         let log_dir = self.data.join(LOGS);
         let mut files = Vec::new();
         walk(&log_dir, LOGS, &mut files);
-        let mut have: HashSet<String> = files.iter().filter(|n| is_log(n)).filter_map(|n| battle(n)).collect();
+        let have: HashSet<String> = files.iter().filter(|n| is_log(n)).filter_map(|n| battle(n)).collect();
         let local_log_owner = |id: &str| {
             radar_core::history::try_read_head(&log_dir, id).map(|head| head.and_then(|h| radar_core::history::battle_owner(&h["battle"]).0))
         };
@@ -223,12 +223,17 @@ impl Backup {
         // If both sides already have logs and their rows agreed, don't decompress them again.
         // Otherwise a log can be the only evidence of who recorded a battle.
         let mut logs = Vec::new();
+        let mut taken = HashSet::new();
         for name in names.iter().filter(|n| is_log(n)) {
             let Some(id) = battle(name) else { continue };
             if conflicts.contains(&id) || checked.contains(id.as_str()) {
                 continue;
             }
-            let exists = !have.insert(id.clone());
+            let exists = have.contains(&id);
+            // a second copy in the zip (.jsonl and .pack) is no log of this machine: the first one is enough
+            if !exists && !taken.insert(id.clone()) {
+                continue;
+            }
             let mut local = owners.get(&id).copied();
             if exists && local.is_none() {
                 let Ok(account) = local_log_owner(&id) else {
@@ -1074,6 +1079,27 @@ mod tests {
         assert_eq!(backup.recent.rows(), theirs.recent.rows());
         std::fs::remove_dir_all(&from).unwrap();
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// An export made while a log was being packed has it as .jsonl and .pack. Nothing here says who recorded it, and
+    /// the second copy is not a log of this machine: the battle was dropped without a word (2026-12-31).
+    #[test]
+    fn a_battle_whose_log_is_in_the_zip_twice_still_comes_in() {
+        let id = "20261215_100000";
+        let head = |account: &str| format!("{{\"battle\":{{\"mode\":\"pvp\",\"allies\":{{\"players\":[{{\"is_self\":true,\"account_id\":\"{account}\"}}]}}}}}}\n");
+        for owner in [None, Some("7")] {
+            let (data, backup) = folder(&format!("log-twice-{}", owner.is_some()), &[]);
+            let mut out = Writer::new(Vec::new(), AT);
+            out.add(&format!("live-log/{id}.jsonl"), head(owner.unwrap_or_default()).as_bytes()).unwrap();
+            out.add(&format!("live-log/{id}.pack"), b"packed").unwrap();
+            out.add(RESULTS, format!("{{\"{id}\":{{\"result\":\"win\",\"duration\":600}}}}").as_bytes()).unwrap();
+            let zip = data.join("a.zip");
+            std::fs::write(&zip, out.finish().unwrap()).unwrap();
+            let said = run(&backup, true, &zip);
+            assert_eq!((said["battles"].as_u64(), said["logs"].as_u64(), said["results"].as_u64()), (Some(1), Some(1), Some(1)), "{said}");
+            assert!(data.join(format!("live-log/{id}.jsonl")).exists() && !data.join(format!("live-log/{id}.pack")).exists());
+            std::fs::remove_dir_all(data).unwrap();
+        }
     }
 
     #[test]

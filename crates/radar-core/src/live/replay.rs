@@ -347,9 +347,15 @@ pub fn final_xp(results: &serde_json::Value) -> Option<HashMap<i64, i64>> {
 }
 
 fn xp_column(results: &serde_json::Value) -> Option<usize> {
+    xp_columns(results)?.next()
+}
+
+// The host keeps its historical first match. Optional detail requires exactly one.
+pub(crate) fn xp_columns(results: &serde_json::Value) -> Option<impl Iterator<Item = usize> + '_> {
     let winner = results["commonList"][3].as_i64()?;
     let rows: Vec<&Vec<serde_json::Value>> = results["playersPublicInfo"].as_object()?.values().filter_map(|r| r.as_array()).collect();
-    let fits = |c: &usize| {
+    let n = rows.first()?.len();
+    let fits = move |c: &usize| {
         let mut raised = 0;
         rows.iter().all(|row| {
             let Some((base, full)) = row.get(*c).and_then(|v| v.as_f64()).zip(row.get(c + 1).and_then(|v| v.as_f64())) else { return false };
@@ -358,7 +364,7 @@ fn xp_column(results: &serde_json::Value) -> Option<usize> {
             base >= 0.0 && (full - base * if won { 1.5 } else { 1.0 }).abs() <= 1.01 // rounding
         }) && raised >= 2
     };
-    (7..rows.first()?.len()).find(fits)
+    Some((7..n).filter(fits))
 }
 
 /// Account -> battle second he was sunk, None = survived. Also of those sunk after the player had left.
@@ -655,9 +661,16 @@ impl Follower {
     /// Appends the bytes read since last time and plays every packet that is now complete; returns how many.
     /// A packet the decoder rejects is skipped, as the reference does.
     pub fn feed(&mut self, bytes: &[u8]) -> usize {
-        self.buf.extend_from_slice(bytes);
+        // with nothing held over from last time (the usual case) the packets are played where `bytes` has them
+        let mut held = std::mem::take(&mut self.buf);
+        let whole = if held.is_empty() {
+            bytes
+        } else {
+            held.extend_from_slice(bytes);
+            &held
+        };
         let (mut pos, mut n) = (0, 0);
-        while let Some(p) = next_packet(&self.buf, &mut pos) {
+        while let Some(p) = next_packet(whole, &mut pos) {
             self.decoder.clock = p.time as f64;
             let kind = if self.lesta { super::lesta::renumber(p.kind) } else { p.kind };
             let ok = self.decoder.packet(kind, p.data).is_ok();
@@ -672,7 +685,13 @@ impl Follower {
             self.clock = self.clock.max(p.time); // the closing packet of a replay carries time 0
             n += 1;
         }
-        self.buf.drain(..pos);
+        // the piece of a packet that is left waits for the rest of it
+        if held.is_empty() {
+            held.extend_from_slice(&bytes[pos..]);
+        } else {
+            held.drain(..pos);
+        }
+        self.buf = held;
         n
     }
 }
@@ -680,6 +699,35 @@ impl Follower {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// However the stream is cut into pieces, the follower plays the same packets and holds the same piece of one over.
+    #[test]
+    fn a_stream_fed_in_pieces_plays_as_the_whole() {
+        let defs = || {
+            let keys = super::super::defs::RosterKeys { player: HashMap::new(), bot: HashMap::new(), observer: HashMap::new() };
+            super::super::Defs { version: "test".into(), types: Vec::new(), entities: Vec::new(), hooks: HashMap::new(), players: keys }
+        };
+        let mut stream = Vec::new();
+        for i in 0..40u32 {
+            let payload = vec![i as u8; [0, 4, 32, 7, 45][i as usize % 5]];
+            stream.extend((payload.len() as u32).to_le_bytes());
+            stream.extend([0x2cu32, 0x1d, 0x0a, 0x30][i as usize % 4].to_le_bytes());
+            stream.extend((i as f32 * 0.7).to_le_bytes());
+            stream.extend(payload);
+        }
+        stream.extend([9, 0, 0, 0, 0x30, 0, 0]); // the head of a packet whose rest has not been written yet
+        let state = |f: &Follower, n: usize| (n, f.clock, f.decoder.clock, f.buf.clone());
+        let mut whole = Follower::new(Decoder::new(defs()));
+        let n = whole.feed(&stream);
+        let whole = state(&whole, n);
+        assert_eq!((whole.0, whole.1, whole.3.len()), (40, 39.0 * 0.7, 7));
+        for size in [1, 2, 5, 11, 12, 13, 57, 500] {
+            let mut pieces = Follower::new(Decoder::new(defs()));
+            let n = stream.chunks(size).map(|piece| pieces.feed(piece)).sum();
+            assert_eq!(state(&pieces, n), whole, "pieces of {size}");
+            assert!(pieces.incomplete_packet());
+        }
+    }
 
     #[test]
     fn matching_cn_roster_requires_every_seat_and_the_recording_player() {

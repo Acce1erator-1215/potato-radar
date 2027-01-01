@@ -1,6 +1,7 @@
 //! The battles the radar has followed (`live-log\<yyyymmdd_hhmmss>.jsonl`, written by `radar-cli serve`), each
 //! with how it ended.
 
+pub mod fire;
 use crate::live::{due, model::Blame, replay, swings};
 use crate::log_pack;
 use crate::win::Token;
@@ -638,7 +639,14 @@ fn review_with_log(
         None => labels.as_ref().map(crate::review::Results::Kept),
     };
     let clan = clan(log_dir, id, log);
-    Some(crate::review::review(&crate::review::Input { battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() }))
+    let mut review = crate::review::review(&crate::review::Input { battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() });
+    if review.settled {
+        review.engagement = fire::summarize(log_dir, id, battle, &frames);
+    }
+    if let Some(tail) = lines_back(log).next().filter(|_| review.settled) {
+        review.contribution = crate::research::contribution::panel::from_review(battle, &tail["live"], replay.as_ref().map(|r| (&r.0, &r.1)), labels.as_ref());
+    }
+    Some(review)
 }
 
 /// Count only polls that pass the two-second gate. Retry once on the next poll,
@@ -963,6 +971,11 @@ fn pack_log(file: &Path, log: &[u8], pack: impl Fn(&[u8]) -> anyhow::Result<Vec<
 fn pack_replay(file: &Path, log: &[u8], id: &str, dirs: &[PathBuf]) -> anyhow::Result<usize> {
     let augmented = crate::research::supplement(log, id, dirs);
     pack_checked(file, augmented.as_deref().unwrap_or(log), log.len(), log_pack::pack)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub fn bench_pack_checked(file: &Path, log: &[u8]) -> anyhow::Result<usize> {
+    pack_checked(file, log, log.len(), log_pack::pack)
 }
 
 fn pack_checked(file: &Path, log: &[u8], original_len: usize, pack: impl Fn(&[u8]) -> anyhow::Result<Vec<u8>>) -> anyhow::Result<usize> {
@@ -1968,6 +1981,48 @@ pub struct PastBattle {
     pub players: Vec<PastPlayer>,
 }
 
+/// The damage each account ended battle `id` on, of the last frame of its log that lists players. Kept by the file's
+/// stamp, not through the shared cache of whole logs: `recent_battles` asks for the same few logs at every battle, and
+fn final_damage(log_dir: &Path, id: &str) -> Arc<HashMap<i64, i64>> {
+    type Kept = (PathBuf, String, LogStamp, Arc<HashMap<i64, i64>>);
+    static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
+    let stamp = if is_id(id) && crate::own::dir(log_dir) { active_log_file(log_dir, id).and_then(|f| f.2) } else { None };
+    if let Some(st) = stamp {
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = kept.iter().find(|e| e.0 == log_dir && e.1 == id && e.2 == st) {
+            return e.3.clone();
+        }
+    }
+    let log = read_log_uncached(log_dir, id);
+    // a log that could not be read is asked for again, as the shared cache did
+    let stamp = stamp.filter(|_| log.is_some());
+    let dmg: HashMap<i64, i64> = log
+        .and_then(|log| lines_back(&log).filter_map(|mut v| Some(v.get_mut("live")?.take())).find(|l| l["players"].as_array().is_some_and(|a| !a.is_empty())))
+        .map(|live| {
+            let settled = live["settled"] == true;
+            live["players"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                // settled frames mark real damage with `exact: true`; unsettled frames drop `exact: false` while keeping legacy fixtures without `exact`
+                .filter(|p| if settled { p["exact"] == true } else { p["exact"] != false })
+                .filter_map(|p| Some((p["account"].as_i64()?, p["damage"].as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let dmg = Arc::new(dmg);
+    if let Some(st) = stamp {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|e| !(e.0 == log_dir && e.1 == id));
+        kept.push_back((log_dir.to_path_buf(), id.to_owned(), st, dmg.clone()));
+        // the window is an hour and a half: 16 is more battles than fit in it
+        while kept.len() > 16 {
+            kept.pop_front();
+        }
+    }
+    dmg
+}
+
 /// Battles from `log_dir` + `results_cache` that started within `window_secs` before `before_secs` and ended at or before it.
 pub fn recent_battles(log_dir: &Path, results_cache: &Path, before_secs: i64, window_secs: i64) -> Vec<PastBattle> {
     let known: Map<String, Value> = std::fs::read_to_string(results_cache).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -1989,20 +2044,7 @@ pub fn recent_battles(log_dir: &Path, results_cache: &Path, before_secs: i64, wi
         if !compatible_result(res, battle_owner(&battle).0) || !battle_recorded(&battle) || battle["mode"].as_str().is_some_and(|m| m != "pvp") || battle_has_bots(&battle) {
             continue;
         }
-        let dmg: HashMap<i64, i64> = read_log(log_dir, &id)
-            .and_then(|log| lines_back(&log).filter_map(|mut v| Some(v.get_mut("live")?.take())).find(|l| l["players"].as_array().is_some_and(|a| !a.is_empty())))
-            .map(|live| {
-                let settled = live["settled"] == true;
-                live["players"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    // settled frames mark real damage with `exact: true`; unsettled frames drop `exact: false` while keeping legacy fixtures without `exact`
-                    .filter(|p| if settled { p["exact"] == true } else { p["exact"] != false })
-                    .filter_map(|p| Some((p["account"].as_i64()?, p["damage"].as_i64()?)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dmg = final_damage(log_dir, &id);
         let mut list = Vec::new();
         for (side, is_ally) in [("allies", true), ("enemies", false)] {
             for p in battle[side]["players"].as_array().into_iter().flatten() {
@@ -3903,7 +3945,9 @@ mod tests {
         std::fs::write(logs.join("20261218_101500.jsonl"), unsettled_log).unwrap();
         let before = parse_battle_time("20261218_103000").unwrap();
         let got = recent_battles(&logs, &cache, before, 5_400);
+        let held = log_cache().lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.dir == logs).count();
         std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(held, 0, "the scan leaves no whole log in memory");
         assert_eq!(got.len(), 2);
         let by_id: HashMap<&str, Vec<(i64, bool, Option<i64>)>> = got
             .iter()
@@ -3911,6 +3955,26 @@ mod tests {
             .collect();
         assert_eq!(by_id["20261218_100000"], vec![(1, true, Some(85000)), (2, false, None), (3, false, None)]);
         assert_eq!(by_id["20261218_101500"], vec![(1, false, Some(40000)), (2, true, None)]);
+    }
+
+    #[test]
+    fn the_final_damage_of_a_log_is_read_once_until_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-final-damage-{}", std::process::id()));
+        let logs = dir.join("live-log");
+        std::fs::create_dir_all(&logs).unwrap();
+        let id = "20261218_110000";
+        let log = |damage: i64| format!("{{\"battle\":{{}}}}\n{{\"clock\":9.5,\"live\":{{\"sec\":9,\"players\":[{{\"account\":1,\"damage\":{damage}}}]}}}}\n");
+        assert!(final_damage(&logs, id).is_empty(), "no log yet");
+        std::fs::write(logs.join(format!("{id}.jsonl")), log(40_000)).unwrap();
+        let first = final_damage(&logs, id);
+        assert_eq!(first.get(&1), Some(&40_000), "a log that was not there before is asked for again");
+        assert!(Arc::ptr_eq(&first, &final_damage(&logs, id)), "the same file is not read again");
+        // another length is another stamp, whatever the clock's step
+        std::fs::write(logs.join(format!("{id}.jsonl")), log(123_456)).unwrap();
+        assert_eq!(final_damage(&logs, id).get(&1), Some(&123_456));
+        let held = log_cache().lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.dir == logs).count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(held, 0, "no whole log is left in memory");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::client::News;
 use crate::view::{Hit, MINI, MINI_MAX_SCALE, MINI_MAX_W, MINI_MIN_SCALE, MINI_MIN_W, Style};
 use kit::renderer::Renderer;
 use kit::scene::{Rect, Scene};
-use kit::window::Waker;
+use kit::window::{Waker, through_style};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Once;
@@ -29,7 +29,6 @@ const TIMER_TOP: usize = 2;
 const TIMER_ANIM: usize = 3;
 const TIMER_TRIM: usize = 4;
 const TIMER_RETRY: usize = 5;
-const THROUGH: u32 = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
 /// No `WS_EX_TOOLWINDOW`: OBS leaves such windows out of its list. `WS_EX_NOACTIVATE` alone keeps it off the taskbar and Alt+Tab.
 const BASE_EX: u32 = WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0;
 /// How far in from an edge the mouse takes hold of it, in DIPs.
@@ -43,7 +42,7 @@ pub(super) enum MiniEvent {
     Sizing { width: f32, scale: f32 },
     /// Let go after a drag, with its top left corner here.
     Settled((i32, i32)),
-    /// The next picture of the alert's flash or of the blinking 局势易变.
+    /// The next picture of the alert's flash, of the blinking 局势易变 or of the hopping padlock.
     Tick,
     /// Once a second.
     Poll,
@@ -378,7 +377,7 @@ impl MiniWin {
             prev
         };
         if every != prev {
-            // SAFETY: starts/stops our window's own timer: 60 fps while the alert pulses, a few ticks a second for a blink.
+            // SAFETY: starts/stops our window's own timer: 60 fps while the alert pulses or the padlock hops, a few ticks a second for a blink.
             unsafe {
                 if every > 0 {
                     let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, every, None);
@@ -495,7 +494,7 @@ fn padlock_answers(on_lock: bool, hidden: bool, left_lock: &mut bool) -> bool {
     locked_padlock_accepts(on_lock, hidden, *left_lock)
 }
 
-/// Non-client hit-test result for a locked mini window and whether `THROUGH` should be refreshed immediately.
+/// Non-client hit-test result for a locked mini window and whether the click-through style should be refreshed immediately.
 fn locked_nchittest(on_lock: bool, hidden: bool, left_lock: bool) -> (u32, bool) {
     if locked_padlock_accepts(on_lock, hidden, left_lock) {
         (HTCLIENT, false)
@@ -550,22 +549,18 @@ fn apply_through(hwnd: HWND, locked: bool) {
         let _ = ScreenToClient(hwnd, &mut p);
         let _ = GetClientRect(hwnd, &mut r);
         let inside = PtInRect(&r, p).as_bool();
-        let answers = with_state(hwnd, |s| {
+        let (answers, layered) = with_state(hwnd, |s| {
             let scale = s.renderer.scale().max(0.25);
             let on_lock = inside && s.is_lock_hit(p.x as f32 / scale, p.y as f32 / scale);
             let ans = padlock_answers(on_lock, pointer_hidden(), &mut s.left_lock);
             if locked && !ans && s.hover.take().is_some() {
                 s.emit(MiniEvent::Hover(None));
             }
-            ans
+            (ans, s.renderer.layered())
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
         let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let new = if locked && !answers && GetCapture() != hwnd {
-            old | THROUGH
-        } else {
-            old & !THROUGH
-        };
+        let new = through_style(old, locked && !answers && GetCapture() != hwnd, layered);
         if new != old {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
         }
@@ -1033,6 +1028,27 @@ mod tests {
             assert_eq!(ex & BASE_EX, BASE_EX);
             assert_eq!(mini_wndproc(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0, MA_NOACTIVATE as isize);
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn hardware_switch_repaints_the_same_locked_mini_scene() {
+        let (post, _news) = std::sync::mpsc::channel();
+        // SAFETY: the null waker has no window to wake; this test only draws.
+        let waker = unsafe { std::mem::transmute::<isize, Waker>(0) };
+        let win = MiniWin::open(Some((40, 40)), MINI, 1.0, 1.0, post, waker).unwrap();
+        win.set_locked(true);
+        let scene = Scene { height: MINI.1, items: Vec::new() };
+        win.update(scene.clone(), vec![], 0);
+        let available = win.state.borrow().renderer.is_hardware_accelerated();
+        for enabled in [false, true] {
+            kit::renderer::set_hardware_acceleration(enabled);
+            win.update(scene.clone(), vec![], 0);
+            assert!(win.state.borrow().shown.is_none());
+            mini_wndproc(win.hwnd, WM_TIMER, WPARAM(TIMER_RETRY), LPARAM(0));
+            let state = win.state.borrow();
+            assert!(state.locked && state.shown.as_ref() == Some(&scene));
+            assert_eq!(state.renderer.is_hardware_accelerated(), enabled && available);
         }
     }
 

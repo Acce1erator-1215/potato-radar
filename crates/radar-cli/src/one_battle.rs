@@ -1,6 +1,6 @@
 //! One battle of `serve`, from the lineup to the end of its live feed.
 mod hidden;
-mod ship_modes;
+pub(crate) mod ship_modes;
 use crate::capture::{self, Capture};
 use crate::cw;
 use crate::feed::{LiveFeed, Plans, Poll};
@@ -103,13 +103,14 @@ fn live_lines(state: &Mutex<Served>, raw: &[(usize, String)], tail: &Option<Stri
 /// Returns when the live feed is over and nothing is being fetched; while players are still missing it stays
 /// for the refresh button until `next_battle`.
 pub(crate) trait UrgentSender: Send + Sync + 'static {
-    fn can_send(&self) -> bool;
+    /// Whether an urgent request for `region` may go out now; Lesta's window is counted apart from the others'.
+    fn can_send(&self, region: game::Region) -> bool;
     fn send_urgent(&self, region: game::Region, players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>>;
 }
 
 impl UrgentSender for Relay {
-    fn can_send(&self) -> bool {
-        !self.resting() && self.urgent_wait() == 0
+    fn can_send(&self, region: game::Region) -> bool {
+        !self.resting() && self.urgent_wait_for(region) == 0
     }
 
     fn send_urgent(&self, region: game::Region, players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
@@ -170,7 +171,7 @@ impl Urgent {
         if region != game::Region::Ru {
             return None;
         }
-        if !self.sender.as_ref()?.can_send() {
+        if !self.sender.as_ref()?.can_send(region) {
             return None;
         }
         let ask_rows = relay::urgent_assist_players(region, players, need_stats);
@@ -196,7 +197,7 @@ impl Urgent {
         if missing.is_empty() || (!due && !service_failed && !lookups_done) {
             return None;
         }
-        if !self.sender.as_ref()?.can_send() {
+        if !self.sender.as_ref()?.can_send(region) {
             return None;
         }
         let u = self.sender.take()?;
@@ -383,8 +384,18 @@ where
         settle.learner.as_ref().filter(|_| personal).and_then(|l| l.history.clone()), encounters, map_id(&arena),
     )
     .with_own(replay_stamp(arena.date_time.as_deref().unwrap_or_default()), data, settle.learner.as_ref().is_some_and(|l| l.shared));
-    // the lookup's ticket and the players the cache wants pulled with it (`Answer::pulls`), for once this battle has all its own
-    let pulls = Arc::new(Mutex::new(None::<(String, Vec<u64>)>));
+    // the players the cache wants pulled (`Answer::pulls`, or another region's, `Answer::pulls_of`), their region and their
+    // ticket, for once this battle has all its own
+    let pulls = Arc::new(Mutex::new(None::<(game::Region, String, Vec<u64>)>));
+    // verification tasks wait until initial battle fetch finishes (or this battle exits) so they do not compete with it
+    let pending_checks = Arc::new(Mutex::new(Vec::<(game::Region, Vec<relay::Task>)>::new()));
+    let battle_fetch_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check_flush = stats_relay.map(|r| PendingCheckGuard {
+        relay: r.clone(),
+        vortex: clients.vortex.clone(),
+        pending: pending_checks.clone(),
+        done: battle_fetch_done.clone(),
+    });
     let pending_self_prior = Arc::new(std::sync::OnceLock::new());
     let want_modes = matches!(arena.match_group.as_deref(), None | Some("" | "pvp"));
     let local_modes = if want_modes { cache::cached_ship_modes(&data.join("ship_modes.json")) } else { HashMap::new() };
@@ -403,6 +414,8 @@ where
                     let vortex = clients.vortex.clone();
                     let pov = recording_account.filter(|seat| target == region && ids.contains(&seat.id));
                     let pulls = pulls.clone();
+                    let pending_checks = pending_checks.clone();
+                    let battle_fetch_done = battle_fetch_done.clone();
                     let slot = pending_self_prior.clone();
                     let modes = modes.clone();
                     let job = tokio::spawn(async move {
@@ -413,14 +426,13 @@ where
                         if let Some((seat, prior)) = pov.zip(answer.as_mut().and_then(|a| a.self_prior.take())) {
                             let _ = slot.set((seat, prior));
                         }
-                        // the verification tasks it brought, one at a time beside this battle's own lookups and through their client
+                        // the verification tasks it brought wait until the battle's initial fetch finishes (or exits)
                         let tasks = answer.as_mut().map(|a| std::mem::take(&mut a.tasks)).unwrap_or_default();
-                        if !tasks.is_empty() {
-                            let r = r.clone();
-                            tokio::spawn(async move { r.check(&vortex, target, tasks).await });
-                        }
-                        if let Some((ticket, ids)) = answer.as_mut().and_then(|a| a.ticket.clone().zip(Some(std::mem::take(&mut a.pulls)))).filter(|(_, ids)| target == region && !ids.is_empty()) {
-                            *pulls.lock().unwrap() = Some((ticket, ids));
+                        defer_or_spawn_check(&r, &vortex, &pending_checks, &battle_fetch_done, target, tasks);
+                        let own = answer.as_mut().and_then(|a| a.ticket.clone().zip(Some(std::mem::take(&mut a.pulls)))).filter(|(_, ids)| !ids.is_empty()).map(|(ticket, ids)| (target, ticket, ids));
+                        let far = || answer.as_mut().and_then(|a| a.pulls_of.take()).and_then(|p| Some((game::Region::parse(&p.region)?, p.ticket, p.ids)));
+                        if let Some(p) = own.or_else(far).filter(|_| target == region) {
+                            *pulls.lock().unwrap() = Some(p);
                         }
                         answer
                     });
@@ -834,7 +846,7 @@ where
     };
     if let Some(r) = relay.filter(|_| log_file.is_some() && uploading && (arena.recorded() || arena::operation(arena.match_group.as_deref()))) {
         let head = serde_json::from_str::<serde_json::Value>(&format!("{{\"battle\":{battle}}}")).ok();
-        let told = head.and_then(|h| upload::registration(&h, arena.match_group.as_deref()?, region.code()));
+        let told = head.and_then(|h| upload::registration(&h, arena.match_group.as_deref()?, region.code(), &catalog));
         if let Some(told) = told {
             let secret = (told.mode == "pvp").then(|| players.iter().filter(|p| p.status == fetch::Status::Hidden).filter_map(|p| p.account_id.as_ref()?.parse().ok()).collect());
             let (r, slot, ours) = (r.clone(), hidden.server.clone(), view.allies.players.len());
@@ -1252,14 +1264,13 @@ where
         }
         if !fetching && refreshing == 0 && lookups.is_empty() {
             state.lock().unwrap().fetching = false; // nothing more goes into the player cache from here
+            if let Some(flush) = &check_flush {
+                flush.flush();
+            }
             // requests, left to finish if the battle ends first, like the verification tasks.
-            if let Some((relay, (ticket, ids))) = relay.cloned().zip(pulls.lock().unwrap().take()) {
+            if let Some((relay, (at, ticket, ids))) = relay.cloned().zip(pulls.lock().unwrap().take()) {
                 let clients = clients.clone();
-                tokio::spawn(async move {
-                    let stats = fetch::pull_for_cache(&clients, region, &ids).await;
-                    eprintln!("共享缓存：替它拉到 {}/{} 人", stats.len(), ids.len());
-                    relay.upload(&ticket, stats, Vec::new(), Vec::new()).await;
-                });
+                tokio::spawn(async move { relay.pull(&clients, region, at, &ticket, &ids).await });
             }
         }
         // Flush once, before the settler can append. Keep the original stake and log on a failed rewrite.
@@ -1277,6 +1288,7 @@ where
             }
             if !interrupted {
                 close(&mut f, log, tail);
+                if record_to_disk && log.is_some() { f.save_engagement(log_dir); }
             }
             if let Some((path, open)) = log_file.as_ref().zip(log.as_ref()).filter(|_| record_to_disk && !capture.data.is_null()) {
                 capture.finish(&mut f, &catalog, interrupted);
@@ -1412,6 +1424,68 @@ where
             }
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// Spawns verification tasks immediately if `done`, otherwise queues them under `pending` so they do not compete
+/// with the battle's initial fetch. Re-checking `done` under the lock eliminates the race with `PendingCheckGuard::flush`.
+fn defer_or_spawn_check(
+    relay: &Arc<Relay>,
+    vortex: &radar_core::api::Http,
+    pending: &Mutex<Vec<(game::Region, Vec<relay::Task>)>>,
+    done: &std::sync::atomic::AtomicBool,
+    target: game::Region,
+    tasks: Vec<relay::Task>,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    let spawn = if done.load(std::sync::atomic::Ordering::Acquire) {
+        Some(tasks)
+    } else {
+        let mut g = pending.lock().unwrap();
+        if done.load(std::sync::atomic::Ordering::Acquire) {
+            Some(tasks)
+        } else {
+            g.push((target, tasks));
+            None
+        }
+    };
+    if let Some(tasks) = spawn {
+        let (r, vortex) = (relay.clone(), vortex.clone());
+        tokio::spawn(async move { r.check(&vortex, target, tasks).await });
+    }
+}
+
+/// Flushes queued verification checks when the initial battle fetch completes or on any exit path of `one_battle_with`.
+struct PendingCheckGuard {
+    relay: Arc<Relay>,
+    vortex: radar_core::api::Http,
+    pending: Arc<Mutex<Vec<(game::Region, Vec<relay::Task>)>>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PendingCheckGuard {
+    fn flush(&self) {
+        let queued = {
+            let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.store(true, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *g)
+        };
+        if queued.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        for (target, tasks) in queued {
+            let (r, vortex) = (self.relay.clone(), self.vortex.clone());
+            handle.spawn(async move { r.check(&vortex, target, tasks).await });
+        }
+    }
+}
+
+impl Drop for PendingCheckGuard {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -2828,7 +2902,7 @@ mod tests {
         }
 
         impl UrgentSender for MockUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 !self.blocked.load(Ordering::Relaxed)
             }
 
@@ -2943,7 +3017,7 @@ mod tests {
         assert_eq!(battle_json["enemies"]["players"][0]["account_id"], "2002");
         assert!(battle_json["enemies"]["players"][0]["pending"].as_array().unwrap().is_empty());
         assert_eq!(mock.hits.load(Ordering::Relaxed), 1);
-        assert!(!urgent.can_send());
+        assert!(!urgent.can_send(game::Region::Asia));
 
         // Second battle with another uncached player inside the 15-minute window: urgent must NOT fire again
         std::fs::write(&file, r#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":3248404240},{"id":2,"name":"Enemy2","relation":2,"shipId":3248404240}],"matchGroup":"pvp","dateTime":"18.12.2026 04:05:00"}"#).unwrap();
@@ -3046,7 +3120,7 @@ mod tests {
     async fn next_battle_during_urgent_does_not_persist_pending_error_to_log() {
         struct SlowUrgent;
         impl UrgentSender for SlowUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 true
             }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
@@ -3119,7 +3193,7 @@ mod tests {
         }
 
         impl UrgentSender for CountingUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 true
             }
 
@@ -3191,7 +3265,7 @@ mod tests {
         }
 
         impl UrgentSender for CountingUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 true
             }
 
@@ -3262,7 +3336,7 @@ mod tests {
     }
 
     impl UrgentSender for EarlyUrgent {
-        fn can_send(&self) -> bool {
+        fn can_send(&self, _region: game::Region) -> bool {
             true
         }
 
@@ -3415,7 +3489,7 @@ mod tests {
         let arena = arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"A","relation":0,"shipId":1}],"matchGroup":"pvp"}"#).unwrap();
         struct Never;
         impl UrgentSender for Never {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 false
             }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
@@ -3505,7 +3579,7 @@ mod tests {
         }
 
         impl UrgentSender for RecordingUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 true
             }
 
@@ -3593,7 +3667,7 @@ mod tests {
         }
 
         impl UrgentSender for CountingUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 true
             }
 
@@ -3781,7 +3855,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct ToggleSender(Arc<AtomicBool>);
         impl UrgentSender for ToggleSender {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 self.0.load(Ordering::Relaxed)
             }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
@@ -4033,6 +4107,7 @@ mod tests {
             ("/v1/lookup", "200 OK", lookup_ans),
             ("/v1/report", "204 No Content", String::new()),
             ("/v1/report", "204 No Content", String::new()),
+            ("/v1/report", "204 No Content", String::new()),
             ("/v1/urgent", "200 OK", urgent_ans),
         ])
         .await;
@@ -4109,20 +4184,79 @@ mod tests {
         let urgent_ids: Vec<Option<u64>> = urgent_req.1["players"].as_array().unwrap().iter().map(|p| p["id"].as_u64()).collect();
         assert_eq!(urgent_ids, vec![Some(2_000_002_002)], "shared.fresh Enemy1 (2000002001) must be excluded from urgent");
 
-        // T4: /v1/lookup asked most_tasks == MOST_TASKS, check ran only the 2 Asia tasks via clients.vortex and reported them.
+        // T4: /v1/lookup asked most_tasks == MOST_TASKS and said which other regions' tasks it takes; check ran the 2 Asia
+        // tasks and then the EU one, each on its own region's vortex via clients.vortex, and reported them.
         let lookup_req = got.iter().find(|(p, _)| p == "/v1/lookup").unwrap();
         assert_eq!(lookup_req.1["most_tasks"], u64::from(relay::MOST_TASKS));
+        assert_eq!(lookup_req.1["also"], serde_json::json!(["eu", "na", "ru", "cn"]));
         let v_urls = vortex_urls.lock().unwrap().clone();
-        assert_eq!(v_urls.len(), 2);
-        assert!(v_urls[0].ends_with("3001/") && v_urls[1].ends_with("3003/clans/"), "{v_urls:?}");
+        let (asia, eu) = (radar_core::api::vortex_base(game::Region::Asia), radar_core::api::vortex_base(game::Region::Eu));
+        assert_eq!(v_urls, [format!("{asia}3001/"), format!("{asia}3003/clans/"), format!("{eu}3002/")]);
         let reports: Vec<u64> = got.iter().filter(|(p, _)| p == "/v1/report").map(|(_, b)| b["task"].as_u64().unwrap()).collect();
-        assert_eq!(reports, vec![1, 3]);
+        assert_eq!(reports, vec![1, 3, 2]);
     }
 
-    /// `Answer::pulls`: fetched only once the battle's own rows are in, and uploaded with the lookup's ticket.
     #[tokio::test(flavor = "multi_thread")]
-    async fn players_the_cache_asks_for_are_pulled_after_the_battles_own_and_sent_up() {
-        let data = std::env::temp_dir().join(format!("potato-radar-pulls-{}", std::process::id()));
+    async fn pending_checks_defer_until_flush_or_drop_and_late_tasks_spawn_immediately() {
+        let data = std::env::temp_dir().join(format!("potato-radar-defer-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let (addr1, srv1) = stand_in_relay(vec![("/v1/report", "204 No Content", String::new())]).await;
+        std::fs::write(data.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr1}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        std::fs::write(data.join("relay-key.txt"), "1.secret\n").unwrap();
+        let relay1 = Arc::new(Relay::new_plain_for_test(&data).unwrap());
+        relay1.warm().await;
+
+        let mut vortex = radar_core::api::Http::new(radar_core::api::ApiConfig::vortex()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked_log = asked.clone();
+        vortex.answer = Some(Arc::new(move |url: &str| {
+            asked_log.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": {"battles_count": 10, "wins": 5}}}}})))
+        }));
+
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t1: relay::Task = serde_json::from_value(serde_json::json!({"id": 1, "region": "asia", "account": 4001, "what": "stats"})).unwrap();
+        let t2: relay::Task = serde_json::from_value(serde_json::json!({"id": 2, "region": "asia", "account": 4002, "what": "stats"})).unwrap();
+
+        {
+            let _guard = PendingCheckGuard {
+                relay: relay1.clone(),
+                vortex: vortex.clone(),
+                pending: pending.clone(),
+                done: done.clone(),
+            };
+            defer_or_spawn_check(&relay1, &vortex, &pending, &done, game::Region::Asia, vec![t1]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(asked.lock().unwrap().is_empty(), "verification task must stay deferred before flush/drop");
+            assert_eq!(pending.lock().unwrap().len(), 1);
+            // Exiting the block drops `_guard`, flushing queued task 1 and marking `done`.
+        }
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        let got1 = tokio::time::timeout(Duration::from_secs(5), srv1).await.expect("stand-in relay 1 timed out").unwrap();
+        assert_eq!(got1[0].1["task"], 1);
+
+        // A late task arriving after `done` spawns immediately without queueing.
+        let (addr2, srv2) = stand_in_relay(vec![("/v1/report", "204 No Content", String::new())]).await;
+        std::fs::write(data.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr2}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        let relay2 = Arc::new(Relay::new_plain_for_test(&data).unwrap());
+        relay2.warm().await;
+        defer_or_spawn_check(&relay2, &vortex, &pending, &done, game::Region::Asia, vec![t2]);
+        assert!(pending.lock().unwrap().is_empty());
+        let got2 = tokio::time::timeout(Duration::from_secs(5), srv2).await.expect("stand-in relay 2 timed out").unwrap();
+        assert_eq!(got2[0].1["task"], 2);
+        let _ = std::fs::remove_dir_all(&data);
+
+        let base = radar_core::api::vortex_base(game::Region::Asia);
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{base}4001/"), format!("{base}4002/")]);
+    }
+
+    /// One battle on asia whose lookup the stand-in relay answers with `lookup`: what the relay was sent, and in order
+    /// "own" when the battle's own rows were in and every address asked of vortex.
+    async fn battle_with_pulls(name: &str, lookup: serde_json::Value) -> (Vec<(String, serde_json::Value)>, Vec<String>) {
+        let data = std::env::temp_dir().join(format!("potato-radar-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("expected.json"), r#"{"data":{"3248404240":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
@@ -4133,8 +4267,7 @@ mod tests {
         )
         .unwrap();
         write_test_roster_files(&data, &[(1, 2_000_001_001, "Ally1"), (2, 2_000_002_001, "Enemy1")]);
-        let lookup = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": "t1", "pulls": [3001, 3002]}).to_string();
-        let (addr, srv) = stand_in_relay(vec![("/v1/lookup", "200 OK", lookup), ("/v1/upload", "204 No Content", String::new())]).await;
+        let (addr, srv) = stand_in_relay(vec![("/v1/lookup", "200 OK", lookup.to_string()), ("/v1/upload", "204 No Content", String::new())]).await;
         std::fs::write(data.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
         std::fs::write(data.join("relay-key.txt"), "1.secret\n").unwrap();
         let relay = Arc::new(Relay::new_plain_for_test(&data).unwrap());
@@ -4189,19 +4322,43 @@ mod tests {
         .unwrap();
         let got = tokio::time::timeout(Duration::from_secs(10), srv).await.expect("stand-in relay timed out").unwrap();
         let _ = std::fs::remove_dir_all(&data);
+        let order = order.lock().unwrap().clone();
+        (got, order)
+    }
+
+    /// `Answer::pulls`: fetched only once the battle's own rows are in, and uploaded with the lookup's ticket. They come
+    /// before another region's, should a server send both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_the_cache_asks_for_are_pulled_after_the_battles_own_and_sent_up() {
+        let far = serde_json::json!({"region": "cn", "ticket": "t2", "ids": [3009]});
+        let (got, order) = battle_with_pulls("pulls", serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": "t1", "pulls": [3001, 3002], "pulls_of": far})).await;
         assert_eq!(got[0].1["most_pulls"], 4);
         assert_eq!((got[1].0.as_str(), &got[1].1["ticket"]), ("/v1/upload", &serde_json::json!("t1")));
         let ids: Vec<u64> = got[1].1["stats"].as_array().unwrap().iter().map(|r| r[0].as_u64().unwrap()).collect();
         assert_eq!(ids, [3001, 3002]);
-        let order = order.lock().unwrap();
-        assert!(order[0] == "own" && order.len() == 5 && order[1..].iter().all(|u| u.contains("/300")), "{order:?}");
+        let asia = radar_core::api::vortex_base(game::Region::Asia);
+        assert!(order[0] == "own" && order.len() == 5 && order[1..].iter().all(|u| u.starts_with(asia) && u.contains("/300")), "{order:?}");
+    }
+
+    /// `Answer::pulls_of`: another region's players, pulled the same way on that region's vortex and uploaded with their
+    /// own ticket, not the battle's (user, 2026-12-30: "预拉单也跨区吧").
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_of_another_region_the_cache_asks_for_are_pulled_there_and_sent_up_with_their_ticket() {
+        let far = serde_json::json!({"region": "cn", "ticket": "t2", "ids": [3001, 3002]});
+        let (got, order) = battle_with_pulls("pulls-of", serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": "t1", "pulls_of": far})).await;
+        assert_eq!((&got[0].1["most_pulls"], &got[0].1["also"]), (&serde_json::json!(4), &serde_json::json!(["eu", "na", "ru", "cn"])));
+        assert_eq!((got[1].0.as_str(), &got[1].1["ticket"]), ("/v1/upload", &serde_json::json!("t2")));
+        let ids: Vec<u64> = got[1].1["stats"].as_array().unwrap().iter().map(|r| r[0].as_u64().unwrap()).collect();
+        assert_eq!(ids, [3001, 3002]);
+        let cn = radar_core::api::vortex_base(game::Region::Cn);
+        assert!(order[0] == "own" && order.len() == 5 && order[1..].iter().all(|u| u.starts_with(cn) && u.contains("/300")), "{order:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn fast_own_lookup_before_urgent_and_late_replacement_persist_age_zero_and_log() {
         struct AgedUrgent;
         impl UrgentSender for AgedUrgent {
-            fn can_send(&self) -> bool {
+            fn can_send(&self, _region: game::Region) -> bool {
                 true
             }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
@@ -7514,7 +7671,7 @@ mod tests {
             reasons: Arc<Mutex<Vec<String>>>,
         }
         impl UrgentSender for RuAllUrgent {
-            fn can_send(&self) -> bool { true }
+            fn can_send(&self, _region: game::Region) -> bool { true }
             fn send_urgent(&self, _region: game::Region, players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
                 *self.reasons.lock().unwrap() = players.iter().map(|p| p.reason.clone()).collect();
                 Box::pin(async move {
@@ -7582,6 +7739,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A relay that has just sent an urgent request for `region`, and takes one more.
+    async fn relay_cooling_down(region: game::Region, id: u64) -> (Arc<Relay>, tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("potato-radar-cooldown-{}-{}", region.code(), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = r#"{"unsupported":false,"accounts":[],"names":{}}"#.to_string();
+        let (addr, srv) = stand_in_relay(vec![("/v1/urgent", "200 OK", empty.clone()), ("/v1/urgent", "200 OK", empty)]).await;
+        std::fs::write(dir.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        std::fs::write(dir.join("relay-key.txt"), "1.secret\n").unwrap();
+        let relay = Arc::new(Relay::new_plain_for_test(&dir).unwrap());
+        let asked = vec![relay::UrgentPlayer { id: Some(id), name: None, reason: "timeout".into() }];
+        assert!(matches!(relay.urgent(region, asked).await, relay::UrgentOutcome::Answer(_)));
+        assert!(relay.urgent_wait_for(region) > 60 && !relay.can_send(region), "{} is cooling down", region.code());
+        (relay, srv, dir)
+    }
+
+    /// Lesta's window is its own: an urgent request for Asia a moment ago must not hold back the assist at battle start.
+    #[tokio::test]
+    async fn ru_proactive_assist_goes_out_while_asia_is_cooling_down() {
+        let (relay, srv, dir) = relay_cooling_down(game::Region::Asia, 2_000_002_001).await;
+        let arena = arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"RuAlpha","relation":0,"shipId":1}],"matchGroup":"pvp"}"#).unwrap();
+        let players = [fetch::RawPlayer { account_id: Some("201".into()), ..fetch::RawPlayer::new("RuAlpha") }];
+        let mut urgent = Urgent::new(Some(relay), &arena);
+        let answer = urgent.send_ru_assist(&players, &[true], game::Region::Ru).expect("the assist for Lesta must go out while Asia is cooling down");
+        assert!(matches!(answer.await.unwrap(), relay::UrgentOutcome::Answer(_)));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other way round: Lesta's two minutes must not hold back an urgent request for Asia.
+    #[tokio::test]
+    async fn asia_urgent_goes_out_while_ru_is_cooling_down() {
+        let (relay, srv, dir) = relay_cooling_down(game::Region::Ru, 201).await;
+        let arena = arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":1}],"matchGroup":"pvp"}"#).unwrap();
+        let mut players = [fetch::RawPlayer { account_id: Some("2000002001".into()), status: fetch::Status::Unavailable, ..fetch::RawPlayer::new("Ally1") }];
+        let mut urgent = Urgent::new(Some(relay), &arena);
+        let answer = urgent.send_when_due(&mut players, game::Region::Asia).expect("Asia's request must go out while Lesta is cooling down");
+        assert!(matches!(answer.await.unwrap(), relay::UrgentOutcome::Answer(_)));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn ru_proactive_assist_falls_back_locally_only_for_unfilled_rows() {
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
@@ -7599,7 +7798,7 @@ mod tests {
 
         struct RuPartialUrgent;
         impl UrgentSender for RuPartialUrgent {
-            fn can_send(&self) -> bool { true }
+            fn can_send(&self, _region: game::Region) -> bool { true }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
                 Box::pin(async move {
                     let rec = serde_json::json!({
@@ -7680,7 +7879,7 @@ mod tests {
 
         struct RuFullUrgent;
         impl UrgentSender for RuFullUrgent {
-            fn can_send(&self) -> bool { true }
+            fn can_send(&self, _region: game::Region) -> bool { true }
             fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
                 Box::pin(async move {
                     let rec = serde_json::json!({
