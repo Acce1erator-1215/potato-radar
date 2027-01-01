@@ -106,6 +106,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sink_regions_keep_the_old_wire_rows_except_for_eu_text() {
+        if radar_model_sys::is_stub() { return; }
         for (region, version) in [("CN", "15, 11, 0, 13699747"), ("NA", "15,11,0,13699633"), ("EU", "15,11,0,13699633")] {
             let mut head = research(1);
             let meta = &mut head["battle_meta"];
