@@ -1189,13 +1189,18 @@ pub struct SinkRow {
     pub side: u8,
     /// Above 0.5, unrounded.
     pub probability: f64,
+    /// Optional EU text from the matching session. Never used for selection.
+    pub display_probability: Option<f64>,
     /// Which warning of the battle named it first, 0 = none to light up.
     pub alert: u64,
 }
 impl SinkRow {
     /// Never "50%": what is on the list is above it.
-    pub fn odds(&self) -> String {
-        match (self.probability * 100.0).round() {
+    pub fn odds(&self, m: &Model) -> String {
+        let eu = m.battle.as_ref().and_then(|b| b.region.as_deref()).is_some_and(|r| r.eq_ignore_ascii_case("eu"))
+            && m.joint.as_ref().is_some_and(|j| j.lib_id == radar_cli::LIVE_LIBRARY && j.sink_dual.is_none());
+        let p = self.display_probability.filter(|&p| eu && p > 0.5 && p <= 1.0).unwrap_or(self.probability);
+        match (p * 100.0).round() {
             p if p <= 50.0 => ">50%".into(),
             p if p >= 100.0 => ">99%".into(),
             p => format!("{p:.0}%"),

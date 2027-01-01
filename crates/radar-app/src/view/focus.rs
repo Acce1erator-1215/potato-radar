@@ -147,7 +147,7 @@ fn sinking(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> f32 {
                 pen.fill(if i == 0 { x + w / 2.0 } else { x }, top, w / 2.0, h, 0.0, glow);
             }
         }
-        let (ours, odds, fig) = (r.side == 0, r.odds(), (BODY, 600, INK));
+        let (ours, odds, fig) = (r.side == 0, r.odds(m), (BODY, 600, INK));
         let side = if ours { US } else { THEM };
         // too narrow for the side's word: the name has its colour instead
         let wide = w >= 170.0;

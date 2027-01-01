@@ -7,6 +7,9 @@ pub struct SinkRow {
     pub side: u8,
     pub side_rank: u8,
     pub probability: f64,
+    /// Text only. Eligibility, ordering and first appearances use probability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_probability: Option<f64>,
     pub sec: u32,
     pub alert: u64,
 }
@@ -100,6 +103,38 @@ impl Sink {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sink_regions_keep_the_old_wire_rows_except_for_eu_text() {
+        for (region, version) in [("CN", "15, 11, 0, 13699747"), ("NA", "15,11,0,13699633"), ("EU", "15,11,0,13699633")] {
+            let mut head = research(1);
+            let meta = &mut head["battle_meta"];
+            meta["game_version_xml"] = json!(version);
+            meta["region"] = json!(region.to_ascii_lowercase());
+            meta["service"] = json!("wg");
+            let mut s = Sink::new(region, &head).unwrap();
+            assert!(s.dual.is_none());
+            let mut seen = false;
+            for t in 0..=160 {
+                s.step(40.0 + t as f64, &live(1, t, &[100, 112]), &[], true).unwrap();
+                for row in s.rows() {
+                    let mut wire = json!(row);
+                    let display = wire.as_object_mut().unwrap().remove("display_probability");
+                    assert_eq!(display.is_some(), region == "EU");
+                    let legacy: SinkRow = serde_json::from_value(wire).unwrap();
+                    assert!(legacy.display_probability.is_none());
+                    assert_eq!(legacy.probability, row.probability);
+                    seen |= row.alert != 0;
+                }
+            }
+            assert!(seen, "{region}");
+            head["battle_meta"]["service"] = json!("lesta");
+            assert!(Sink::new(region, &head).is_err());
+            head["battle_meta"]["service"] = json!("wg");
+            head["battle_meta"]["region"] = json!("asia");
+            assert!(Sink::new(region, &head).is_err());
+        }
+    }
 
     #[test]
     fn feedback_dual_fallback_shares_first_reports() {

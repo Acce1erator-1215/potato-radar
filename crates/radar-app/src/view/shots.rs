@@ -568,8 +568,9 @@ fn render_the_contribution_and_the_alerts() {
     let mut xp = super::tests::contribution_estimate();
     let parts = xp.parts.as_mut().unwrap();
     parts.damage = 240.;
-    parts.by_target[6] = 160.;
-    parts.by_target[8] = 80.;
+    parts.by_target[6].damage = 1600;
+    parts.by_target[8].damage = 800;
+    parts.by_target[8].spotting = 760;
     parts.spotting = 76.;
     parts.captured = 120.;
     parts.defended = 14.;
@@ -602,7 +603,7 @@ fn render_the_contribution_and_the_alerts() {
         for (who, i) in [("mine", 1), ("mate", 0), ("foe", 7)] {
             let mut told = View { contribution: of(i), ..v };
             told.estimate.value = (i == 0).then_some(xp);
-            shoot(&dir, &format!("contribution-{who}-{w}"), &m, &d, told, Some(if w >= 1060. { 970. } else { 1200. }));
+            shoot(&dir, &format!("contribution-{who}-{w}"), &m, &d, told, Some(if w >= 1060. { 970. } else { 1340. }));
         }
     }
     let m = super::tests::important_scene();

@@ -304,6 +304,7 @@ impl Dual {
             side: i / 12,
             side_rank: rank,
             probability: p,
+            display_probability: None,
             sec: g.sec,
             alert,
         };

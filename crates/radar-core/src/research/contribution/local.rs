@@ -6,12 +6,26 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// Displayed in tenths so each row and column adds up after rounding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetXpTenths {
+    pub damage: u32,
+    pub spotting: u32,
+    pub kills: u32,
+}
+
+impl TargetXpTenths {
+    pub fn total(self) -> u32 {
+        self.damage + self.spotting + self.kills
+    }
+}
+
 /// Contributions to the personal term before the cap and victory bonus.
 /// Slots follow the verified roster, never the order of the target table.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PersonalXp {
     pub damage: f64,
-    pub by_target: [f32; 24],
+    pub by_target: [TargetXpTenths; 24],
     pub spotting: f64,
     pub kills: f64,
     pub detected: f64,
@@ -127,16 +141,6 @@ fn personal_xp(mut actions: Actions, slot: usize, row: &mut Estimate) -> Option<
         .iter()
         .position(|p| p["slot"] == slot)?;
     let mut remaining = row.personal;
-    let mut take = |actions: &Actions, spotting: bool| {
-        let (_, next) = invoke(actions, slot, row.won)?;
-        if spotting {
-            // This separate what-if includes any change to the team term and cap.
-            row.without_spot = Some(next.raw);
-        }
-        let delta = remaining - next.personal;
-        remaining = next.personal;
-        Some(delta)
-    };
     let mut parts = PersonalXp::default();
     // Same directed counts as Source::actions. Decrement totals together with
     // the edges so even intermediate requests must balance at the ABI boundary.
@@ -152,28 +156,52 @@ fn personal_xp(mut actions: Actions, slot: usize, row: &mut Estimate) -> Option<
         if total == 0 {
             continue;
         }
-        let mut left = total;
-        for i in 0..actions.0["edges"].as_array()?.len() {
-            let edge = &mut actions.0["edges"][i];
+        let mut targets = Vec::new();
+        for (i, edge) in actions.0["edges"].as_array_mut()?.iter_mut().enumerate() {
             if edge["source"] != slot || edge["counts"][index] == 0 {
                 continue;
             }
-            left = left.checked_sub(edge["counts"][index].as_u64()?)?;
             let target = edge["target"].as_u64()? as usize;
+            targets.push((i, target, edge["counts"][index].as_u64()?));
             edge["counts"][index] = 0.into();
-            if index == 0 {
-                actions.0["players"][player]["totals"][index] = left.into();
-                let xp = take(&actions, false)?;
-                *parts.by_target.get_mut(target)? = xp as f32;
-                *points += xp;
-            }
         }
-        if left != 0 {
+        if targets.iter().map(|t| t.2).sum::<u64>() != total {
             return None;
         }
-        if index != 0 {
-            actions.0["players"][player]["totals"][index] = 0.into();
-            *points = take(&actions, index == 1)?;
+        actions.0["players"][player]["totals"][index] = 0.into();
+        let (_, without) = invoke(&actions, slot, row.won)?;
+        if index == 1 {
+            // This separate what-if includes changes to the team term and cap.
+            row.without_spot = Some(without.raw);
+        }
+        *points = remaining - without.personal;
+        remaining = without.personal;
+        if index > 2 || *points <= 0.0 {
+            continue;
+        }
+        // Restore one target at a time against the SAME baseline. Other players'
+        // spotting stays intact. The library floors spotting after combining
+        // targets, so sequential removal could depend on their order.
+        let mut weights = [0.; 24];
+        for &(i, target, amount) in &targets {
+            let weight = if targets.len() == 1 {
+                *points
+            } else {
+                actions.0["edges"][i]["counts"][index] = amount.into();
+                actions.0["players"][player]["totals"][index] = amount.into();
+                let (_, one) = invoke(&actions, slot, row.won)?;
+                actions.0["edges"][i]["counts"][index] = 0.into();
+                actions.0["players"][player]["totals"][index] = 0.into();
+                (one.personal - remaining).max(0.)
+            };
+            *weights.get_mut(target)? = weight;
+        }
+        for (target, credit) in parts.by_target.iter_mut().zip(apportion(*points, weights)?) {
+            match index {
+                0 => target.damage = credit,
+                1 => target.spotting = credit,
+                _ => target.kills = credit,
+            }
         }
     }
     for (key, points) in [
@@ -187,10 +215,39 @@ fn personal_xp(mut actions: Actions, slot: usize, row: &mut Estimate) -> Option<
         let field = &mut actions.0["players"][player][key];
         if field.as_f64()? > 0. {
             *field = 0.into();
-            *points = take(&actions, false)?;
+            let (_, next) = invoke(&actions, slot, row.won)?;
+            *points = remaining - next.personal;
+            remaining = next.personal;
         }
     }
     (remaining.abs() <= 1e-5).then_some(parts)
+}
+
+/// Reconcile isolated credit with the actual component total, including its
+/// zero floor. Give spare tenths to the largest remainders, ties by roster slot.
+fn apportion(points: f64, weights: [f64; 24]) -> Option<[u32; 24]> {
+    let total = (points * 10.).round_ties_even() as u32;
+    let mut out = [0; 24];
+    if total == 0 {
+        return Some(out);
+    }
+    let sum = weights.iter().sum::<f64>();
+    if sum <= 0. || !sum.is_finite() {
+        return None;
+    }
+    let mut order = Vec::new();
+    let mut left = total;
+    for (i, w) in weights.into_iter().enumerate().filter(|(_, w)| *w > 0.) {
+        let amount = f64::from(total) * w / sum;
+        out[i] = amount.floor() as u32;
+        left = left.checked_sub(out[i])?;
+        order.push((i, amount.fract()));
+    }
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for &(slot, _) in order.get(..left as usize)? {
+        out[slot] += 1;
+    }
+    Some(out)
 }
 
 /// Little-endian words: six header fields, 24 seats (18 each), then directed
@@ -378,8 +435,28 @@ pub(super) fn check_parts(src: &Source<'_>) {
     ]);
     let (_, mut e) = invoke(&actions, 0, true).unwrap();
     let p = personal_xp(actions.clone(), 0, &mut e).unwrap();
-    assert!((p.by_target[12] - 2. * p.by_target[13]).abs() < 0.001);
-    assert!((p.damage - f64::from(p.by_target.iter().sum::<f32>())).abs() < 0.001);
+    let check_totals = |p: &PersonalXp| {
+        let targets = &p.by_target;
+        let tenths = |value: f64| (value * 10.).round_ties_even() as u32;
+        assert!(targets[12].damage.abs_diff(2 * targets[13].damage) <= 1);
+        assert_eq!(
+            targets.iter().map(|t| t.damage).sum::<u32>(),
+            tenths(p.damage)
+        );
+        assert_eq!(
+            targets.iter().map(|t| t.spotting).sum::<u32>(),
+            tenths(p.spotting)
+        );
+        assert_eq!(targets[12].kills, tenths(p.kills));
+        assert_eq!(targets[13].kills, 0);
+        assert_eq!(
+            targets.iter().map(|t| t.total()).sum::<u32>(),
+            tenths(p.damage) + tenths(p.spotting) + tenths(p.kills)
+        );
+    };
+    check_totals(&p);
+    // Equal fractions of each target's HP, despite a 2:1 spotting ratio.
+    assert!(p.by_target[12].spotting.abs_diff(p.by_target[13].spotting) <= 1);
     let items = [
         p.damage,
         p.spotting,
@@ -415,12 +492,39 @@ pub(super) fn check_parts(src: &Source<'_>) {
         let (_, mut estimate) = invoke(&input, 0, true).unwrap();
         let parts = personal_xp(input, 0, &mut estimate).unwrap();
         assert!(parts.damage > 0. && parts.captured > 0. && parts.spotting > 0.);
-        assert!((parts.by_target[12] - 2. * parts.by_target[13]).abs() < 0.001);
+        check_totals(&parts);
     }
+    let mut shared = actions.clone();
+    shared.0["players"][1]["totals"] = json!([0, 40000, 0, 0, 0, 0]);
+    shared.0["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source":1,"target":13,"counts":[0,40000,0,0,0,0]}));
+    let (_, mut combined) = invoke(&shared, 0, true).unwrap();
+    let shared_parts = personal_xp(shared.clone(), 0, &mut combined).unwrap();
+    check_totals(&shared_parts);
+    assert!(shared_parts.by_target[12].spotting > 0);
+    assert_eq!(shared_parts.by_target[13].spotting, 0);
+    assert!(shared_parts.spotting < p.spotting);
+    shared.0["edges"].as_array_mut().unwrap().reverse();
+    assert_eq!(
+        personal_xp(shared, 0, &mut combined).unwrap().by_target,
+        shared_parts.by_target
+    );
     let (_, mut other) = invoke(&actions, 12, false).unwrap();
     assert_eq!(
         personal_xp(actions, 12, &mut other),
         Some(PersonalXp::default())
     );
     assert_eq!(other.without_spot, None);
+}
+
+#[test]
+fn contribution_split_rounds_once_and_skips_absent_targets() {
+    let mut weights = [0.; 24];
+    weights[5..8].fill(1.);
+    let tenths = apportion(10.1, weights).unwrap();
+    assert_eq!(&tenths[5..8], &[34, 34, 33]);
+    assert_eq!(tenths.iter().sum::<u32>(), 101);
+    assert!(apportion(1., [0.; 24]).is_none());
 }

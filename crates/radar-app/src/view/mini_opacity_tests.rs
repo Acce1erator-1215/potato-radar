@@ -44,7 +44,7 @@ fn shaky() -> Model {
     m.ended = false;
     m.frame.as_mut().unwrap().sec = Some(600.0);
     let volatility = Some(Volatility { second: 600, probability: 0.62, level: 2, first_alert: false });
-    let sink_rows = vec![crate::battle::SinkRow { account: m.frame.as_ref().unwrap().alerts[0].account, side: 1, probability: 0.8, alert: 1 }];
+    let sink_rows = vec![crate::battle::SinkRow { account: m.frame.as_ref().unwrap().alerts[0].account, side: 1, probability: 0.8, display_probability: None, alert: 1 }];
     m.joint = Some(crate::battle::JointDisplay { active: true, sink_status: "on".into(), sink_rows, display_p: Some(0.63), curve: vec![(600, 0, 0.63, 0.63)], volatility, ..Default::default() });
     m
 }

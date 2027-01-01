@@ -414,6 +414,10 @@ pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Op
     pen.grow(card, y - top);
 
     let top = pen.heading(y, "3 · 逐舰明细", "");
+    let total_hint = "合计经验只含该目标的直伤、侦察和击沉三项估算，未计上限和胜负加成。";
+    if parts.is_some() {
+        pen.say(Rect::new(x, y + S4, w, LH), "contribution", Words::Text(total_hint.into()), false, 0.0);
+    }
     let card = pen.card(top);
     y = top + S2;
     let foe = |account| panel.rows.iter().any(|r| r.account == account && r.ally != row.ally);
@@ -423,19 +427,25 @@ pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Op
         None => y = paragraph(pen, &t("逐舰明细缺失或未通过核对"), x, y + S1, w, quiet) + S1,
         Some(items) if items.is_empty() => y = paragraph(pen, &t("没有对敌伤害、侦察或击沉记录"), x, y + S1, w, quiet) + S1,
         Some(items) => {
-            let heads = ["直接伤害", "侦察伤害", "占满血", "直伤经验"];
-            let cols = if parts.is_some() { 4 } else { 3 };
-            let table = w >= 180.0 + cols as f32 * 90.0;
-            let per = if w < 320.0 && cols == 4 { 2 } else { cols };
-            let num = if table { (w * 0.185).min(100.0) } else { w / per as f32 };
+            let heads = ["直接伤害", "侦察伤害", "占满血", "直伤经验", "侦察经验", "击沉经验", "合计经验"];
+            let total_col = heads.len() - 1;
+            let cols = if parts.is_some() { heads.len() } else { 3 };
+            let min_w = heads[..cols].iter().map(|s| pen.width(s, HEADS) + S2).fold(76.0, f32::max);
+            let table = w >= 148.0 + cols as f32 * min_w;
+            let num = if table { ((w - 212.0) / cols as f32).clamp(min_w, min_w.max(100.0)) } else { w / 3.0 };
             let first = w - cols as f32 * num - S2;
             let edge = |k: usize| end - (cols - 1 - k) as f32 * num;
-            let height = if table { TABLE_ROW } else { LH + cols.div_ceil(per) as f32 * (LH_NOTE + LH) + S3 };
+            // In compact rows the total sits beside the name, above two groups of three.
+            let groups = if parts.is_some() { 2.0 } else { 1.0 };
+            let height = if table { TABLE_ROW } else { LH + groups * (LH_NOTE + LH) + S3 };
             if table {
                 let line = y + base(TABLE_ROW, TEXT);
                 cell(pen, &t("目标舰"), x, line, first, Align::Left, HEADS);
                 for (k, head) in heads[..cols].iter().enumerate() {
                     cell(pen, &t(head), edge(k), line, num - S1, Align::Right, HEADS);
+                }
+                if parts.is_some() {
+                    pen.say(Rect::new(end - num, y, num, TABLE_ROW), "contribution", Words::Text(total_hint.into()), false, 0.0);
                 }
                 y += TABLE_ROW;
             }
@@ -444,11 +454,15 @@ pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Op
                 if e.killed {
                     label = format!("{} · {label}", t("击沉"));
                 }
-                let direct = parts.and_then(|p| {
+                let xp = parts.and_then(|p| {
                     let slot = panel.rows.iter().position(|r| r.account == e.account)?;
-                    Some(format!("{:.1}", p.by_target[slot]))
+                    p.by_target.get(slot)
                 });
-                let values = [number(Some(e.damage)), number(e.spot), pct(share(panel, e), 1), direct.unwrap_or_default()];
+                let mut values = vec![number(Some(e.damage)), number(e.spot), pct(share(panel, e), 1)];
+                if let Some(xp) = xp {
+                    values.extend([xp.damage, xp.spotting, xp.kills, xp.total()].map(|n| format!("{:.1}", f64::from(n) / 10.0)));
+                }
+                let sum_ink = (TEXT, 600, INK);
                 let hit = Hit::Contribution(Some(pick(e.account)));
                 let rect = Rect::new(left, y, right - left, height);
                 if v.hover == Some(hit) {
@@ -460,15 +474,24 @@ pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Op
                 if table {
                     let line = y + base(TABLE_ROW, TEXT);
                     cell(pen, &label, x, line, first, Align::Left, (TEXT, 600, SAY));
-                    for (k, value) in values[..cols].iter().enumerate() {
-                        cell(pen, value, edge(k), line, num - S1, Align::Right, (TEXT, 400, INK));
+                    for (k, value) in values.iter().enumerate() {
+                        let ink = if k == total_col { sum_ink } else { (TEXT, 400, INK) };
+                        cell(pen, value, edge(k), line, num - S1, Align::Right, ink);
                     }
                 } else {
                     let top = y + S3 / 2.0;
-                    cell(pen, &label, x, top + base(LH, TEXT), w, Align::Left, (TEXT, 600, SAY));
-                    for (k, (head, value)) in heads[..cols].iter().zip(&values).enumerate() {
-                        let at = x + num * (k % per) as f32;
-                        let top = top + LH + (k / per) as f32 * (LH_NOTE + LH);
+                    let line = top + base(LH, TEXT);
+                    let mut room = w;
+                    if let Some(total) = values.get(total_col) {
+                        let sum = format!("{}  {total}", t("合计经验"));
+                        let width = pen.wide(&sum, sum_ink);
+                        cell(pen, &sum, end, line, w, Align::Right, sum_ink);
+                        room -= width + S2;
+                    }
+                    cell(pen, &label, x, line, room, Align::Left, (TEXT, 600, SAY));
+                    for (k, (head, value)) in heads[..total_col].iter().zip(&values).enumerate() {
+                        let at = x + num * (k % 3) as f32;
+                        let top = top + LH + (k / 3) as f32 * (LH_NOTE + LH);
                         cell(pen, &t(head), at, top + base(LH_NOTE, NOTE), num - S1, Align::Left, (NOTE, 400, MUTE));
                         cell(pen, value, at, top + LH_NOTE + base(LH, TEXT), num - S1, Align::Left, (TEXT, 400, INK));
                     }

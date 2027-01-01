@@ -385,6 +385,15 @@ where
     // the players the cache wants pulled (`Answer::pulls`, or another region's, `Answer::pulls_of`), their region and their
     // ticket, for once this battle has all its own
     let pulls = Arc::new(Mutex::new(None::<(game::Region, String, Vec<u64>)>));
+    // verification tasks wait until initial battle fetch finishes (or this battle exits) so they do not compete with it
+    let pending_checks = Arc::new(Mutex::new(Vec::<(game::Region, Vec<relay::Task>)>::new()));
+    let battle_fetch_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check_flush = stats_relay.map(|r| PendingCheckGuard {
+        relay: r.clone(),
+        vortex: clients.vortex.clone(),
+        pending: pending_checks.clone(),
+        done: battle_fetch_done.clone(),
+    });
     let pending_self_prior = Arc::new(std::sync::OnceLock::new());
     let want_modes = matches!(arena.match_group.as_deref(), None | Some("" | "pvp"));
     let local_modes = if want_modes { cache::cached_ship_modes(&data.join("ship_modes.json")) } else { HashMap::new() };
@@ -403,6 +412,8 @@ where
                     let vortex = clients.vortex.clone();
                     let pov = recording_account.filter(|seat| target == region && ids.contains(&seat.id));
                     let pulls = pulls.clone();
+                    let pending_checks = pending_checks.clone();
+                    let battle_fetch_done = battle_fetch_done.clone();
                     let slot = pending_self_prior.clone();
                     let modes = modes.clone();
                     let job = tokio::spawn(async move {
@@ -413,12 +424,9 @@ where
                         if let Some((seat, prior)) = pov.zip(answer.as_mut().and_then(|a| a.self_prior.take())) {
                             let _ = slot.set((seat, prior));
                         }
-                        // the verification tasks it brought, one at a time beside this battle's own lookups and through their client
+                        // the verification tasks it brought wait until the battle's initial fetch finishes (or exits)
                         let tasks = answer.as_mut().map(|a| std::mem::take(&mut a.tasks)).unwrap_or_default();
-                        if !tasks.is_empty() {
-                            let r = r.clone();
-                            tokio::spawn(async move { r.check(&vortex, target, tasks).await });
-                        }
+                        defer_or_spawn_check(&r, &vortex, &pending_checks, &battle_fetch_done, target, tasks);
                         let own = answer.as_mut().and_then(|a| a.ticket.clone().zip(Some(std::mem::take(&mut a.pulls)))).filter(|(_, ids)| !ids.is_empty()).map(|(ticket, ids)| (target, ticket, ids));
                         let far = || answer.as_mut().and_then(|a| a.pulls_of.take()).and_then(|p| Some((game::Region::parse(&p.region)?, p.ticket, p.ids)));
                         if let Some(p) = own.or_else(far).filter(|_| target == region) {
@@ -1254,6 +1262,9 @@ where
         }
         if !fetching && refreshing == 0 && lookups.is_empty() {
             state.lock().unwrap().fetching = false; // nothing more goes into the player cache from here
+            if let Some(flush) = &check_flush {
+                flush.flush();
+            }
             // requests, left to finish if the battle ends first, like the verification tasks.
             if let Some((relay, (at, ticket, ids))) = relay.cloned().zip(pulls.lock().unwrap().take()) {
                 let clients = clients.clone();
@@ -1411,6 +1422,68 @@ where
             }
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// Spawns verification tasks immediately if `done`, otherwise queues them under `pending` so they do not compete
+/// with the battle's initial fetch. Re-checking `done` under the lock eliminates the race with `PendingCheckGuard::flush`.
+fn defer_or_spawn_check(
+    relay: &Arc<Relay>,
+    vortex: &radar_core::api::Http,
+    pending: &Mutex<Vec<(game::Region, Vec<relay::Task>)>>,
+    done: &std::sync::atomic::AtomicBool,
+    target: game::Region,
+    tasks: Vec<relay::Task>,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    let spawn = if done.load(std::sync::atomic::Ordering::Acquire) {
+        Some(tasks)
+    } else {
+        let mut g = pending.lock().unwrap();
+        if done.load(std::sync::atomic::Ordering::Acquire) {
+            Some(tasks)
+        } else {
+            g.push((target, tasks));
+            None
+        }
+    };
+    if let Some(tasks) = spawn {
+        let (r, vortex) = (relay.clone(), vortex.clone());
+        tokio::spawn(async move { r.check(&vortex, target, tasks).await });
+    }
+}
+
+/// Flushes queued verification checks when the initial battle fetch completes or on any exit path of `one_battle_with`.
+struct PendingCheckGuard {
+    relay: Arc<Relay>,
+    vortex: radar_core::api::Http,
+    pending: Arc<Mutex<Vec<(game::Region, Vec<relay::Task>)>>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PendingCheckGuard {
+    fn flush(&self) {
+        let queued = {
+            let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.store(true, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *g)
+        };
+        if queued.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        for (target, tasks) in queued {
+            let (r, vortex) = (self.relay.clone(), self.vortex.clone());
+            handle.spawn(async move { r.check(&vortex, target, tasks).await });
+        }
+    }
+}
+
+impl Drop for PendingCheckGuard {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -4115,6 +4188,63 @@ mod tests {
         assert_eq!(v_urls, [format!("{asia}3001/"), format!("{asia}3003/clans/"), format!("{eu}3002/")]);
         let reports: Vec<u64> = got.iter().filter(|(p, _)| p == "/v1/report").map(|(_, b)| b["task"].as_u64().unwrap()).collect();
         assert_eq!(reports, vec![1, 3, 2]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_checks_defer_until_flush_or_drop_and_late_tasks_spawn_immediately() {
+        let data = std::env::temp_dir().join(format!("potato-radar-defer-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let (addr1, srv1) = stand_in_relay(vec![("/v1/report", "204 No Content", String::new())]).await;
+        std::fs::write(data.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr1}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        std::fs::write(data.join("relay-key.txt"), "1.secret\n").unwrap();
+        let relay1 = Arc::new(Relay::new_plain_for_test(&data).unwrap());
+        relay1.warm().await;
+
+        let mut vortex = radar_core::api::Http::new(radar_core::api::ApiConfig::vortex()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked_log = asked.clone();
+        vortex.answer = Some(Arc::new(move |url: &str| {
+            asked_log.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": {"battles_count": 10, "wins": 5}}}}})))
+        }));
+
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t1: relay::Task = serde_json::from_value(serde_json::json!({"id": 1, "region": "asia", "account": 4001, "what": "stats"})).unwrap();
+        let t2: relay::Task = serde_json::from_value(serde_json::json!({"id": 2, "region": "asia", "account": 4002, "what": "stats"})).unwrap();
+
+        {
+            let _guard = PendingCheckGuard {
+                relay: relay1.clone(),
+                vortex: vortex.clone(),
+                pending: pending.clone(),
+                done: done.clone(),
+            };
+            defer_or_spawn_check(&relay1, &vortex, &pending, &done, game::Region::Asia, vec![t1]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(asked.lock().unwrap().is_empty(), "verification task must stay deferred before flush/drop");
+            assert_eq!(pending.lock().unwrap().len(), 1);
+            // Exiting the block drops `_guard`, flushing queued task 1 and marking `done`.
+        }
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        let got1 = tokio::time::timeout(Duration::from_secs(5), srv1).await.expect("stand-in relay 1 timed out").unwrap();
+        assert_eq!(got1[0].1["task"], 1);
+
+        // A late task arriving after `done` spawns immediately without queueing.
+        let (addr2, srv2) = stand_in_relay(vec![("/v1/report", "204 No Content", String::new())]).await;
+        std::fs::write(data.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr2}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        let relay2 = Arc::new(Relay::new_plain_for_test(&data).unwrap());
+        relay2.warm().await;
+        defer_or_spawn_check(&relay2, &vortex, &pending, &done, game::Region::Asia, vec![t2]);
+        assert!(pending.lock().unwrap().is_empty());
+        let got2 = tokio::time::timeout(Duration::from_secs(5), srv2).await.expect("stand-in relay 2 timed out").unwrap();
+        assert_eq!(got2[0].1["task"], 2);
+        let _ = std::fs::remove_dir_all(&data);
+
+        let base = radar_core::api::vortex_base(game::Region::Asia);
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{base}4001/"), format!("{base}4002/")]);
     }
 
     /// One battle on asia whose lookup the stand-in relay answers with `lookup`: what the relay was sent, and in order

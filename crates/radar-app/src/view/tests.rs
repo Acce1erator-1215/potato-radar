@@ -1912,7 +1912,7 @@ fn every_region_has_its_tip() {
         active: true,
         damage_est: vec![(worse, 42_000)],
         sink_status: "on".into(),
-        sink_rows: vec![SinkRow { account: worse, side: 0, probability: 0.72, alert: 1 }],
+        sink_rows: vec![SinkRow { account: worse, side: 0, probability: 0.72, display_probability: None, alert: 1 }],
         ..Default::default()
     });
     look(&m);
@@ -7464,9 +7464,42 @@ pub(crate) fn sinking(rows: &[(usize, f64, u64)]) -> Model {
     let b = m.battle.as_ref().unwrap();
     let ours = b.allies.players.len();
     let of = |i: usize| b.everyone().nth(i).unwrap().account_id.as_ref().unwrap().parse().unwrap();
-    let sink_rows = rows.iter().map(|&(i, probability, alert)| SinkRow { account: of(i), side: u8::from(i >= ours), probability, alert }).collect();
+    let sink_rows = rows.iter().map(|&(i, probability, alert)| SinkRow { account: of(i), side: u8::from(i >= ours), probability, display_probability: None, alert }).collect();
     m.joint = Some(crate::battle::JointDisplay { rev: 1, sink_status: "on".into(), sink_rows, ..Default::default() });
     m
+}
+
+#[test]
+fn sink_eu_text_never_moves_a_friend_across_the_mini_cutoff() {
+    let enemy = fixture().allies.players.len();
+    let mut m = sinking(&[(0, 0.622430, 1), (enemy, 0.900266, 2)]);
+    m.battle.as_mut().unwrap().region = Some("eu".into());
+    let j = m.joint.as_mut().unwrap();
+    j.lib_id = radar_cli::LIVE_LIBRARY.to_owned();
+    j.sink_rows[0].display_probability = Some(0.67);
+    j.sink_rows[1].display_probability = Some(0.92);
+    let rows = m.sinking().unwrap();
+    assert_eq!(rows[0].odds(&m), "67%");
+    let pick = side::sinker(&m).unwrap();
+    assert_eq!(pick.account, rows[1].account);
+    assert!(pick.said.contains("92%"));
+    m.joint.as_mut().unwrap().sink_rows.pop();
+    assert!(side::sinker(&m).is_none());
+    m.joint.as_mut().unwrap().sink_rows[0].probability = 0.65;
+    assert!(side::sinker(&m).unwrap().ally);
+    let text = |m: &Model| m.sinking().unwrap()[0].odds(m);
+    for code in ["cn", "na", "asia"] {
+        m.battle.as_mut().unwrap().region = Some(code.into());
+        assert_eq!(text(&m), "65%");
+    }
+    m.battle.as_mut().unwrap().region = Some("eu".into());
+    m.joint.as_mut().unwrap().lib_id.clear();
+    assert_eq!(text(&m), "65%");
+    m.joint.as_mut().unwrap().lib_id = radar_cli::LIVE_LIBRARY.to_owned();
+    for invalid in [None, Some(0.5), Some(f64::NAN), Some(1.1)] {
+        m.joint.as_mut().unwrap().sink_rows[0].display_probability = invalid;
+        assert_eq!(text(&m), "65%");
+    }
 }
 
 /// `sinking(&[])` with 胜率解读 saying one of everything it can say.
@@ -9959,7 +9992,7 @@ fn feedback_mini_can_be_independent_empty_or_legacy() {
     j.viewer=b.viewer().and_then(|v|v.parse().ok());
     j.lib_id=radar_cli::LIVE_LIBRARY.to_string();
     let legacy=j.sink_rows[0].account;
-    j.sink_dual=Some(SinkLists{version:2,sec:90,rows:vec![],mini:Some(SinkRow{account,side:1,probability:0.67,alert:0})});
+    j.sink_dual=Some(SinkLists{version:2,sec:90,rows:vec![],mini:Some(SinkRow{account,side:1,probability:0.67,display_probability:None,alert:0})});
     m.frame.as_mut().unwrap().sec=Some(94.);
     assert!(m.sinking().unwrap().is_empty());
     assert_eq!(side::sinker(&m).unwrap().account,account);
@@ -10009,12 +10042,13 @@ pub(crate) fn contribution_match() -> Model {
 
 pub(crate) fn contribution_estimate() -> radar_core::research::contribution::local::Estimate {
     use radar_core::research::contribution::local::{Estimate, PersonalXp};
-    let mut by_target = [0.0; 24];
-    by_target[6] = 460.0;
+    let mut parts = PersonalXp { damage: 460., kills: 41.2, ..Default::default() };
+    parts.by_target[6].damage = 4600;
+    parts.by_target[6].kills = 412;
     Estimate {
         raw: 811, board: 1217, won: true, regular: 811.2, limit: 1790., unrounded: 811.2,
         personal: 501.2, team: 230., fixed: 80.,
-        parts: Some(PersonalXp { damage: 460., by_target, kills: 41.2, ..Default::default() }),
+        parts: Some(parts),
         limited: false, floor: false, fallback: false, without_spot: None,
     }
 }
@@ -10063,8 +10097,12 @@ fn contribution_mvp_hover_jump_mine_wrap_and_languages() {
                 for value in ["811.20", "1,217", "501.20", "230.00", "80.00", "× 1.5", "460.0", "41.2"] {
                     assert!(page_text.contains(value), "{lang:?} {value} {page_text}");
                 }
-                assert!(page_text.contains(crate::lang::t("直伤经验").as_ref()));
-                assert!(!text.contains(crate::lang::t("直伤经验").as_ref()));
+                for title in ["直伤经验", "侦察经验", "击沉经验", "合计经验"] {
+                    let translated = crate::lang::t(title);
+                    assert!(lang == Lang::Zh || translated != title);
+                    assert!(page_text.contains(translated.as_ref()), "{lang:?} {title} {page_text}");
+                    assert!(!text.contains(translated.as_ref()));
+                }
                 // what it is worth is in the tip of its heading, not on the page
                 let unofficial = crate::lang::t("经验为非官方推算，不计入战绩。").into_owned();
                 assert!(!page_text.contains(&unofficial));
@@ -10076,6 +10114,39 @@ fn contribution_mvp_hover_jump_mine_wrap_and_languages() {
         }
     }
     crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn contribution_target_xp_uses_roster_slots_and_only_the_three_target_actions() {
+    use radar_core::research::contribution::{local::TargetXpTenths, panel::Target};
+    let mut m = contribution_match();
+    let rows = &mut m.review.as_mut().unwrap().contribution.as_mut().unwrap().rows;
+    let account = rows[0].account;
+    let spot_only = Target { account: rows[8].account, damage: 0, spot: Some(7000), killed: false };
+    let targets = rows[0].targets.as_mut().unwrap();
+    targets[0].spot = Some(3000);
+    targets.insert(0, spot_only);
+    rows[0].spot = Some(10000);
+    let pick = contribution::link(contribution::current(&m).unwrap(), account);
+    let mut estimate = contribution_estimate();
+    let p = estimate.parts.as_mut().unwrap();
+    p.damage = 300.;
+    p.spotting = 100.;
+    p.captured = 60.;
+    p.by_target[6] = TargetXpTenths { damage: 3000, spotting: 283, kills: 412 };
+    p.by_target[8].spotting = 717;
+    for width in [360., 720., 1060., 1480.] {
+        let mut v = View { contribution: pick, size: (width, 2400.), ..view() };
+        v.estimate.value = Some(estimate);
+        let p = page(&m, &v);
+        let text = texts(&p).join("");
+        let table = text.split_once("3 · 逐舰明细").unwrap().1;
+        assert!(table.contains("28.3") && table.contains("41.2"), "{table}");
+        assert!(table.find("71.7").unwrap() < table.find("369.5").unwrap(), "{table}");
+        assert!(!table.contains("501.2") && !table.contains("60.0"), "{table}");
+        let foe = m.review.as_ref().unwrap().contribution.as_ref().unwrap().rows[8].account;
+        assert!(p.hits.iter().any(|(_, h)| matches!(h, Hit::Contribution(Some(s)) if s.account == foe)));
+    }
 }
 
 #[test]
@@ -10231,7 +10302,7 @@ pub(crate) fn important_scene() -> Model {
     f.sec = Some(301.);
     f.alerts = vec![Alert { account: j.seats[0], ally: true, kind: "burst".into(), value: 52_000.0 }];
     j.sink_status = "on".into();
-    j.sink_rows = vec![SinkRow { account: j.seats[1], side: 0, probability: 0.88, alert: 4 }];
+    j.sink_rows = vec![SinkRow { account: j.seats[1], side: 0, probability: 0.88, display_probability: None, alert: 4 }];
     assert!(m.important().is_some());
     m
 }

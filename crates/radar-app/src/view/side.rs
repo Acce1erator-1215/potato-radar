@@ -553,7 +553,7 @@ pub fn sinker(m: &Model) -> Option<Pressing<'_>> {
         likely.filter_map(|r| Some((r, b.player(r.account)?))).max_by(|x, y| x.0.probability.total_cmp(&y.0.probability))
     };
     // user, 2026-12-22: "后面写56%沉"
-    worst(0).or_else(|| if b.allies_only() { None } else { worst(1) }).map(|(r, player)| Pressing { player, account: r.account, ally: r.side == 0, kind: "sink", said: crate::lang::fmt("{}%沉", &[r.odds().trim_end_matches('%')]) })
+    worst(0).or_else(|| if b.allies_only() { None } else { worst(1) }).map(|(r, player)| Pressing { player, account: r.account, ally: r.side == 0, kind: "sink", said: crate::lang::fmt("{}%沉", &[r.odds(m).trim_end_matches('%')]) })
 }
 
 /// The user's division mates, in the order of the roster; none when he plays alone.

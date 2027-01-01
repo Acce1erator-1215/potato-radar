@@ -16,14 +16,22 @@
   tw **自選字體、字重和大小**　在「設定 → 全部設定 → 顯示」分別設定介面和數字的字體、字重、大小，下方即時預覽。字體從本機已安裝的字體中選擇，大小可調 85%–125%。左欄大號勝率數字的大小不變。
   en **Choose your fonts** — Set font, weight and size separately for the interface and for numbers in Settings → All settings → Display, with a live preview. Pick any installed font and scale text from 85% to 125%. The large win rate on the left keeps its size.
   ja **フォント・太さ・サイズの設定**　「設定 → すべての設定 → 表示」で、UI と数字のフォント・太さ・サイズを別々に設定できます。プレビューを見ながら、PC にあるフォントを選び、サイズは 85%～125% で調整できます。左欄の大きな勝率の大きさは変わりません。
-改进 **经验构成逐项列出**　贡献面板分别列出伤害、侦察、击沉、占领、防守等各项的非官方经验估算，逐舰明细新增直伤经验，并写明经验上限和胜负换算，可与实得经验对照。适用于资料和录像齐全的 WG 15.11 版 12 对 12 随机战。
-  tw **經驗構成逐項列出**　貢獻面板分別列出傷害、偵察、擊沉、佔領、防守等各項的非官方經驗估算，逐艦明細新增直傷經驗，並寫明經驗上限和勝負換算，可與實得經驗對照。適用於資料和重播齊全的 WG 15.11 版 12 對 12 隨機戰。
-  en **Itemized XP estimates** — Contributions now shows a separate unofficial XP estimate for damage, spotting, kills, capture, defense and more, plus damage XP per target, the XP cap and the win bonus, next to the XP you actually earned. Needs complete data and a replay from a WG 15.11 12v12 Random Battle.
-  ja **経験値の推定を項目別に表示**　貢献度パネルで、与ダメージ、観測、撃沈、占領、防衛などの非公式推定値を項目ごとに表示します。目標艦別の与ダメ EXP、上限、勝敗による換算も示し、実際の経験値と比べられます。記録とリプレイが揃った WG 15.11 の 12 対 12 ランダム戦が対象です。
+改进 **沉没风险支持更多服务器**　欧服、美服和国服的 12 对 12 随机战现在也会提示未来 2 分钟内可能沉没的船，此前仅限亚服。适用于 15.11 版客户端。
+  tw **沉沒風險支援更多伺服器**　歐服、美服和陸服的 12 對 12 隨機戰現在也會提示未來 2 分鐘內可能沉沒的船，此前僅限亞服。適用於 15.11 版用戶端。
+  en **Sinking Risk on more servers** — 12v12 Random Battles on EU, NA and CN now also list ships likely to sink within 2 minutes. Until now this was Asia only. Needs game client 15.11.
+  ja **沈没リスクの対応サーバーを追加**　EU・NA・CN サーバーの 12 対 12 ランダム戦でも、今後 2 分以内に沈む可能性が高い艦を表示します。これまでは ASIA のみでした。クライアント 15.11 が対象です。
+改进 **经验构成逐项列出**　贡献面板分别列出伤害、侦察、击沉、占领、防守等各项的非官方经验估算，逐舰明细新增直伤、侦察、击沉和合计经验，并写明经验上限和胜负换算，可与实得经验对照。适用于资料和录像齐全的 WG 15.11 版 12 对 12 随机战。
+  tw **經驗構成逐項列出**　貢獻面板分別列出傷害、偵察、擊沉、佔領、防守等各項的非官方經驗估算，逐艦明細新增直傷、偵察、擊沉和合計經驗，並寫明經驗上限和勝負換算，可與實得經驗對照。適用於資料和重播齊全的 WG 15.11 版 12 對 12 隨機戰。
+  en **Itemized XP estimates** — Contributions now shows a separate unofficial XP estimate for damage, spotting, kills, capture, defense and more, plus damage, spotting, kill and total XP per target, the XP cap and the win bonus, next to the XP you actually earned. Needs complete data and a replay from a WG 15.11 12v12 Random Battle.
+  ja **経験値の推定を項目別に表示**　貢献度パネルで、与ダメージ、観測、撃沈、占領、防衛などの非公式推定値を項目ごとに表示します。目標艦別の与ダメージ・観測・撃沈・合計 EXP、上限、勝敗による換算も示し、実際の経験値と比べられます。記録とリプレイが揃った WG 15.11 の 12 対 12 ランダム戦が対象です。
 改进 **文字和数字显示**　文字改用灰度抗锯齿，笔画边缘不再带彩色，并按屏幕缩放调整对比度。阵容数字加粗，字距收紧。
   tw **文字和數字顯示**　文字改用灰階反鋸齒，筆畫邊緣不再帶彩色，並按螢幕縮放調整對比度。陣容數字加粗，字距收緊。
   en **Text and numbers** — Text now uses grayscale smoothing, so edges no longer show color fringes, and contrast follows your display scaling. Roster numbers are bolder and more tightly spaced.
   ja **文字と数字の表示**　文字の輪郭に色がにじまないグレースケール方式に変更し、画面の拡大率に応じてコントラストを調整します。編成の数字は太くし、字間を詰めました。
+改进 **战绩加载**　替共享缓存核对数据的查询，改为等本局战绩首次加载完成后再进行，不再与本局争用请求次数。
+  tw **戰績載入**　替共享快取核對資料的查詢，改為等本場戰績首次載入完成後再進行，不再與本場爭用請求次數。
+  en **Stats loading** — Lookups that verify data for the shared cache now wait until this battle's stats have first loaded, so they no longer compete for requests.
+  ja **戦績の読み込み**　共有キャッシュのデータ確認は、この戦闘の戦績を最初に読み込み終えてから行うようになり、リクエスト枠を取り合わなくなりました。
 修复 **启动时重复读取录像**　没有结算数据的录像只读一次，不再每次启动都重读。读取结束后，战绩页的「正在读旧录像」提示立即消失。
   tw **啟動時重複讀取重播**　沒有結算資料的重播只讀一次，不再每次啟動都重讀。讀取結束後，戰績頁的「正在讀舊重播」提示立即消失。
   en **Replays re-read at startup** — Replays without battle results are now remembered after one read instead of being read again at every start. The “Reading old replays” notice on the Recent page clears as soon as reading finishes.

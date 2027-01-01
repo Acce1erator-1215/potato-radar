@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Relea
 use std::sync::Mutex;
 use std::time::Duration;
 
-pub use relay_proto::{urgent_window, Answer, RecordingSeat, ShipClass, UrgentAnswer, UrgentLimit, UrgentPlayer, HEARD_MS, HEDGE_MS, LADDER_FRESH, STATS_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW, URGENT_WINDOW_RU};
+pub use relay_proto::{urgent_window, Answer, RecordingSeat, ShipClass, Task, UrgentAnswer, UrgentLimit, UrgentPlayer, HEARD_MS, HEDGE_MS, LADDER_FRESH, STATS_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW, URGENT_WINDOW_RU};
 
 /// What the cache said of one account's week (`Relay::recent`).
 #[derive(Debug, Clone, Default)]
@@ -1426,7 +1426,16 @@ impl Relay {
         !self.tasks.lock().unwrap().is_empty()
     }
 
+    #[cfg(test)]
     async fn report(&self, task: u64, found: Found) -> Result<()> {
+        match self.report_task(task, found).await? {
+            true => Ok(()),
+            false => bail!("the cache answered HTTP 429"),
+        }
+    }
+
+    /// Sends one verification report. `Ok(false)` means HTTP 429 (isolated from the shared cache breaker).
+    async fn report_task(&self, task: u64, found: Found) -> Result<bool> {
         let r = self.post_authed("/v1/report", serde_json::to_vec(&Report { task, found: found.clone() })?).await?;
         let r = match (&found, r.status()) {
             (Found::ClanFull(c), reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
@@ -1437,8 +1446,25 @@ impl Relay {
             _ => r,
         };
         match r.status().as_u16() {
-            204 => Ok(()),
+            204 => Ok(true),
+            429 => Ok(false),
             s => bail!("the cache answered HTTP {s}"),
+        }
+    }
+
+    fn record_report(&self, r: &Result<bool>) -> bool {
+        match r {
+            Ok(true) => {
+                self.outcome(&Ok(()));
+                true
+            }
+            // Isolated from the shared stats breaker just like recent replies and feedback (scope 6 burst=8).
+            Ok(false) => false,
+            Err(e) => {
+                self.outcome(r);
+                eprintln!("共享缓存：复查结果没送到: {e:#}");
+                false
+            }
         }
     }
 
@@ -1475,14 +1501,33 @@ impl Relay {
         }
     }
 
+    /// Releases verification tasks as `Found::Failed` without querying vortex.
+    async fn release_unasked(&self, tasks: Vec<Task>) {
+        for t in tasks.into_iter().filter(|t| t.account > 0 && Region::parse(&t.region).is_some_and(|r| r.code() == t.region)).take(MOST_TASKS.into()) {
+            if self.resting() {
+                return;
+            }
+            let r = self.report_task(t.id, Found::Failed).await;
+            if !self.record_report(&r) {
+                return;
+            }
+        }
+    }
+
     /// Looks the accounts of `tasks` up on vortex through `vortex` (a battle's own client, so its pacing too), one at a
     /// time, and says what each found. Each is looked up on its own region's vortex, those of `region` (the battle's)
     /// first, `MOST_TASKS` at most, each account once; the URL is that vortex's fixed address and the numeric id. One
-    /// batch at a time (another meanwhile is dropped). It stops at the first lookup `region`'s vortex does not answer.
-    /// Another region's that does not answer is left for `AWAY_SECS`: its tasks are said to have failed, unasked, so
-    /// the server hands them to someone else at once.
+    /// batch checks on vortex at a time: while another runs, these tasks are reported back as failed, unasked. A
+    /// duplicate `(region, what, account)` in the batch is also reported back as failed without querying vortex again.
+    /// After `region`'s vortex fails to answer, remaining tasks (own and other regions) are reported back as failed
+    /// without asking vortex again so an offline client never falsely marks healthy regions away. Another region's that
+    /// does not answer is left for `AWAY_SECS`: its tasks are said to have failed, unasked, so the server hands them to
+    /// someone else at once.
     pub async fn check(&self, vortex: &crate::api::Http, region: Region, tasks: Vec<Task>) {
-        let Some(_done) = self.claim_checking() else { return };
+        let Some(_done) = self.claim_checking() else {
+            self.release_unasked(tasks).await;
+            return;
+        };
         self.check_claimed(vortex, region, tasks).await;
     }
 
@@ -1492,6 +1537,7 @@ impl Relay {
         // the battle's region first: its vortex is the one known to answer from here
         tasks.sort_by_key(|(at, _)| *at != region);
         let mut asked = Vec::new();
+        let mut own_failed = false;
         for (at, t) in tasks {
             if self.resting() {
                 return;
@@ -1499,28 +1545,28 @@ impl Relay {
             // another region than the battle's: its vortex may not answer from here
             let away = self.away(region, at);
             let gone = away.is_some_and(|until| now() < until.load(Acquire));
-            // an account is looked up once; of a region that is away every task goes back, a second of one account too
-            if !gone && asked.contains(&(at, t.what, t.account)) {
-                continue;
-            }
-            asked.push((at, t.what, t.account));
-            let base = crate::api::vortex_base(at);
-            let url = match t.what {
-                What::Stats => format!("{base}{}/", t.account),
-                What::Clan => format!("{base}{}/clans/", t.account),
+            // an account is looked up once; duplicates, gone regions and remaining tasks after an own-region failure go
+            // back as failed without querying vortex
+            let skip = gone || asked.contains(&(at, t.what, t.account)) || own_failed;
+            let found = if skip {
+                Found::Failed
+            } else {
+                asked.push((at, t.what, t.account));
+                let base = crate::api::vortex_base(at);
+                let url = match t.what {
+                    What::Stats => format!("{base}{}/", t.account),
+                    What::Clan => format!("{base}{}/clans/", t.account),
+                };
+                found_of(&t, vortex.wg_json(&url).await)
             };
-            let found = if gone { Found::Failed } else { found_of(&t, vortex.wg_json(&url).await) };
             let failed = found == Found::Failed;
-            let r = self.report(t.id, found).await;
-            self.outcome(&r);
-            if let Err(e) = &r {
-                eprintln!("共享缓存：复查结果没送到: {e:#}");
+            let r = self.report_task(t.id, found).await;
+            if !self.record_report(&r) {
+                return;
             }
             match away {
-                // the cache did not take it: more likely this client's own connection than that region, so not marked
-                _ if r.is_err() => return,
-                Some(until) if failed => until.store(now() + AWAY_SECS, Release),
-                None if failed => return,
+                Some(until) if !skip && failed => until.store(now() + AWAY_SECS, Release),
+                None if !skip && failed => own_failed = true,
                 _ => {}
             }
         }
@@ -3255,7 +3301,8 @@ mod tests {
 
     #[tokio::test]
     async fn check_runs_one_batch_at_a_time_asks_each_account_once_and_stops_when_vortex_fails() {
-        let (addr, srv) = stand_in(vec![("204 No Content", String::new(), Duration::ZERO), ("204 No Content", String::new(), Duration::ZERO)]).await;
+        let answers = (0..5).map(|_| ("204 No Content", String::new(), Duration::ZERO)).collect();
+        let (addr, srv) = stand_in(answers).await;
         let (relay, dir) = relay_at(addr, "check-stop");
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         let mut vortex = crate::api::Http::new(crate::api::ApiConfig { retry_attempts: 0, ..crate::api::ApiConfig::vortex() }).unwrap();
@@ -3266,12 +3313,13 @@ mod tests {
             (Duration::ZERO, (!url.contains("1002")).then(|| serde_json::json!({"status": "ok", "data": {"1001": {"statistics": {"pvp": {"battles_count": 10, "wins": 5}}}}})))
         }));
         let tasks = |ids: &[u64]| ids.iter().map(|i| serde_json::from_value::<Task>(task(*i, "asia", "stats")).unwrap()).collect::<Vec<_>>();
-        // a batch while another runs is dropped
+        // a batch while another runs releases its tasks as failed without touching vortex
         relay.checking.store(true, Relaxed);
         relay.check(&vortex, Region::Asia, tasks(&[1])).await;
         assert!(asked.lock().unwrap().is_empty());
         relay.checking.store(false, Relaxed);
-        // the same account twice is asked once; the failure is reported and ends the batch
+        // the same account twice is asked once (duplicate reported failed); the failure stops own-region vortex
+        // lookups while still releasing remaining own-region tasks as failed
         let mut batch = tasks(&[1, 2, 3]);
         batch.insert(1, Task { id: 7, ..batch[0].clone() });
         relay.check(&vortex, Region::Asia, batch).await;
@@ -3279,8 +3327,140 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), vec![format!("{base}1001/"), format!("{base}1002/")]);
         let got = srv.await.unwrap();
         let reported: Vec<serde_json::Value> = got.iter().map(|(_, b)| serde_json::from_slice(b).unwrap()).collect();
-        assert_eq!((reported[0]["task"].as_u64(), reported[1]["task"].as_u64(), &reported[1]["found"]), (Some(1), Some(2), &serde_json::json!("failed")));
+        let summary: Vec<(u64, bool)> = reported.iter().map(|r| (r["task"].as_u64().unwrap(), r["found"] == "failed")).collect();
+        assert_eq!(summary, vec![(1, true), (1, false), (7, true), (2, true), (3, true)]);
         assert!(!relay.checking.load(Relaxed), "the next batch may run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_while_busy_releases_valid_tasks_only_and_stops_on_report_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut ids = Vec::new();
+            for status in ["204 No Content", "500 Internal Server Error", "204 No Content"] {
+                let Ok(Ok((mut s, _))) = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await else {
+                    break;
+                };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(p + 4);
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&req[..head_end]);
+                let cl: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+                while req.len() < head_end + cl {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 { break; }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let mut plain = Vec::new();
+                if cl > 0 {
+                    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&req[head_end..head_end + cl]), &mut plain).unwrap();
+                }
+                let v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+                ids.push(v["task"].as_u64().unwrap());
+                s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+            ids
+        });
+        let (relay, dir) = relay_at(addr, "check-busy-err");
+        let asked = Arc::new(Mutex::new(0usize));
+        let mut vortex = crate::api::Http::new(crate::api::ApiConfig::vortex()).unwrap();
+        let seen = asked.clone();
+        vortex.answer = Some(Arc::new(move |_: &str| {
+            *seen.lock().unwrap() += 1;
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {}})))
+        }));
+        let batch = vec![
+            serde_json::from_value::<Task>(serde_json::json!({"id": 10, "region": "asia", "account": 0, "what": "stats"})).unwrap(),
+            serde_json::from_value::<Task>(task(11, "ASIA", "stats")).unwrap(),
+            serde_json::from_value::<Task>(task(12, "asia", "stats")).unwrap(),
+            serde_json::from_value::<Task>(task(13, "eu", "stats")).unwrap(),
+            serde_json::from_value::<Task>(task(14, "asia", "stats")).unwrap(),
+        ];
+        relay.checking.store(true, Relaxed);
+        relay.check(&vortex, Region::Asia, batch).await;
+        assert_eq!(*asked.lock().unwrap(), 0, "busy check must never query vortex");
+        let ids = srv.await.unwrap();
+        assert_eq!(ids, vec![12, 13], "invalid tasks filtered and 500 stops remaining releases (task 14 never sent)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_own_failure_skips_away_and_duplicate_healthy_away_does_not_mark_away() {
+        let answers = (0..4).map(|_| ("204 No Content", String::new(), Duration::ZERO)).collect();
+        let (addr, srv) = stand_in(answers).await;
+        let (relay, dir) = relay_at(addr, "check-own-skip-away");
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut vortex = crate::api::Http::new(crate::api::ApiConfig { retry_attempts: 0, ..crate::api::ApiConfig::vortex() }).unwrap();
+        let seen = asked.clone();
+        let (asia, eu) = (crate::api::vortex_base(Region::Asia), crate::api::vortex_base(Region::Eu));
+        vortex.answer = Some(Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            (Duration::ZERO, url.starts_with(eu).then(|| serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": {"battles_count": 10, "wins": 5}}}}})))
+        }));
+        // Own-region failure releases remaining own and away tasks without querying away vortex.
+        let batch_own_fail = vec![
+            serde_json::from_value(task(1, "asia", "stats")).unwrap(),
+            serde_json::from_value(task(2, "eu", "stats")).unwrap(),
+        ];
+        relay.check(&vortex, Region::Asia, batch_own_fail).await;
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{asia}1001/")]);
+        assert_eq!(relay.also(Region::Asia), ["eu", "na", "ru", "cn"], "skipped away task must not mark eu away");
+
+        // Duplicate of a healthy away-region account reports failed without marking eu away.
+        asked.lock().unwrap().clear();
+        let eu1: Task = serde_json::from_value(task(3, "eu", "stats")).unwrap();
+        let eu_dup = Task { id: 4, ..eu1.clone() };
+        relay.check(&vortex, Region::Asia, vec![eu1, eu_dup]).await;
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{eu}1003/")]);
+        assert_eq!(relay.also(Region::Asia), ["eu", "na", "ru", "cn"], "duplicate of healthy away account must not mark eu away");
+
+        let got = srv.await.unwrap();
+        let summary: Vec<(u64, bool)> = got.iter().map(|(_, b)| serde_json::from_slice::<serde_json::Value>(b).unwrap()).map(|r| (r["task"].as_u64().unwrap(), r["found"] == "failed")).collect();
+        assert_eq!(summary, vec![(1, true), (2, true), (3, false), (4, true)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_report_429_does_not_trip_cache_rest_and_stops_batch() {
+        let answers = (0..3).map(|_| ("429 Too Many Requests", String::new(), Duration::ZERO)).collect();
+        let (addr, srv) = stand_in(answers).await;
+        let (relay, dir) = relay_at(addr, "check-report-429");
+        let asked = Arc::new(Mutex::new(0usize));
+        let mut vortex = crate::api::Http::new(crate::api::ApiConfig { retry_attempts: 0, ..crate::api::ApiConfig::vortex() }).unwrap();
+        let seen = asked.clone();
+        vortex.answer = Some(Arc::new(move |_: &str| {
+            *seen.lock().unwrap() += 1;
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {}})))
+        }));
+        let batch = |base: u64| vec![
+            serde_json::from_value::<Task>(task(base, "asia", "stats")).unwrap(),
+            serde_json::from_value::<Task>(task(base + 1, "asia", "stats")).unwrap(),
+        ];
+        // Three overlapping batches all hit HTTP 429 on their first report: must stop each batch AND never rest the cache.
+        relay.checking.store(true, Relaxed);
+        relay.check(&vortex, Region::Asia, batch(10)).await;
+        relay.check(&vortex, Region::Asia, batch(20)).await;
+        relay.checking.store(false, Relaxed);
+        relay.check(&vortex, Region::Asia, batch(30)).await;
+        assert!(!relay.resting(), "three /v1/report 429s must never disable the shared cache for 10 min");
+        assert_eq!(*asked.lock().unwrap(), 1, "only the non-busy batch queries once before stopping on 429");
+        let got = srv.await.unwrap();
+        let ids: Vec<u64> = got.iter().map(|(_, b)| serde_json::from_slice::<serde_json::Value>(b).unwrap()["task"].as_u64().unwrap()).collect();
+        assert_eq!(ids, vec![10, 20, 30], "each batch stops immediately after HTTP 429");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
