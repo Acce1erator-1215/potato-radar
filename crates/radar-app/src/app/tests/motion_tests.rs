@@ -36,7 +36,7 @@ fn scales(r: &Radar) -> Vec<f32> {
 
 #[test]
 fn a_press_shows_in_the_next_frame_and_the_click_waits_for_nothing() {
-    let mut r = at(Tab::Settings, (1060.0, 720.0));
+    let mut r = at(Tab::Settings, (1060.0, 1080.0));
     still(&r);
     let (x, y) = middle(&r, Hit::Toggle(Toggle::Karma));
     let was = r.view.prefs.karma;
@@ -64,7 +64,7 @@ fn a_press_shows_in_the_next_frame_and_the_click_waits_for_nothing() {
 
 #[test]
 fn a_choice_clicked_again_half_way_turns_round_where_it_is_seen() {
-    let mut r = at(Tab::Settings, (1060.0, 720.0));
+    let mut r = at(Tab::Settings, (1060.0, 1080.0));
     let maps = |r: &Radar| {
         let row = r.at(Hit::Maps(Maps::Asia)).unwrap();
         r.scene().items.iter().find_map(|i| match i.kind {
@@ -112,7 +112,7 @@ fn a_language_and_a_scale_glide_as_well() {
 #[test]
 fn past_its_end_the_page_gives_and_springs_back() {
     let mut r = at(Tab::Settings, (1060.0, 500.0));
-    let y = |r: &Radar| r.at(Hit::Toggle(Toggle::Zh)).unwrap().y;
+    let y = |r: &Radar| r.at(Hit::Lang(Lang::Zh)).unwrap().y;
     let rest = y(&r);
     r.wheel(700.0, 300.0, 1.0);
     let mut most = 0.0f32;

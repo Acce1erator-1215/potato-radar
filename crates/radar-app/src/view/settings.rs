@@ -272,6 +272,20 @@ fn display(pen: &mut Pen, d: &Lists, v: &View, card: &mut Card) {
     let row = card.row(pen, ROW);
     scale(pen, v, row);
     let row = card.row(pen, ROW);
+    font_family(pen, d, v, row, FontSlot::Ui);
+    let row = card.row(pen, ROW);
+    ui_font_weight(pen, v, row);
+    let row = card.row(pen, ROW);
+    ui_font_size(pen, v, row);
+    let row = card.row(pen, ROW);
+    font_family(pen, d, v, row, FontSlot::Num);
+    let row = card.row(pen, ROW);
+    font_weight(pen, v, row);
+    let row = card.row(pen, ROW);
+    font_size(pen, v, row);
+    let row = card.row(pen, PREVIEW_H);
+    font_preview(pen, v, row);
+    let row = card.row(pen, ROW);
     toggle(pen, v, row, Toggle::Dark);
     let row = card.row(pen, ROW);
     figs(pen, v, row);
@@ -485,6 +499,294 @@ fn scale(pen: &mut Pen, v: &View, row: f32) {
     let steps = [(80u8, "80%"), (90, "90%"), (100, "100%"), (110, "110%"), (150, "150%"), (200, "200%")];
     let size = if pen.pane.1 - pen.pane.0 < 520.0 { NOTE } else { TEXT };
     choices_at(pen, row, pen.pane.1 - INSET, size, steps.into_iter().map(|(pct, text)| (Hit::UiScale(pct), text, percent(v) == pct)), v.hover);
+}
+
+const PREVIEW_H: f32 = 148.0;
+
+fn font_family(pen: &mut Pen, d: &Lists, v: &View, row: f32, slot: FontSlot) {
+    let (label, tip_key) = match slot {
+        FontSlot::Ui => ("界面字体", "set_ui_font"),
+        FontSlot::Num => ("数字字体", "set_num_font"),
+    };
+    let hit = Hit::FontPick(slot);
+    let family = v.prefs.font_family(slot);
+    let shown = match family {
+        None => format!("{} ›", crate::lang::t("默认")),
+        Some(f) => format!("{} ›", crate::fonts::display_name(Some(f), d.font_list)),
+    };
+    let (left, right) = pen.pane;
+    pen.hit(Rect::new(left, row, right - left, ROW), hit);
+    tip(pen, row, tip_key);
+    name(pen, label, row);
+    let room = (right - left - 2.0 * INSET - pen.width(label, NAME) - S4).max(40.0);
+    pen.cut(&shown, right - INSET, row + base(ROW, TEXT), room, Align::Right, choice(TEXT, family.is_some(), v.hover == Some(hit)));
+}
+
+fn ui_font_weight(pen: &mut Pen, v: &View, row: f32) {
+    let w = clamp_ui_font_weight(v.prefs.ui_font_weight);
+    let t = f32::from(w - UI_FONT_WEIGHT_MIN) / f32::from(UI_FONT_WEIGHT_MAX - UI_FONT_WEIGHT_MIN);
+    slider(pen, v, row, "界面字重", "set_ui_font_weight", Hit::UiFontWeight, t, &w.to_string());
+}
+
+fn ui_font_size(pen: &mut Pen, v: &View, row: f32) {
+    let pct = clamp_font_size(v.prefs.ui_font_size);
+    let t = f32::from(pct - FONT_SIZE_MIN) / f32::from(FONT_SIZE_MAX - FONT_SIZE_MIN);
+    slider(pen, v, row, "界面大小", "set_ui_font_size", Hit::UiFontSize, t, &format!("{pct}%"));
+}
+
+fn font_weight(pen: &mut Pen, v: &View, row: f32) {
+    let w = clamp_font_weight(v.prefs.font_weight);
+    let t = f32::from(w - FONT_WEIGHT_MIN) / f32::from(FONT_WEIGHT_MAX - FONT_WEIGHT_MIN);
+    slider(pen, v, row, "数字字重", "set_font_weight", Hit::FontWeight, t, &w.to_string());
+}
+
+fn font_size(pen: &mut Pen, v: &View, row: f32) {
+    let pct = clamp_font_size(v.prefs.font_size);
+    let t = f32::from(pct - FONT_SIZE_MIN) / f32::from(FONT_SIZE_MAX - FONT_SIZE_MIN);
+    slider(pen, v, row, "数字大小", "set_font_size", Hit::FontSize, t, &format!("{pct}%"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider(pen: &mut Pen, v: &View, row: f32, label: &str, tip_key: &'static str, hit: Hit, t: f32, value: &str) {
+    let (left, right) = pen.pane;
+    let val_w = 50.0;
+    let track_w = (right - left - 224.0).clamp(100.0, 220.0);
+    let track_x = right - INSET - val_w - S3 - track_w;
+    let track_y = row + ROW / 2.0 - 2.0;
+    let hot = v.hover == Some(hit);
+    let active = if hot { LINK } else { INK };
+    // label on left (clipped before the hit padding)
+    let room = (track_x - S2 - (left + INSET)).max(0.0);
+    pen.tip(Rect::new(left, row, (track_x - S2 - left).max(0.0), ROW), tip_key);
+    pen.tip(Rect::new(track_x + track_w + S2, row, right - (track_x + track_w + S2), ROW), tip_key);
+    pen.ell(label, left + INSET, row + base(ROW, NAME.0), room, Align::Left, NAME);
+    // continuous stepless rail + filled segment + thumb
+    pen.fill(track_x, track_y, track_w, 4.0, 2.0, LINE);
+    let thumb_x = track_x + t.clamp(0.0, 1.0) * track_w;
+    if thumb_x > track_x {
+        pen.fill(track_x, track_y, thumb_x - track_x, 4.0, 2.0, active);
+    }
+    let tr = if hot { 8.0 } else { 7.0 };
+    let thumb = Rect::new(thumb_x - tr, row + ROW / 2.0 - tr, tr * 2.0, tr * 2.0);
+    pen.item(Kind::Fill { rect: thumb, radius: tr, color: WHITE });
+    pen.item(Kind::Border { rect: thumb, radius: tr, color: active, width: if hot { 2.0 } else { 1.5 } });
+    pen.next();
+    let hit_rect = Rect::new(track_x - 8.0, row + 8.0, track_w + 16.0, ROW - 16.0);
+    pen.hit(hit_rect, hit);
+    pen.tip(hit_rect, tip_key);
+    // value readout on the right
+    pen.text(value, right - INSET, row + base(ROW, TEXT), Align::Right, (TEXT, 600, INK));
+}
+
+/// Embedded live roster preview card under the font sliders in 设置 → 显示.
+fn font_preview(pen: &mut Pen, v: &View, row: f32) {
+    let (left, right) = pen.pane;
+    let x0 = left + INSET;
+    let w = (right - INSET - x0).max(160.0);
+    let custom = v.prefs.fonts_customized();
+    pen.tip(Rect::new(left, row, right - left, PREVIEW_H), "set_font_preview");
+    // header row: title + optional reset link
+    let hy = row + 10.0;
+    pen.text("实时预览", x0, hy + base(20.0, NOTE), Align::Left, (NOTE, 600, MUTE));
+    if custom {
+        let label = "恢复默认";
+        let hot = v.hover == Some(Hit::FontReset);
+        let lw = pen.width(label, (NOTE, 600, LINK));
+        let rx = right - INSET - lw - 4.0;
+        pen.text(label, right - INSET, hy + base(20.0, NOTE), Align::Right, (NOTE, 600, if hot { INK } else { LINK }));
+        pen.hit(Rect::new(rx, hy - 2.0, lw + 8.0, 24.0), Hit::FontReset);
+    }
+    // inner preview box
+    let bx = x0;
+    let by = hy + 26.0;
+    let bw = w;
+    let bh = 102.0;
+    pen.item(Kind::Fill { rect: Rect::new(bx, by, bw, bh), radius: 6.0, color: GROUND });
+    pen.item(Kind::Border { rect: Rect::new(bx, by, bw, bh), radius: 6.0, color: LINE, width: 1.0 });
+    pen.next();
+    let clip = Rect::new(bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0);
+    pen.item(Kind::PushClip { rect: clip, radius: 0.0 });
+    pen.next();
+    let show_avg = bw >= 380.0;
+    let show_wr = bw >= 300.0;
+    let pad = 10.0;
+    let dmg_x = bx + bw - pad;
+    let xp_x = dmg_x - 70.0;
+    let avg_x = xp_x - 62.0;
+    let wr_x = if show_avg { avg_x - 60.0 } else { xp_x - 60.0 };
+    let name_r = if show_wr { wr_x - 58.0 } else { xp_x - 58.0 };
+    // column heads
+    let hline = by + base(22.0, 11.5);
+    if show_wr {
+        pen.text("船胜率", wr_x, hline, Align::Right, (11.5, 600, MUTE));
+    }
+    if show_avg {
+        pen.text("船场均", avg_x, hline, Align::Right, (11.5, 600, MUTE));
+    }
+    pen.text("裸经验", xp_x, hline, Align::Right, (11.5, 600, MUTE));
+    pen.text("本局伤害", dmg_x, hline, Align::Right, (11.5, 600, MUTE));
+    pen.fill(bx + 8.0, by + 23.0, bw - 16.0, 1.0, 0.0, LINE);
+    // two realistic sample rows (styled like roster.rs), localized so English never leaks Chinese
+    let (s1, s2) = match crate::lang::now() {
+        Lang::Tw => ("俾斯麥", "島風"),
+        Lang::En | Lang::Ja => ("Bismarck", "Shimakaze"),
+        Lang::Zh => ("俾斯麦", "岛风"),
+    };
+    let samples = [
+        ("VIII", s1, "Player_02", Some((0xd9b8ffu32, 0x35105cu32)), "71.9%", Color::hex(0x793db6, 1.0), "61.2%", "7.8w", Color::hex(0x793db6, 1.0), "1,179", Color::hex(0x2368b8, 1.0), "13.4w", Color::hex(0x47208c, 1.0)),
+        ("X", s2, "Player_08", None, "42.6%", Color::hex(0xcd3333, 1.0), "51.7%", "4.5w", Color::hex(0xcd3333, 1.0), "751", Color::hex(0x24804a, 1.0), "8.4w", Color::hex(0x24804a, 1.0)),
+    ];
+    for (idx, (tier, ship, player, plate_col, swr, swr_c, owr, avg, avg_c, xp, xp_c, dmg, dmg_c)) in samples.into_iter().enumerate() {
+        let ry = by + 24.0 + idx as f32 * 39.0;
+        if idx > 0 {
+            pen.fill(bx + 8.0, ry, bw - 16.0, 1.0, 0.0, LINE);
+        }
+        let nw = (name_r - (bx + 8.0)).max(80.0);
+        let plate_start = pen.items.len();
+        if let Some((bg, fg)) = plate_col {
+            pen.fill(bx + 8.0, ry + 3.0, nw, 33.0, 5.0, Color::hex(bg, 1.0));
+            pen.text(tier, bx + 22.0, ry + base(39.0, 12.0), Align::Center, (12.0, 700, Color::hex(fg, 1.0)));
+            pen.cut(ship, bx + 38.0, ry + 3.0 + base(18.0, 14.0), nw - 34.0, Align::Left, (14.0, 600, Color::hex(fg, 1.0)));
+            pen.cut(player, bx + 38.0, ry + 19.0 + base(15.0, 11.5), nw - 34.0, Align::Left, (11.5, 600, Color::hex(fg, 1.0)));
+            pen.rating_from(plate_start);
+        } else {
+            pen.text(tier, bx + 22.0, ry + base(39.0, 12.0), Align::Center, (12.0, 600, DEAD));
+            pen.cut(ship, bx + 38.0, ry + 3.0 + base(18.0, 14.0), nw - 34.0, Align::Left, (14.0, 400, INK));
+            pen.cut(player, bx + 38.0, ry + 19.0 + base(15.0, 11.5), nw - 34.0, Align::Left, (11.5, 400, MUTE));
+        }
+        if show_wr {
+            pen.num_put(swr, wr_x, ry + 3.0 + base(18.0, 13.0), Align::Right, (13.0, 700, swr_c));
+            pen.num_put(owr, wr_x, ry + 19.0 + base(15.0, 11.5), Align::Right, (11.5, 400, MUTE));
+        }
+        if show_avg {
+            pen.num_put(avg, avg_x, ry + base(39.0, 17.0), Align::Right, (17.0, 700, avg_c));
+        }
+        pen.num_put(xp, xp_x, ry + base(39.0, 17.0), Align::Right, (17.0, 700, xp_c));
+        pen.num_put(dmg, dmg_x, ry + base(39.0, 17.0), Align::Right, (17.0, 700, dmg_c));
+    }
+    pen.item(Kind::PopClip);
+    pen.next();
+}
+
+/// Modal system font picker opened from 设置 → 全部设置 → 显示, with live preview and virtual-scrolled font list (`v.log`).
+/// Uses semantic light palette tokens so `dark::apply` adapts it cleanly across all dark themes.
+pub(super) fn font_picker(pen: &mut Pen, d: &Lists, v: &View) {
+    let Some(slot) = v.font_pick else { return };
+    pen.cover();
+    pen.section("font-pick");
+    let (w, h) = v.size;
+    let t = anim::ease_at(&anim::MODAL_BG, v.fx.modal, anim::MODAL_BG_D);
+    let s = anim::ease_at(&anim::MODAL_CARD, v.fx.modal, anim::MODAL_CARD_D);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.35 * t, ..INK });
+
+    let cw = (w - 48.0).clamp(300.0, 460.0);
+    let ch = (h - 48.0).clamp(280.0, 540.0);
+    let cx = ((w - cw) / 2.0).round();
+    let cy = ((h - ch) / 2.0).round();
+
+    let saved_clip = pen.clip;
+    pen.with_group(0.0, 10.0 * (1.0 - s), 0.96 + 0.04 * s, (cx + cw / 2.0, cy + ch / 2.0), t, |pen| {
+        pen.fill(cx, cy, cw, ch, 10.0, WHITE);
+        pen.item(Kind::Border { rect: Rect::new(cx, cy, cw, ch), radius: 10.0, color: RULE, width: 1.0 });
+
+        let title = match slot {
+            FontSlot::Ui => "选择界面字体",
+            FontSlot::Num => "选择数字字体",
+        };
+        let head_y = cy + 16.0;
+        pen.text(title, cx + 20.0, head_y + base(24.0, 17.0), Align::Left, (17.0, 600, INK));
+        let close_ink = choice(TEXT, false, v.hover == Some(Hit::FontPickClose));
+        let close_w = pen.width("关闭", close_ink);
+        pen.text("关闭", cx + cw - 20.0, head_y + base(24.0, TEXT), Align::Right, close_ink);
+        pen.hit(Rect::new(cx + cw - 28.0 - close_w, cy + 8.0, close_w + 16.0, 40.0), Hit::FontPickClose);
+
+        // Live preview box using the user's current UI/numeric font settings.
+        let prev_y = cy + 50.0;
+        let prev_h = 44.0;
+        pen.fill(cx + 16.0, prev_y, cw - 32.0, prev_h, 6.0, GROUND);
+        pen.item(Kind::Border { rect: Rect::new(cx + 16.0, prev_y, cw - 32.0, prev_h), radius: 6.0, color: LINE, width: 1.0 });
+        pen.next();
+        let prev_room = cw - 52.0;
+        match slot {
+            FontSlot::Ui => {
+                pen.ell("海猴通鉴 · 俾斯麦 · 实时胜率", cx + 26.0, prev_y + base(prev_h, 16.0), prev_room, Align::Left, (16.0, 500, INK));
+            }
+            FontSlot::Num => {
+                let dmg = crate::battle::wan(Some(134_000.0));
+                let mut px = cx + 26.0;
+                for (sample, weight, color) in [("71.9%", 700, US), ("+24", 700, INK), ("1,179", 700, LINK), (dmg.as_str(), 700, INK), ("12:34", 500, MUTE)] {
+                    let ink = (17.0, weight, color);
+                    let sw = pen.num_wide(sample, ink);
+                    if px + sw > cx + cw - 26.0 {
+                        break;
+                    }
+                    pen.num_put(sample, px, prev_y + base(prev_h, 17.0), Align::Left, ink);
+                    px += sw + 14.0;
+                }
+            }
+        }
+
+        // Scrollable font list: row 0 = 默认, rows 1..=N = DirectWrite system + built-in fonts.
+        let list_top = prev_y + prev_h + 10.0;
+        let list_h = (cy + ch - 12.0 - list_top).max(60.0);
+        let area = Rect::new(cx + 12.0, list_top, cw - 24.0, list_h);
+        let row_h = 38.0;
+        let total = 1 + d.font_list.len();
+        let content = total as f32 * row_h;
+        let mut at = v.log;
+        let bar = Bar::new(area, content, &mut at);
+        pen.log = bar;
+        let off = at.offset();
+        let row_w = area.w - if bar.is_some() { BAR + 4.0 } else { 0.0 };
+        let current = v.prefs.font_family(slot);
+
+        pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+        pen.clip = area;
+        let first = (off / row_h).floor().max(0.0) as usize;
+        let last = ((off + area.h) / row_h).ceil().max(0.0) as usize;
+        for idx in first..last.min(total) {
+            let ry = area.y + idx as f32 * row_h - off;
+            let hit = if idx == 0 { Hit::FontChoose(None) } else { Hit::FontChoose(Some(idx - 1)) };
+            let selected = if idx == 0 { current.is_none() } else { current == Some(d.font_list[idx - 1].family) };
+            let hovered = v.hover == Some(hit);
+            let r = Rect::new(area.x, ry, row_w, row_h);
+            if selected {
+                pen.fill(r.x, r.y + 1.0, r.w, r.h - 2.0, 6.0, dark::SELECTED);
+            } else if hovered {
+                pen.fill(r.x, r.y + 1.0, r.w, r.h - 2.0, 6.0, HOVER);
+            }
+            let text_room = (r.w - 44.0).max(40.0);
+            let line_y = r.y + base(r.h, 15.0);
+            let fg = if selected { LINK } else { INK };
+            let wgt = if selected { 600 } else { 400 };
+            if idx == 0 {
+                let lbl = crate::lang::t("默认");
+                let def_font = if slot == FontSlot::Num { Font::Num } else { Font::Ui };
+                pen.cut_font(&lbl, r.x + 12.0, line_y, text_room, Align::Left, (15.0, wgt, fg), def_font);
+            } else {
+                let entry = &d.font_list[idx - 1];
+                let preview_font = Font::Custom(FontSpec { family: entry.family, max_weight: 900, fallback: None });
+                pen.cut_font(&entry.label, r.x + 12.0, line_y, text_room, Align::Left, (15.0, wgt, fg), preview_font);
+            }
+            if selected {
+                pen.item(Kind::Icon { icon: Icon::Tick, rect: Rect::new(r.right() - 26.0, r.y + 10.0, 18.0, 18.0), color: LINK, rotation: 0.0 });
+                pen.next();
+            }
+            pen.hit(r, hit);
+        }
+        pen.item(Kind::PopClip);
+        pen.clip = saved_clip;
+
+        if let Some(b) = &bar {
+            pen.bar(b, &at, Hit::LogBar, parts::THUMB);
+        }
+    });
+
+    // Clicking outside the card closes the picker; clicks on card chrome stay inside.
+    pen.hit(Rect::new(0.0, 0.0, w, cy), Hit::FontPickClose);
+    pen.hit(Rect::new(0.0, cy + ch, w, (h - cy - ch).max(0.0)), Hit::FontPickClose);
+    pen.hit(Rect::new(0.0, cy, cx, ch), Hit::FontPickClose);
+    pen.hit(Rect::new(cx + cw, cy, (w - cx - cw).max(0.0), ch), Hit::FontPickClose);
 }
 
 /// 界面设置, the web page: what 阵容 and the mini window show.

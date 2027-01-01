@@ -90,10 +90,10 @@ fn settings_list_the_installs_and_every_row_can_be_clicked() {
 fn settings_categories_follow_the_grouped_order() {
     let rows = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }, GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() }];
     let d = Lists { games: &rows, game: Some(0), mod_in: true, ..Lists::default() };
-    let v = View { size: (1060.0, PAGE_H), ..view() };
+    let v = View { size: (1060.0, 1100.0), ..view() };
     let toggle = Hit::Toggle;
     let wanted: [(&str, &[Hit]); 8] = [
-        ("显示", &[Hit::Lang(Lang::Zh), Hit::UiScale(100), toggle(Toggle::Dark), Hit::Figs, toggle(Toggle::Zh), Hit::Maps(Maps::Asia), toggle(Toggle::Karma), toggle(Toggle::Yuyuko), toggle(Toggle::Streamer), Hit::DropMod]),
+        ("显示", &[Hit::Lang(Lang::Zh), Hit::UiScale(100), Hit::FontWeight, Hit::FontSize, toggle(Toggle::Dark), Hit::Figs, toggle(Toggle::Zh), Hit::Maps(Maps::Asia), toggle(Toggle::Karma), toggle(Toggle::Yuyuko), toggle(Toggle::Streamer), Hit::DropMod]),
         ("备份与录像", &[Hit::Import, Hit::ImportDays(30), Hit::Export, Hit::ImportData]),
         ("游戏目录", &[Hit::Game(0), Hit::Game(1), Hit::GameDir]),
         ("上传与统计", &[toggle(Toggle::Relay), toggle(Toggle::Upload(0)), toggle(Toggle::Stats)]),
@@ -145,7 +145,7 @@ fn every_setting_is_two_clicks_away() {
     ];
     let stores = [Hit::OpenModFolder, Hit::Privacy];
     for (d, v, has, not) in [(d, v, &ours[..], &stores[..]), (Lists { mod_in: false, ..d }, View { store: true, update: Update::Idle, ..v }, &stores, &ours)] {
-        let pages = settings_pages(&d, &v);
+        let pages = settings_pages(&d, &View { size: (1060.0, 1200.0), ..v });
         let quick: Vec<Hit> = pages[0].hits.iter().map(|h| h.1).collect();
         assert!(Topic::ALL.iter().all(|t| quick.contains(&Hit::Topic(Some(*t)))), "{quick:?}");
         let all: Vec<Hit> = pages.iter().flat_map(|p| p.hits.iter().map(|h| h.1)).collect();
@@ -205,7 +205,7 @@ fn quick_settings_fit_unscrolled() {
 /// A row that means something only under a switch is there while the switch is on; one that asks for something stays.
 #[test]
 fn settings_under_a_switch_come_and_go_with_it() {
-    let has = |topic: Topic, d: &Lists, v: &View, hit: Hit| super::page(&Model::default(), d, &View { tab: Tab::Settings, topic: Some(topic), size: (1060.0, PAGE_H), ..*v }, &Flat).hits.iter().any(|h| h.1 == hit);
+    let has = |topic: Topic, d: &Lists, v: &View, hit: Hit| super::page(&Model::default(), d, &View { tab: Tab::Settings, topic: Some(topic), size: (1060.0, 1100.0), ..*v }, &Flat).hits.iter().any(|h| h.1 == hit);
     let v = view();
     let none = Lists::default();
     let with = |change: fn(&mut Prefs)| {
@@ -224,10 +224,11 @@ fn settings_under_a_switch_come_and_go_with_it() {
     let failed = Lists { drop_failed: true, ..none };
     assert!(!has(Topic::Display, &none, &off, Hit::DropMod) && has(Topic::Display, &Lists { mod_in: true, ..none }, &off, Hit::DropMod));
     for topic in [None, Some(Topic::Display)] {
-        let p = super::page(&Model::default(), &failed, &View { tab: Tab::Settings, topic, size: (1060.0, PAGE_H), ..off }, &Flat);
+        let h = if topic.is_some() { 1200.0 } else { PAGE_H };
+        let p = super::page(&Model::default(), &failed, &View { tab: Tab::Settings, topic, size: (1060.0, h), ..off }, &Flat);
         assert!(p.hits.iter().any(|h| h.1 == Hit::DropMod) && texts(&p).contains(&"删除失败，游戏开着请先关游戏"), "{topic:?}");
         // a Store build has the folder to copy it from, once 主播模式 is on
-        let store = |v: View| super::page(&Model::default(), &none, &View { tab: Tab::Settings, topic, store: true, size: (1060.0, PAGE_H), ..v }, &Flat).hits.iter().any(|h| h.1 == Hit::OpenModFolder);
+        let store = |v: View| super::page(&Model::default(), &none, &View { tab: Tab::Settings, topic, store: true, size: (1060.0, h), ..v }, &Flat).hits.iter().any(|h| h.1 == Hit::OpenModFolder);
         assert!(store(on) && !store(off), "{topic:?}");
     }
 }
@@ -511,8 +512,8 @@ fn level_estimates_rank_real_sinking_effects_and_display_the_personal_part_separ
     let open = View { tab: Tab::Roster, open: Some((true,0)), ..view() };
     let p = page(&m,&open);
     assert!(texts(&p).contains(&"水平补正") && texts(&p).contains(&"沉没影响"));
-    // the ≈ stands small before its digits (`Pen::figure`)
-    assert!(texts(&p).contains(&"≈") && texts(&p).contains(&"+5.0") && texts(&p).contains(&"-5.0"));
+    // contribution shows without the ≈ prefix
+    assert!(!texts(&p).contains(&"≈") && texts(&p).contains(&"+5.0") && texts(&p).contains(&"-5.0"));
     m.joint = Some(crate::battle::JointDisplay {
         active: true, display_p: Some(0.8), curve: vec![(180, 0, 0.7, 0.8)], ..Default::default()
     });
@@ -6032,7 +6033,7 @@ fn level_hidden_opening_watch_uses_signed_estimate_without_inventing_a_public_gr
     let b = m.battle.as_ref().unwrap();
     let before = opening::Opening::current(&m,b).unwrap();
     assert_eq!(before.watch[0].account_id.as_deref(),Some("101"));
-    assert!(before.figure(before.watch[0], false).contains("≈+5.0"));
+    assert!(before.figure(before.watch[0], false).contains("+5.0") && !before.figure(before.watch[0], false).contains("≈"));
     m.frame = Some(Live { pulls: vec![radar_core::live::divisions::PlayerPull {account:100, points:1.0}], ..Default::default() });
     let after = opening::Opening::current(&m,b).unwrap();
     assert_eq!(after.hard[0].account_id.as_deref(),Some("101"));
@@ -9585,7 +9586,7 @@ fn the_score_source_changes_the_figures_on_show_and_nothing_else() {
     let mean = players.iter().map(|p| f64::from(p.p20.unwrap().display)).sum::<f64>() / players.len() as f64;
     assert!(said(&m, Rating::Strength).contains(&int(Some(mean))));
     // the middle band of 综合实力 is plain as on the names, where the eight levels of PR are green
-    let ink = |m: &Model, score, text: &str| page(m, &v(score)).scene.items.iter().find_map(|i| match &i.kind { Kind::Text { text: t, color, weight: 500, .. } if t == text => Some(*color), _ => None });
+    let ink = |m: &Model, score, text: &str| page(m, &v(score)).scene.items.iter().find_map(|i| match &i.kind { Kind::Text { text: t, color, weight: 700, .. } if t == text => Some(*color), _ => None });
     assert_eq!(ink(&m, Rating::Strength, "1,350"), Some(INK));
     // one without 综合实力 has a dash there, not another score; a hidden one keeps his estimate, which counts in the mean
     m.battle.as_mut().unwrap().allies.players[1].p20 = None;
@@ -9680,6 +9681,46 @@ fn a_picked_order_outlasts_the_result() {
     let by = |k: usize| { let mut v: Vec<usize> = (0..12).collect(); v.sort_by_key(|i| std::cmp::Reverse((i * k) % 12)); v };
     assert_eq!(sorted_by(&m, Prefs::default()).1, by(5));
     assert_eq!(sorted_by(&m, Prefs { sort: Some((SortBy::Centre, true)), ..Default::default() }).1, by(7));
+}
+
+#[test]
+fn settled_xp_sort_arrow_matches_header_right_edge() {
+    use crate::view::{Fig, SortBy};
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::lang::set(Lang::Zh);
+        }
+    }
+    let _reset = ResetLang;
+    let mut m = sortable();
+    let ids: Vec<i64> = m.battle.as_ref().unwrap().everyone().map(|p| p.account_id.as_ref().unwrap().parse().unwrap()).collect();
+    m.did = ids.into_iter().enumerate().map(|(i, account)| PlayerNow { account, damage: 1000.0 * (i + 1) as f64, exact: true, xp: Some(100.0 * (i + 1) as f64), ..Default::default() }).collect();
+    m.ended = true;
+    for (lang, label) in [(Lang::En, "XP"), (Lang::Zh, "裸经验")] {
+        let v = View {
+            tab: Tab::Roster,
+            size: (1060.0, 1400.0),
+            prefs: Prefs { sort: Some((SortBy::Fig(Fig::LiveXp), true)), lang, ..Default::default() },
+            ..view()
+        };
+        let p = page(&m, &v);
+        let mut heads: Vec<f32> = p.scene.items.iter().filter_map(|i| match &i.kind {
+            Kind::Text { text, x, align: Align::Right, weight: 700, .. } if text == label => Some(*x),
+            _ => None,
+        }).collect();
+        let mut arrows: Vec<f32> = p.scene.items.iter().filter_map(|i| match &i.kind {
+            Kind::Text { text, x, align: Align::Left, weight: 700, .. } if text == "▾" => Some(*x),
+            _ => None,
+        }).collect();
+        heads.sort_by(f32::total_cmp);
+        arrows.sort_by(f32::total_cmp);
+        assert_eq!(heads.len(), 2, "{lang:?}: expected ally and enemy XP headers");
+        assert_eq!(arrows.len(), 2, "{lang:?}: expected ally and enemy sort arrows");
+        for (head_x, arrow_x) in heads.into_iter().zip(arrows) {
+            assert!((arrow_x - (head_x - 3.0)).abs() < 0.01, "{lang:?}: arrow x={arrow_x} should be head_x - 3.0 ({})", head_x - 3.0);
+        }
+    }
 }
 
 /// Rows do not jump with every figure: ten seconds at least, longer while someone is about to click one.
@@ -9966,6 +10007,18 @@ pub(crate) fn contribution_match() -> Model {
     Model { battle: Some(b), brief: Some(brief), review: Some(r), did, ended: true, settled: true, ..Default::default() }
 }
 
+pub(crate) fn contribution_estimate() -> radar_core::research::contribution::local::Estimate {
+    use radar_core::research::contribution::local::{Estimate, PersonalXp};
+    let mut by_target = [0.0; 24];
+    by_target[6] = 460.0;
+    Estimate {
+        raw: 811, board: 1217, won: true, regular: 811.2, limit: 1790., unrounded: 811.2,
+        personal: 501.2, team: 230., fixed: 80.,
+        parts: Some(PersonalXp { damage: 460., by_target, kills: 41.2, ..Default::default() }),
+        limited: false, floor: false, fallback: false, without_spot: None,
+    }
+}
+
 #[test]
 fn contribution_mvp_hover_jump_mine_wrap_and_languages() {
     let mut m = contribution_match();
@@ -9998,25 +10051,24 @@ fn contribution_mvp_hover_jump_mine_wrap_and_languages() {
                 assert!(texts(&hover).join("").contains(marker), "{lang:?} {i} {:?}", texts(&hover));
                 let detail = page(&m, &View { contribution: Some(*pick), ..v });
                 let text = texts(&detail).join("");
-                for title in ["1 · 贡献总结","2 · 逐舰明细","3 · 经验构成推算","实得裸经验","计分板经验"] {
+                for title in ["1 · 贡献总结","2 · 经验构成推算","3 · 逐舰明细","实得裸经验","计分板经验"] {
                     let translated = crate::lang::t(title);
                     assert!(lang == Lang::Zh || translated != title);
                     assert!(text.contains(translated.as_ref()), "{title} {text}");
                 }
                 assert!(text.contains(marker) && detail.hits.iter().any(|h| h.1==Hit::Contribution(None)));
                 let mut loaded = View { contribution: Some(*pick), ..v };
-                loaded.estimate.value = Some(radar_core::research::contribution::local::Estimate {
-                    raw: 811, board: 1217, personal: 501., team: 230., fixed: 80.,
-                    limited: false, floor: false, fallback: false, without_spot: Some(713),
-                });
+                loaded.estimate.value = Some(contribution_estimate());
                 let page_text = texts(&page(&m, &loaded)).join("");
-                for value in ["811", "1217", "501.0", "230.0", "80.0", "713"] {
+                for value in ["811.20", "1,217", "501.20", "230.00", "80.00", "× 1.5", "460.0", "41.2"] {
                     assert!(page_text.contains(value), "{lang:?} {value} {page_text}");
                 }
+                assert!(page_text.contains(crate::lang::t("直伤经验").as_ref()));
+                assert!(!text.contains(crate::lang::t("直伤经验").as_ref()));
                 // what it is worth is in the tip of its heading, not on the page
                 let unofficial = crate::lang::t("经验为非官方推算，不计入战绩。").into_owned();
                 assert!(!page_text.contains(&unofficial));
-                let title = crate::lang::t("3 · 经验构成推算").into_owned();
+                let title = crate::lang::t("2 · 经验构成推算").into_owned();
                 let at = page(&m, &loaded).scene.items.iter().find_map(|i| match &i.kind { Kind::Text { text, x, y, .. } if *text == title => Some((x + 4.0, y - 4.0)), _ => None }).unwrap();
                 assert!(texts(&page(&m, &View { tip: Some(at), ..loaded })).join("").contains(&unofficial), "{lang:?}");
                 if lang==Lang::En { assert!(!text.contains("队内") && !text.contains("这一条") && !text.contains("队友打")); }
@@ -10024,6 +10076,53 @@ fn contribution_mvp_hover_jump_mine_wrap_and_languages() {
         }
     }
     crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn contribution_xp_shows_pre_cap_parts_and_rounds_each_column_once() {
+    let mut m = contribution_match();
+    let panel = m.review.as_mut().unwrap().contribution.as_mut().unwrap();
+    let account = panel.rows[0].account;
+    panel.rows[0].xp = Some(910);
+    panel.rows[0].raw = Some(607);
+    let pick = contribution::link(contribution::current(&m).unwrap(), account);
+    let mut v = View { contribution: pick, size: (720., 2400.), ..view() };
+    let mut e = contribution_estimate();
+    e.limited = true;
+    e.limit = 607.49;
+    e.unrounded = e.limit;
+    e.raw = 607;
+    e.board = 911;
+    e.without_spot = Some(510);
+    v.estimate.value = Some(e);
+    let p = page(&m, &v);
+    let text = texts(&p).join("");
+    for part in ["约 460.0 经验", "超过上限", "607.49 → 607", "607.49 × 1.5 → 911", "比实得多 1", "估算为 510"] {
+        assert!(text.contains(part), "{part} {text}");
+    }
+    assert_eq!(texts(&p).iter().filter(|s| **s == "0 经验").count(), 1);
+    let damage = p.scene.items.iter().find_map(|i| match &i.kind {
+        Kind::Text { text, x, y, .. } if text == "约 460.0 经验" => Some((x+2., y-3.)),
+        _ => None,
+    }).unwrap();
+    assert!(texts(&page(&m, &View { tip: Some(damage), ..v })).join("").contains("满血比例"));
+    e.limit = 607.499;
+    e.unrounded = e.limit;
+    v.estimate.value = Some(e);
+    assert!(texts(&page(&m, &v)).join("").contains("607.499 → 607"));
+    e.limited = false;
+    e.floor = true;
+    e.limit = -18.;
+    e.unrounded = 0.;
+    e.raw = 0;
+    e.board = 0;
+    e.won = false;
+    e.parts = None;
+    e.without_spot = None;
+    v.estimate.value = Some(e);
+    let text = texts(&page(&m, &v)).join("");
+    assert!(text.contains("低于零") && text.contains("负方计分板") && text.contains("比实得少 910"));
+    assert!(!text.contains("× 1.5") && !text.contains("直伤经验") && !text.contains("去掉"));
 }
 
 #[test]
@@ -10323,4 +10422,172 @@ fn important_native_width() {
         println!("{lang:?} 220 DIP alert max {widest:.1} / 192");
     }
     crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn font_prefs_default_compat_and_pen_tuning() {
+    use crate::fonts::{FontEntry, FontFamily, FontSlot};
+
+    let legacy: Prefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.ui_font.as_str(), None);
+    assert_eq!(legacy.ui_font_weight, UI_FONT_WEIGHT_DEFAULT);
+    assert_eq!(legacy.ui_font_size, FONT_SIZE_DEFAULT);
+    assert_eq!(legacy.num_font.as_str(), None);
+    assert_eq!(legacy.font_weight, FONT_WEIGHT_DEFAULT);
+    assert_eq!(legacy.font_size, FONT_SIZE_DEFAULT);
+    assert!(!legacy.fonts_customized());
+
+    assert_eq!(clamp_ui_font_weight(100), 300);
+    assert_eq!(clamp_ui_font_weight(950), 800);
+    assert_eq!(clamp_ui_font_weight(525), 525);
+    assert_eq!(clamp_font_weight(100), 400);
+    assert_eq!(clamp_font_weight(950), 800);
+    assert_eq!(clamp_font_weight(537), 537);
+    assert_eq!(clamp_font_weight(660), 660);
+    assert_eq!(clamp_font_size(50), 85);
+    assert_eq!(clamp_font_size(200), 125);
+    assert_eq!(clamp_font_size(113), 113);
+
+    let custom_prefs = Prefs {
+        ui_font: FontFamily(crate::fonts::intern("Microsoft YaHei")),
+        ui_font_weight: 520,
+        ui_font_size: 108,
+        num_font: FontFamily(crate::fonts::intern("Consolas")),
+        font_weight: 537,
+        font_size: 113,
+        ..Default::default()
+    };
+    assert!(custom_prefs.fonts_customized());
+    let json = serde_json::to_string(&custom_prefs).unwrap();
+    let roundtrip: Prefs = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip.ui_font.as_str(), Some("Microsoft YaHei"));
+    assert_eq!(roundtrip.ui_font_weight, 520);
+    assert_eq!(roundtrip.ui_font_size, 108);
+    assert_eq!(roundtrip.num_font.as_str(), Some("Consolas"));
+    assert_eq!(roundtrip.font_weight, 537);
+    assert_eq!(roundtrip.font_size, 113);
+
+    let v = View {
+        tab: Tab::Settings,
+        topic: Some(Topic::Display),
+        size: (1060.0, PAGE_H),
+        prefs: custom_prefs,
+        ..view()
+    };
+    let mut pen = Pen::new(&v, &Flat);
+    assert!((pen.tune_ui_size(15.0) - 16.2).abs() < 0.01);
+    assert_eq!(pen.tune_ui_size(28.0), 28.0);
+    assert!((pen.tune_size(15.0) - 16.95).abs() < 0.01);
+    assert_eq!(pen.tune_size(28.0), 28.0);
+    assert_eq!(pen.tune_size(66.0), 66.0);
+    assert_eq!(pen.ui_weight(400), 520);
+    assert_eq!(pen.num_weight(700), 537);
+    assert_eq!(pen.num_weight(400), 300);
+
+    // UI text uses UI font/weight/size; numbers use numeric font/weight/size independently.
+    pen.text("俾斯麦", 10.0, 20.0, Align::Left, (14.0, 600, INK));
+    pen.num_put("13.4w", 10.0, 40.0, Align::Left, (17.0, 700, INK));
+    pen.put("58%", 10.0, 60.0, Align::Left, (16.0, 700, INK));
+    let find = |needle: &str| {
+        pen.items.iter().find_map(|i| match &i.kind {
+            Kind::Text { text, font, size, weight, .. } if text == needle => Some((*font, *size, *weight)),
+            _ => None,
+        })
+    };
+    let ui_item = find("俾斯麦").unwrap();
+    let num_item = find("13.4w").unwrap();
+    let auto_num = find("58%").unwrap();
+    assert!(matches!(ui_item.0, Font::Custom(s) if s.family == "Microsoft YaHei"));
+    assert!((ui_item.1 - 14.0 * 1.08).abs() < 0.01);
+    assert_eq!(ui_item.2, 720);
+    assert!(matches!(num_item.0, Font::Custom(s) if s.family == "Consolas"));
+    assert!((num_item.1 - 17.0 * 1.13).abs() < 0.01);
+    assert_eq!(num_item.2, 537);
+    assert!(matches!(auto_num.0, Font::Custom(s) if s.family == "Consolas"));
+    assert!((auto_num.1 - 16.0 * 1.13).abs() < 0.01);
+    assert_eq!(auto_num.2, 537);
+
+    // Display settings page: all six controls + preview + picker modal render cleanly and translate in English.
+    let list = [
+        FontEntry { family: "Barlow", label: "Barlow".into() },
+        FontEntry { family: "Consolas", label: "Consolas".into() },
+    ];
+    let d_list = Lists { font_list: &list, ..Lists::default() };
+    let p_custom = super::page(&Model::default(), &d_list, &v, &Flat);
+    for hit in [
+        Hit::FontPick(FontSlot::Ui),
+        Hit::UiFontWeight,
+        Hit::UiFontSize,
+        Hit::FontPick(FontSlot::Num),
+        Hit::FontWeight,
+        Hit::FontSize,
+        Hit::FontReset,
+    ] {
+        assert!(p_custom.hits.iter().any(|h| h.1 == hit), "missing {hit:?}");
+    }
+
+    let p_default = super::page(&Model::default(), &d_list, &View { prefs: Prefs::default(), ..v }, &Flat);
+    assert!(!p_default.hits.iter().any(|h| h.1 == Hit::FontReset));
+
+    // Font picker modal renders and leaks no Chinese in English.
+    for slot in [FontSlot::Ui, FontSlot::Num] {
+        let v_en = View { font_pick: Some(slot), prefs: Prefs { lang: Lang::En, ..custom_prefs }, ..v };
+        let p_en = super::page(&Model::default(), &d_list, &v_en, &Flat);
+        assert!(p_en.hits.iter().any(|h| h.1 == Hit::FontChoose(None)));
+        assert!(p_en.hits.iter().any(|h| h.1 == Hit::FontChoose(Some(0))));
+        assert!(p_en.hits.iter().any(|h| h.1 == Hit::FontPickClose));
+        for t in texts(&p_en) {
+            if matches!(t, "简体中文" | "繁體中文" | "日本語") {
+                continue;
+            }
+            assert!(!t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "English leaked Chinese: {t}");
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn inter_num_vf_interpolates_continuously() {
+    let weights = [400u16, 475, 550, 625, 700, 775, 800];
+    let mut prev_buf: Option<Vec<u8>> = None;
+    let mut prev_ink: Option<u64> = None;
+    for w in weights {
+        let scene = kit::scene::Scene::<Style> {
+            height: 40.0,
+            items: vec![
+                Item {
+                    id: ("bg", 0),
+                    kind: Kind::Fill {
+                        rect: Rect::new(0.0, 0.0, 180.0, 40.0),
+                        radius: 0.0,
+                        color: Color::hex(0xffffff, 1.0),
+                    },
+                },
+                Item {
+                    id: ("num", 0),
+                    kind: Kind::Text {
+                        text: "13.4w 71.9%".into(),
+                        x: 10.0,
+                        y: 20.0,
+                        align: Align::Left,
+                        font: Font::Num,
+                        size: 17.0,
+                        weight: w,
+                        line_height: 0.0,
+                        color: Color::hex(0x000000, 1.0),
+                    },
+                },
+            ],
+        };
+        let buf = kit::offscreen::pixels(&scene, 180.0, 1.0, false).unwrap().rgba;
+        let ink: u64 = buf.as_chunks::<4>().0.iter().map(|px| u64::from(255 - px[0])).sum();
+        if let Some(pb) = prev_buf.as_ref() {
+            assert_ne!(&buf, pb, "Font::Num weight {w} must render differently from previous weight");
+        }
+        if let Some(pi) = prev_ink {
+            assert!(ink > pi, "Font::Num weight {w} ink ({ink}) must exceed previous weight ink ({pi})");
+        }
+        prev_buf = Some(buf);
+        prev_ink = Some(ink);
+    }
 }

@@ -35,6 +35,7 @@ mod tags;
 mod update;
 mod why;
 use crate::battle::*;
+use crate::fonts::{FontFamily, FontSlot};
 use crate::joint::{Dealt, Volatility};
 pub use crate::lang::Lang;
 use crate::recent::{self, By, Table};
@@ -125,11 +126,22 @@ pub enum Icon {
     Moon,
     Sun,
 }
-/// The interface's own face, the same with its own narrower figures, and the hand the pennants are written in.
+/// Concrete font face identity embedded in `Font::Custom` so `kit`'s item-equality diff redraws immediately on font changes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FontSpec {
+    pub family: &'static str,
+    pub max_weight: u16,
+    pub fallback: Option<&'static str>,
+}
+
+/// The interface's own face, the stepless variable face for digits, the same with its own narrower figures,
+/// user-chosen custom faces, and the hand the pennants are written in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Font {
     Ui,
+    Num,
     Big,
+    Custom(FontSpec),
     Pennant,
 }
 impl Font {
@@ -151,6 +163,7 @@ impl Look for Style {
             include_bytes!("../assets/barlow-500.ttf"),
             include_bytes!("../assets/barlow-600.ttf"),
             include_bytes!("../assets/barlow-700.ttf"),
+            include_bytes!("../assets/inter-num-vf.ttf"),
             // Barlow as it is
             include_bytes!("../assets/barlow-big-600.ttf"),
             include_bytes!("../assets/barlow-big-700.ttf"),
@@ -160,17 +173,27 @@ impl Look for Style {
     }
     /// Kanji in a Japanese window are drawn as Japan writes them, Traditional Chinese as Taiwan does.
     fn face(font: Font) -> Face {
-        if font == Font::Pennant {
-            // the brush of the Simplified ones has no Traditional characters
-            let family = if crate::lang::now() == Lang::Tw { "LXGW ZhenKai Slab GB" } else { "Ma Shan Zheng" };
-            return Face { family, max_weight: 400, fallback: None };
+        match font {
+            Font::Pennant => {
+                // the brush of the Simplified ones has no Traditional characters
+                let family = if crate::lang::now() == Lang::Tw { "LXGW ZhenKai Slab GB" } else { "Ma Shan Zheng" };
+                Face { family, max_weight: 400, fallback: None }
+            }
+            Font::Custom(spec) => Face {
+                family: spec.family,
+                max_weight: spec.max_weight,
+                fallback: spec.fallback.map(|fb| ((|c: char| c >= '\u{2e80}') as fn(char) -> bool, fb)),
+            },
+            Font::Ui | Font::Num | Font::Big => {
+                let cjk = default_cjk();
+                let (family, max_weight) = match font {
+                    Font::Num => ("Inter Num", 900),
+                    Font::Big => ("Barlow Big", 700),
+                    _ => ("Barlow", 700),
+                };
+                Face { family, max_weight, fallback: Some((|c| c >= '\u{2e80}', cjk)) }
+            }
         }
-        let cjk = crate::misans::family().unwrap_or(match crate::lang::now() {
-            Lang::Ja => "Yu Gothic UI",
-            Lang::Tw => "Microsoft JhengHei UI",
-            _ => "Microsoft YaHei UI",
-        });
-        Face { family: if font == Font::Big { "Barlow Big" } else { "Barlow" }, max_weight: 700, fallback: Some((|c| c >= '\u{2e80}', cjk)) }
     }
     fn icon(icon: Icon) -> &'static str {
         match icon {
@@ -944,8 +967,85 @@ pub struct Prefs {
     pub sort: Option<(SortBy, bool)>,
     /// 主播模式: every name the streamer mod hides drawn as it shows it, `Player_007` (user, 2026-12-17: "对齐那个mod即可";
     pub streamer: bool,
+    /// Separate custom font family, stepless weight, and size percentage for UI text and numeric figures.
+    /// `font_weight` / `font_size` keep their legacy names for numeric weight (400..=800; default 700) and numeric size (85..=125; default 100).
+    #[serde(default, skip_serializing_if = "FontFamily::is_none_ref")]
+    pub ui_font: FontFamily,
+    #[serde(default = "default_ui_font_weight")]
+    pub ui_font_weight: u16,
+    #[serde(default = "default_font_size")]
+    pub ui_font_size: u8,
+    #[serde(default, skip_serializing_if = "FontFamily::is_none_ref")]
+    pub num_font: FontFamily,
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u16,
+    #[serde(default = "default_font_size")]
+    pub font_size: u8,
+}
+
+pub const UI_FONT_WEIGHT_MIN: u16 = 300;
+pub const UI_FONT_WEIGHT_MAX: u16 = 800;
+pub const UI_FONT_WEIGHT_DEFAULT: u16 = 400;
+pub const FONT_WEIGHT_MIN: u16 = 400;
+pub const FONT_WEIGHT_MAX: u16 = 800;
+pub const FONT_WEIGHT_DEFAULT: u16 = 700;
+pub const FONT_SIZE_MIN: u8 = 85;
+pub const FONT_SIZE_MAX: u8 = 125;
+pub const FONT_SIZE_DEFAULT: u8 = 100;
+
+fn default_ui_font_weight() -> u16 {
+    UI_FONT_WEIGHT_DEFAULT
+}
+fn default_font_weight() -> u16 {
+    FONT_WEIGHT_DEFAULT
+}
+fn default_font_size() -> u8 {
+    FONT_SIZE_DEFAULT
+}
+
+pub fn clamp_ui_font_weight(w: u16) -> u16 {
+    w.clamp(UI_FONT_WEIGHT_MIN, UI_FONT_WEIGHT_MAX)
+}
+
+pub fn clamp_font_weight(w: u16) -> u16 {
+    w.clamp(FONT_WEIGHT_MIN, FONT_WEIGHT_MAX)
+}
+
+pub fn clamp_font_size(pct: u8) -> u8 {
+    pct.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+}
+
+pub(crate) fn default_cjk() -> &'static str {
+    crate::misans::family().unwrap_or(match crate::lang::now() {
+        Lang::Ja => "Yu Gothic UI",
+        Lang::Tw => "Microsoft JhengHei UI",
+        _ => "Microsoft YaHei UI",
+    })
 }
 impl Prefs {
+    pub fn fonts_customized(&self) -> bool {
+        self.ui_font.is_some()
+            || clamp_ui_font_weight(self.ui_font_weight) != UI_FONT_WEIGHT_DEFAULT
+            || clamp_font_size(self.ui_font_size) != FONT_SIZE_DEFAULT
+            || self.num_font.is_some()
+            || clamp_font_weight(self.font_weight) != FONT_WEIGHT_DEFAULT
+            || clamp_font_size(self.font_size) != FONT_SIZE_DEFAULT
+    }
+
+    pub fn font_family(&self, slot: FontSlot) -> Option<&'static str> {
+        match slot {
+            FontSlot::Ui => self.ui_font.as_str(),
+            FontSlot::Num => self.num_font.as_str(),
+        }
+    }
+
+    pub fn set_font_family(&mut self, slot: FontSlot, family: Option<&'static str>) {
+        match slot {
+            FontSlot::Ui => self.ui_font = FontFamily(family),
+            FontSlot::Num => self.num_font = FontFamily(family),
+        }
+    }
+
     /// What of these is kept in `layout.json`, and taken from it: the only two places that go through its fields, so that
     /// no way of writing the file drops one.
     pub fn layout(&self) -> Layout {
@@ -1019,6 +1119,12 @@ impl Default for Prefs {
             hide: Set::default(),
             sort: None,
             streamer: false,
+            ui_font: FontFamily(None),
+            ui_font_weight: UI_FONT_WEIGHT_DEFAULT,
+            ui_font_size: FONT_SIZE_DEFAULT,
+            num_font: FontFamily(None),
+            font_weight: FONT_WEIGHT_DEFAULT,
+            font_size: FONT_SIZE_DEFAULT,
         }
     }
 }
@@ -1250,6 +1356,15 @@ pub enum Hit {
     SideBar,
     /// Global UI scale percentage (80, 90, 100, 110) in 设置.
     UiScale(u8),
+    /// Font pickers, stepless UI/numeric weight and size sliders, and reset button in 设置 → 显示.
+    FontPick(FontSlot),
+    FontChoose(Option<usize>),
+    FontPickClose,
+    UiFontWeight,
+    UiFontSize,
+    FontWeight,
+    FontSize,
+    FontReset,
     /// Global hotkey recorder and clear buttons in 设置 (0 = the big window up or away, 1 = switch Focus/Roster).
     HotkeyRecord(usize),
     HotkeyClear(usize),
@@ -1347,6 +1462,8 @@ pub struct View {
     pub side: Scroll,
     pub nav_menu: bool,
     pub ui_scale: f32,
+    /// System font picker modal currently open for UI or numeric text (scrolls by `log`).
+    pub font_pick: Option<FontSlot>,
     pub capturing_hotkey: Option<usize>,
     pub hotkeys: [Option<HotkeyBind>; 2],
     pub hotkey_conflict: [bool; 2],
@@ -1592,6 +1709,7 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     update::told(&mut pen, v);
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
+    settings::font_picker(&mut pen, d, v);
     pen.bubble(v);
     let scrolled = [&pane, &pen.list, &pen.rows, &pen.ships, &pen.log, &side_bar].map(|b| b.as_ref().map(|b| b.area));
     for (area, dy) in scrolled.into_iter().zip(v.fx.feel.pull).filter(|p| p.1 != 0.0) {

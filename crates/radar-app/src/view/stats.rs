@@ -77,6 +77,8 @@ pub struct Lists<'a> {
     pub hist_days: Option<&'a [(String, Vec<history::Entry>)]>,
     /// Cached `notebook::BookIndex` so 小本本 avoids per-frame sorting, filtering and row-height scanning.
     pub(crate) book_index: Option<&'a notebook::BookIndex>,
+    /// System font families enumerated via DirectWrite, for 设置 → 显示 font selection.
+    pub font_list: &'a [crate::fonts::FontEntry],
 }
 
 /// Outcome of the last feedback send, shown in place inside the feedback card.

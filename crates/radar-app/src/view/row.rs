@@ -571,7 +571,7 @@ mod tests {
                     _ => None,
                 }).collect();
                 assert!(two.iter().all(|t| seen.iter().any(|s| s.0 == *t)), "{w} {third}: {seen:?}");
-                assert!(seen.iter().all(|s| (s.1, s.2) == (seen[0].1, 500)), "{w} {third}: {seen:?}");
+                assert!(seen.iter().all(|s| (s.1, s.2) == (seen[0].1, 700)), "{w} {third}: {seen:?}");
             }
         }
     }

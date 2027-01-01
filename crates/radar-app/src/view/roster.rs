@@ -352,8 +352,15 @@ fn pair(pen: &Pen, m: &Model, b: &Battle, v: &View, lane: &lane::Lane) -> [f32; 
             .fold(large, f32::min)
     })
 }
+fn is_num_text(s: &str) -> bool {
+    !s.chars().any(|c| c >= '\u{2e80}')
+}
 fn fitting(pen: &Pen, text: &str, size: f32, room: f32) -> f32 {
-    let width = pen.width(text, (size, 600, INK));
+    let width = pen.width(text, (size, 700, INK));
+    if width > room { (size * (room - 0.5) / width).max(10.5) } else { size }
+}
+fn fitting_num(pen: &Pen, text: &str, size: f32, room: f32) -> f32 {
+    let width = pen.num_wide(text, (size, 700, INK));
     if width > room { (size * (room - 0.5) / width).max(10.5) } else { size }
 }
 
@@ -477,6 +484,16 @@ fn fitted(pen: &mut Pen, mut text: String, right: f32, line: f32, room: f32, mut
     }
     pen.ell(&text, right, line, room, Align::Right, ink);
 }
+fn fitted_num(pen: &mut Pen, mut text: String, right: f32, line: f32, room: f32, mut ink: Ink) {
+    if text == "100.0%" && pen.num_wide(&text, ink) > room {
+        text = "100%".into();
+    }
+    let width = pen.num_wide(&text, ink);
+    if width > room {
+        ink.0 = (ink.0 * (room - 0.5) / width).max(10.5);
+    }
+    pen.num_ell(&text, right, line, room, Align::Right, ink);
+}
 
 /// The team's name and averages, and the column heads over the figures. A click on a head may change anything but where the
 /// heads are: the next click is on the same spot.
@@ -500,27 +517,34 @@ fn head(pen: &mut Pen, m: &Model, v: &View, s: &Side, y: f32) {
         }
     };
     let parts = [
-        (called.to_string(), (13.0, 400, MUTE), 4.0),
-        (int(mean), (14.0, 600, tone.ink().unwrap_or(if mean.is_some() { INK } else { SOFT })), 14.0),
-        ("账号胜率".to_string(), (13.0, 400, MUTE), 4.0),
-        (pct(team.avg_win_rate, 1), (14.0, 600, lt(level(team.avg_win_rate, &WIN))), 0.0),
+        (called.to_string(), (13.0, 400, MUTE), 4.0, false),
+        (int(mean), (14.0, 600, tone.ink().unwrap_or(if mean.is_some() { INK } else { SOFT })), 14.0, true),
+        ("账号胜率".to_string(), (13.0, 400, MUTE), 4.0, false),
+        (pct(team.avg_win_rate, 1), (14.0, 600, lt(level(team.avg_win_rate, &WIN))), 0.0, true),
     ];
-    let span = |pen: &Pen, parts: &[(String, (f32, u16, Color), f32)]| parts.iter().map(|(t, ink, gap)| pen.width(t, *ink) + gap).sum::<f32>();
+    let part_w = |pen: &Pen, t: &str, ink: (f32, u16, Color), is_num: bool| {
+        if is_num { pen.num_wide(t, ink) } else { pen.width(t, ink) }
+    };
+    let span = |pen: &Pen, parts: &[(String, (f32, u16, Color), f32, bool)]| parts.iter().map(|(t, ink, gap, is_num)| part_w(pen, t, *ink, *is_num) + gap).sum::<f32>();
     // a narrow half drops the win rate, then the score too
     let room = w - 6.0 - named - 10.0 - 6.0;
     let fits = (0..=2).rev().map(|n| n * 2).find(|&n| span(pen, &parts[..n]) <= room).unwrap_or(0);
     let parts = &parts[..fits];
     let total = span(pen, parts) - parts.last().map_or(0.0, |p| p.2);
     let mut at = if mirror { c.place(6.0 + named + 10.0) - total } else { c.place(6.0 + named + 10.0) };
-    for (t, ink, gap) in parts {
-        pen.text(t, at, line, Align::Left, *ink);
-        at += pen.width(t, *ink) + gap;
+    for (t, ink, gap, is_num) in parts {
+        if *is_num {
+            pen.num_put(t, at, line, Align::Left, *ink);
+        } else {
+            pen.text(t, at, line, Align::Left, *ink);
+        }
+        at += part_w(pen, t, *ink, *is_num) + gap;
     }
     if !roomy {
         return;
     }
     let size = 12.0 + c.stat_growth() / 2.0;
-    let (top, small) = (y + 28.0 + 2.0, |color| (size, 500, color));
+    let (top, small) = (y + 28.0 + 2.0, |color| (size, 600, color));
     let (one, two) = (top + base(15.0, size), top + 15.0 + base(15.0, size));
     let mid = (one + two) / 2.0;
     // a head to click: darker under the pointer, dark and bold with an arrow while it is what they are sorted by. The arrow
@@ -592,17 +616,17 @@ fn head(pen: &mut Pen, m: &Model, v: &View, s: &Side, y: f32) {
             Slot::Figs(_) if c.ranked => {}
             // the picked figures' names, one over the other; a column with one has it centred
             Slot::Figs(figs) => {
-                let right = c.end(cell);
+                let right = if c.is_xp(cell) { c.xp_end(cell) } else { c.end(cell) };
                 // one line says the first figure only
                 let figs = if v.prefs.one { [figs[0], None] } else { figs };
                 match figs {
                     // "Base XP" is wider than the column
-                    _ if c.is_xp(cell) => pen.text(if matches!(crate::lang::now(), Lang::En | Lang::Ja) { "局经验" } else { "裸经验" }, c.xp_end(cell), mid, Align::Right, on(SortBy::Fig(Fig::LiveXp), small(MUTE))),
+                    _ if c.is_xp(cell) => pen.text(if matches!(crate::lang::now(), Lang::En | Lang::Ja) { "局经验" } else { "裸经验" }, right, mid, Align::Right, on(SortBy::Fig(Fig::LiveXp), small(MUTE))),
                     [Some(a), Some(b)] => {
                         pen.text(rated(a), right, one, Align::Right, on(SortBy::Fig(a), (fits(pen, a, size, cell), 600, MUTE)));
                         pen.text(rated(b), right, two, Align::Right, on(SortBy::Fig(b), (fits(pen, b, size - 1.0, cell), 400, LABEL)));
                     }
-                    [Some(f), None] | [None, Some(f)] => pen.text(rated(f), right, mid, Align::Right, on(SortBy::Fig(f), (fits(pen, f, size, cell), 500, MUTE))),
+                    [Some(f), None] | [None, Some(f)] => pen.text(rated(f), right, mid, Align::Right, on(SortBy::Fig(f), (fits(pen, f, size, cell), 600, MUTE))),
                     [None, None] => {}
                 }
                 for (f, line, cell) in match figs {
@@ -615,7 +639,7 @@ fn head(pen: &mut Pen, m: &Model, v: &View, s: &Side, y: f32) {
             }
             Slot::Middle => {
                 let says = if live { "本局伤害" } else { rated(Fig::Score) };
-                let ink = on(SortBy::Centre, (fitting(pen, says, size, cell.w), 500, MUTE));
+                let ink = on(SortBy::Centre, (fitting(pen, says, size, cell.w), 600, MUTE));
                 // at the right on both sides, as every column of figures is: decimals and units line up
                 let x = cell.left(c) + cell.w;
                 pen.text(says, x, mid, Align::Right, ink);
@@ -1331,7 +1355,7 @@ impl Seat<'_> {
         }
     }
     fn dash(&self, pen: &mut Pen, cell: &Cell, (size, line): (f32, f32)) {
-        pen.text("–", self.c.end(cell), line, Align::Right, self.plain(size, SOFT));
+        pen.num_put("–", self.c.end(cell), line, Align::Right, self.plain(size, SOFT));
     }
 
     /// 胜率贡献.
@@ -1357,8 +1381,8 @@ impl Seat<'_> {
             None if value.is_some() => INK,
             None => LABEL,
         };
-        let size = if estimated || c.live { 13.0 } else { 15.0 };
-        pen.figure(&text, center, top + base(h, size), Align::Center, (size, 700, ink), SOFT);
+        let size = if c.live { 13.0 } else { 15.0 };
+        pen.num_put(&text, center, top + base(h, size), Align::Center, (size, 700, ink));
         if ground.is_some() && !faded {
             pen.rating_from(plate);
         }
@@ -1463,7 +1487,7 @@ impl Seat<'_> {
             (false, false) => [(top + (h - 20.0) / 2.0, 20.0), (0.0, 0.0), (0.0, 0.0)],
         };
         let line = |(at, lh): (f32, f32), size: f32| at + base(lh, size);
-        let ship = ellipsis(pen.measure, p.ship_name(pen.zh), names - marked, Style::face(Font::Ui), ink.0, ink.1);
+        let ship = pen.ellipsis_raw(p.ship_name(pen.zh), names - marked, ink);
         pen.styled(&ship, place(from), line(one, ink.0), c.outer(), ink, TextStyle { strike: dead, ..Default::default() });
         // the marks after what is on their line, each `at` from the block's outer edge
         let put = |pen: &mut Pen, mut at: f32, (y, lh): (f32, f32), marks: Vec<Mark>| {
@@ -1532,14 +1556,14 @@ impl Seat<'_> {
             Some(s) => {
                 if let Some(cell) = at(0) {
                     let few = (first_size, 700, self.or_dead(Color::hex(LT[0], 1.0)));
-                    pen.text(&int(Some(s.rank_battles)), c.end(cell), one, Align::Right, if s.rank_battles < 20.0 { few } else { self.plain(first_size, INK) });
+                    pen.num_put(&int(Some(s.rank_battles)), c.end(cell), one, Align::Right, if s.rank_battles < 20.0 { few } else { self.plain(first_size, INK) });
                 }
                 if let Some(cell) = at(1) {
                     let wr = eq.ship_win_rate.or(Some(s.win_rate));
-                    fitted(pen, pct(wr, 1), c.end(cell), one, c.text_room(cell), (first_size, 500, self.or_dead(lt(level(wr, &WIN)))));
+                    fitted_num(pen, pct(wr, 1), c.end(cell), one, c.text_room(cell), (first_size, 500, self.or_dead(lt(level(wr, &WIN)))));
                 }
                 if let Some(cell) = at(2) {
-                    pen.text(&wan(Some(s.damage)), c.end(cell), one, Align::Right, self.plain(first_size, INK));
+                    pen.num_put(&wan(Some(s.damage)), c.end(cell), one, Align::Right, self.plain(first_size, INK));
                 }
             }
             None => cols.iter().for_each(|cell| self.dash(pen, cell, first)),
@@ -1549,16 +1573,16 @@ impl Seat<'_> {
                 let grey = l.battles < 20.0;
                 let ink = if grey { self.plain(second_size, SOFT) } else { (second_size, 700, self.or_dead(league_color(l.league))) };
                 if let Some(cell) = at(0) {
-                    pen.text(&int(Some(l.battles)), c.end(cell), two, Align::Right, ink);
+                    pen.num_put(&int(Some(l.battles)), c.end(cell), two, Align::Right, ink);
                 }
                 if let Some(cell) = at(1) {
-                    fitted(pen, pct(Some(l.wins * 100.0 / l.battles.max(1.0)), 1), c.end(cell), two, c.text_room(cell), self.plain(second_size, if grey { SOFT } else { LABEL }));
+                    fitted_num(pen, pct(Some(l.wins * 100.0 / l.battles.max(1.0)), 1), c.end(cell), two, c.text_room(cell), self.plain(second_size, if grey { SOFT } else { LABEL }));
                 }
             }
             None => [at(0), at(1)].into_iter().flatten().for_each(|cell| self.dash(pen, cell, second)),
         }
         if let Some(cell) = at(2) {
-            pen.text(&int(eq.xp.or(r.rank.avg(r.rank.xp))), c.end(cell), two, Align::Right, self.plain(second_size, LABEL));
+            pen.num_put(&int(eq.xp.or(r.rank.avg(r.rank.xp))), c.end(cell), two, Align::Right, self.plain(second_size, LABEL));
         }
         let (left, right) = c.grid();
         pen.tip(Rect::new(left - 5.0, self.y, right - left, 40.0), "ranked_row");
@@ -1569,7 +1593,7 @@ impl Seat<'_> {
     fn figs(&self, pen: &mut Pen, cell: &Cell, figs: [Option<Fig>; 2]) {
         for (first, f, at) in [(true, figs[0], self.sizes()[0]), (false, figs[1], self.sizes()[1])] {
             let Some(f) = f else { continue };
-            let ((size, line), weight) = (at, if first { 600 } else { 400 });
+            let ((size, line), weight) = (at, if first { 700 } else { 400 });
             if matches!(f, Fig::Dealt | Fig::LiveXp) {
                 self.link(pen, Rect::new(cell.left(self.c), if first { self.y } else { self.y + 20.0 }, cell.w, if first { 20.0 } else { 17.0 }));
             }
@@ -1583,9 +1607,11 @@ impl Seat<'_> {
                 _ => (size, weight, self.or_dead(LABEL)),
             };
             if text.starts_with('≈') {
-                pen.figure(&text, self.c.end(cell), line, Align::Right, ink, DEAD);
-            } else {
+                pen.num_figure(&text, self.c.end(cell), line, Align::Right, ink, DEAD);
+            } else if is_num_text(&text) {
                 // 100.0% alone needs it: the size is one that the others fit at
+                fitted_num(pen, text, self.c.end(cell), line, self.c.text_room(cell), ink);
+            } else {
                 fitted(pen, text, self.c.end(cell), line, self.c.text_room(cell), ink);
             }
         }
@@ -1602,10 +1628,13 @@ impl Seat<'_> {
             return self.dash(pen, cell, (size, line(size)));
         };
         let room = c.text_room(cell);
-        let size = fitting(pen, &text, size, room);
-        let ink = (size, 500, self.or_dead(tone.ink().filter(|_| self.dyed(f.key())).unwrap_or(INK)));
+        let numeric = is_num_text(&text);
+        let size = if numeric { fitting_num(pen, &text, size, room) } else { fitting(pen, &text, size, room) };
+        let ink = (size, 700, self.or_dead(tone.ink().filter(|_| self.dyed(f.key())).unwrap_or(INK)));
         if text.starts_with('≈') {
-            pen.figure(&text, c.end(cell), line(size), Align::Right, ink, DEAD);
+            pen.num_figure(&text, c.end(cell), line(size), Align::Right, ink, DEAD);
+        } else if numeric {
+            pen.num_ell(&text, c.end(cell), line(size), room, Align::Right, ink);
         } else {
             pen.ell(&text, c.end(cell), line(size), room, Align::Right, ink);
         }
@@ -1622,7 +1651,7 @@ impl Seat<'_> {
         let ratio = d.due_xp.filter(|&due| due > 0.0).map(|due| got / due);
         let color = Hue::Band(earned(self.m, d)).ink().filter(|_| self.dyed(Fig::LiveXp.key())).unwrap_or(INK);
         let text = int(Some(got));
-        pen.text(&text, x, top + base(h, size), Align::Right, (size, 500, color));
+        pen.num_put(&text, x, top + base(h, size), Align::Right, (size, 700, color));
         let said = match ratio {
             Some(r) => format!("裸经验 {}，是他平时水平的 {r:.2} 倍，颜色按这个倍数分档。本队最高 {}。", int(Some(got)), int(Some(c.most))),
             None => format!("裸经验 {}。本队最高 {}。", int(Some(got)), int(Some(c.most))),
@@ -1658,8 +1687,13 @@ impl Seat<'_> {
             };
             let text = if blamed { crate::lang::t("战犯").into_owned() } else { block_wan(damage) };
             // it may stand 5 px out of the column, which those beside it leave free, so that all are of one size
-            let size = fitting(pen, text.trim_start_matches('≈'), alone, w + 5.0);
-            pen.figure(&text, mx, top + base(h, size), Align::Right, (size, 500, color), DEAD);
+            if blamed {
+                let size = fitting(pen, &text, alone, w + 5.0);
+                pen.text(&text, mx, top + base(h, size), Align::Right, (size, 700, color));
+            } else {
+                let size = fitting_num(pen, text.trim_start_matches('≈'), alone, w + 5.0);
+                pen.num_figure(&text, mx, top + base(h, size), Align::Right, (size, 700, color), DEAD);
+            }
             pen.tip(at, if blamed { "blame" } else if matches!(damage, Dealt::Live(_) | Dealt::After(_)) { "due_est" } else { "due" });
             return;
         }
@@ -1674,14 +1708,16 @@ impl Seat<'_> {
             "hidden" => guess.map_or_else(|| quiet("隐藏"), |g| Some((g.short(), (fitting(pen, &g.short(), alone, w + 5.0), 400, if self.dyed("Middle") { score_color(g.pr) } else { MUTE })))),
             "not-found" => quiet("未找到"),
             "unavailable" => quiet("失败"),
-            _ => rated.as_ref().map_or_else(|| quiet("–"), |(x, hue)| Some((int(Some(*x)), (alone, 500, hue.ink().filter(|_| self.dyed("Middle")).unwrap_or(INK))))),
+            _ => rated.as_ref().map_or_else(|| quiet("–"), |(x, hue)| Some((int(Some(*x)), (alone, 700, hue.ink().filter(|_| self.dyed("Middle")).unwrap_or(INK))))),
         };
         let Some((text, ink)) = score else {
             return pen.spin(mx - 13.0, line);
         };
         let ink = (ink.0, ink.1, self.or_dead(ink.2));
         // a score is never cut: it may lean past the column into the gap beside it
-        if rated.is_some() && p.status == "ready" || guess.is_some() {
+        if rated.is_some() && p.status == "ready" {
+            pen.num_put(&text, mx, line, Align::Right, ink);
+        } else if guess.is_some() {
             pen.text(&text, mx, line, Align::Right, ink);
         } else {
             pen.ell(&text, mx, line, w, Align::Right, ink);
@@ -1700,7 +1736,7 @@ fn mark_w(pen: &Pen, text: &str, size: f32) -> f32 {
 
 /// 胜率贡献 as it is written.
 fn pull_text(m: &Model, p: &Player) -> Option<String> {
-    contribution(m, p).map(|(points, estimated)| format!("{}{points:+.1}", if estimated { "≈" } else { "" }))
+    contribution(m, p).map(|(points, _)| format!("{points:+.1}"))
 }
 
 struct DetailCell {
@@ -2522,7 +2558,7 @@ mod tests {
                 .filter(|i| i.id.0 == "e0")
                 .filter_map(|i| match &i.kind {
                     // with a ≈ as large as the digits: the drawn one is smaller
-                    Kind::Text { text, x, size, weight: weight @ ..=600, align: Align::Right, .. } if text == want.trim_start_matches('≈') => {
+                    Kind::Text { text, x, size, weight: weight @ ..=700, align: Align::Right, .. } if text == want.trim_start_matches('≈') => {
                         let w = super::super::shots::Approx.width(want, Style::face(Font::Ui), *size, *weight);
                         Some((text.as_str(), *x, w, *size))
                     }
@@ -2585,7 +2621,7 @@ mod tests {
         let kinds = p.scene.items.iter().map(|i| &i.kind).filter(|k| match k {
             Kind::Fill { rect, .. } | Kind::Image { rect, .. } => *rect == at,
             // at the edge by the centre line
-            Kind::Text { x, y, weight, .. } => *weight == 500 && (*x == at.x || *x == at.right()) && at.contains(at.x, *y - 5.0),
+            Kind::Text { x, y, weight, .. } => *weight == 700 && (*x == at.x || *x == at.right()) && at.contains(at.x, *y - 5.0),
             _ => false,
         });
         kinds.cloned().collect()
@@ -2798,7 +2834,7 @@ mod tests {
             let page = super::super::page(&m, &Lists::default(), &v, &Flat);
             let ground = |w: f32| page.scene.items.iter().filter(|i| i.id.0 == "a1").find_map(|i| match i.kind { Kind::Fill { rect, color, .. } if rect.w == w => Some(color), _ => None });
             let ink = page.scene.items.iter().filter(|i| i.id.0 == "a1").find_map(|i| match &i.kind { Kind::Text { text, color, .. } if text.starts_with('约') => Some(*color), _ => None });
-            assert!(written(&page).contains(&format!("≈{points:+.1}")));
+            assert!(written(&page).contains(&format!("{points:+.1}")) && !written(&page).contains(&format!("≈{points:+.1}")));
             (ground(40.0), ground(NAME_BLOCK), ink)
         };
         let tint = |band: usize, a| Some(Color::hex(GRADE_GROUND[band], a));
@@ -2926,7 +2962,7 @@ mod tests {
             enemy.overall = None;
             enemy.level_bias = Some(-0.20);
             let page = super::super::page(&estimated, &Lists::default(), &v, &Flat);
-            assert_eq!(page.scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { text, .. } if text == "≈")).count(), 3);
+            assert_eq!(page.scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { text, .. } if text == "≈")).count(), 0);
             let got = contrasts(&page, &|text, _, _| text == "+5.0");
             assert_eq!(got.len(), 3, "{dark_style:?}: {got:?}");
             assert!(got.iter().all(|(_, c)| *c >= 4.5), "{dark_style:?}: {got:?}");
@@ -3087,7 +3123,7 @@ mod tests {
             };
             m.did = vec![];
             let (score, _, _, figures, ground) = row(&m);
-            assert!(score.is_some_and(|s| s.1 == 500 && if one { s.0 == figures } else { s.0 <= 18.0 }), "one {one}: {score:?}, {figures}");
+            assert!(score.is_some_and(|s| s.1 == 700 && if one { s.0 == figures } else { s.0 <= 18.0 }), "one {one}: {score:?}, {figures}");
             assert_eq!(ground, Some(1.0));
             m.did = vec![PlayerNow { account, damage: 100_000.0, exact: true, band: Some(3), ..Default::default() }];
             let (_, damage, _, _, ground) = row(&m);

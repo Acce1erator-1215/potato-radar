@@ -5,7 +5,7 @@ use super::client::News;
 use crate::view::{Hit, MINI, MINI_MAX_SCALE, MINI_MAX_W, MINI_MIN_SCALE, MINI_MIN_W, Style};
 use kit::renderer::Renderer;
 use kit::scene::{Rect, Scene};
-use kit::window::Waker;
+use kit::window::{Waker, through_style};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Once;
@@ -29,7 +29,6 @@ const TIMER_TOP: usize = 2;
 const TIMER_ANIM: usize = 3;
 const TIMER_TRIM: usize = 4;
 const TIMER_RETRY: usize = 5;
-const THROUGH: u32 = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
 /// No `WS_EX_TOOLWINDOW`: OBS leaves such windows out of its list. `WS_EX_NOACTIVATE` alone keeps it off the taskbar and Alt+Tab.
 const BASE_EX: u32 = WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0;
 /// How far in from an edge the mouse takes hold of it, in DIPs.
@@ -495,7 +494,7 @@ fn padlock_answers(on_lock: bool, hidden: bool, left_lock: &mut bool) -> bool {
     locked_padlock_accepts(on_lock, hidden, *left_lock)
 }
 
-/// Non-client hit-test result for a locked mini window and whether `THROUGH` should be refreshed immediately.
+/// Non-client hit-test result for a locked mini window and whether the click-through style should be refreshed immediately.
 fn locked_nchittest(on_lock: bool, hidden: bool, left_lock: bool) -> (u32, bool) {
     if locked_padlock_accepts(on_lock, hidden, left_lock) {
         (HTCLIENT, false)
@@ -550,22 +549,18 @@ fn apply_through(hwnd: HWND, locked: bool) {
         let _ = ScreenToClient(hwnd, &mut p);
         let _ = GetClientRect(hwnd, &mut r);
         let inside = PtInRect(&r, p).as_bool();
-        let answers = with_state(hwnd, |s| {
+        let (answers, layered) = with_state(hwnd, |s| {
             let scale = s.renderer.scale().max(0.25);
             let on_lock = inside && s.is_lock_hit(p.x as f32 / scale, p.y as f32 / scale);
             let ans = padlock_answers(on_lock, pointer_hidden(), &mut s.left_lock);
             if locked && !ans && s.hover.take().is_some() {
                 s.emit(MiniEvent::Hover(None));
             }
-            ans
+            (ans, s.renderer.layered())
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
         let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let new = if locked && !answers && GetCapture() != hwnd {
-            old | THROUGH
-        } else {
-            old & !THROUGH
-        };
+        let new = through_style(old, locked && !answers && GetCapture() != hwnd, layered);
         if new != old {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
         }

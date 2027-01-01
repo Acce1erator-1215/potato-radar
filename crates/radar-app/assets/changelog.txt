@@ -3,6 +3,39 @@
 # 下面缩进两格写 tw / en / ja 三种译文。冒号前是粗体；**加粗**，==标类别色==。
 # 「  - 」开一个子项，译文缩进四格；「  img 名字.png」配图（放 assets/news，哈希由 notes 填上），
 # 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，繁中没有就用简中的，英日没有就不显示。图名不跨版本重用。
+## 0.1.21 2027-01-01
+注意 **新年快乐**　旧岁同舟迎巨浪，新年并肩赴重洋。祝各位舰长新年快乐！
+  tw **新年快樂**　舊歲同舟迎巨浪，新年並肩赴重洋。祝各位艦長新年快樂！
+  en **Happy New Year** — Last year we braved the rising tide. This year we sail on, side by side. Happy New Year, Captains!
+  ja **明けましておめでとうございます**　艦長の皆さま、本年もよろしくお願いいたします。
+  img newyear-021.png 9b88b3be83fcf66c3c6868af5753d1d9bfffefb80b0ef9cadaec50079cf68b1d
+  img-tw newyear-021-tw.png e114c6e58a5fdaa54c2447f3467182b3f24386a027f7770d28487905b8d97e18
+  img-en newyear-021-en.png d6a18ae74765a526db87fd70ed8c36a7bbec96b91ace4970dff816fbe91d1330
+  img-ja newyear-021-ja.png 322b95ae337816125b116242dc950711fba82fb8b47562a7d050f258c9ff1611
+新功能 **自选字体、字重和大小**　在「设置 → 全部设置 → 显示」分别设置界面和数字的字体、字重、大小，下方实时预览。字体从本机已安装的字体中选择，大小可调 85%–125%。左栏大号胜率数字的大小不变。
+  tw **自選字體、字重和大小**　在「設定 → 全部設定 → 顯示」分別設定介面和數字的字體、字重、大小，下方即時預覽。字體從本機已安裝的字體中選擇，大小可調 85%–125%。左欄大號勝率數字的大小不變。
+  en **Choose your fonts** — Set font, weight and size separately for the interface and for numbers in Settings → All settings → Display, with a live preview. Pick any installed font and scale text from 85% to 125%. The large win rate on the left keeps its size.
+  ja **フォント・太さ・サイズの設定**　「設定 → すべての設定 → 表示」で、UI と数字のフォント・太さ・サイズを別々に設定できます。プレビューを見ながら、PC にあるフォントを選び、サイズは 85%～125% で調整できます。左欄の大きな勝率の大きさは変わりません。
+改进 **经验构成逐项列出**　贡献面板分别列出伤害、侦察、击沉、占领、防守等各项的非官方经验估算，逐舰明细新增直伤经验，并写明经验上限和胜负换算，可与实得经验对照。适用于资料和录像齐全的 WG 15.11 版 12 对 12 随机战。
+  tw **經驗構成逐項列出**　貢獻面板分別列出傷害、偵察、擊沉、佔領、防守等各項的非官方經驗估算，逐艦明細新增直傷經驗，並寫明經驗上限和勝負換算，可與實得經驗對照。適用於資料和重播齊全的 WG 15.11 版 12 對 12 隨機戰。
+  en **Itemized XP estimates** — Contributions now shows a separate unofficial XP estimate for damage, spotting, kills, capture, defense and more, plus damage XP per target, the XP cap and the win bonus, next to the XP you actually earned. Needs complete data and a replay from a WG 15.11 12v12 Random Battle.
+  ja **経験値の推定を項目別に表示**　貢献度パネルで、与ダメージ、観測、撃沈、占領、防衛などの非公式推定値を項目ごとに表示します。目標艦別の与ダメ EXP、上限、勝敗による換算も示し、実際の経験値と比べられます。記録とリプレイが揃った WG 15.11 の 12 対 12 ランダム戦が対象です。
+改进 **文字和数字显示**　文字改用灰度抗锯齿，笔画边缘不再带彩色，并按屏幕缩放调整对比度。阵容数字加粗，字距收紧。
+  tw **文字和數字顯示**　文字改用灰階反鋸齒，筆畫邊緣不再帶彩色，並按螢幕縮放調整對比度。陣容數字加粗，字距收緊。
+  en **Text and numbers** — Text now uses grayscale smoothing, so edges no longer show color fringes, and contrast follows your display scaling. Roster numbers are bolder and more tightly spaced.
+  ja **文字と数字の表示**　文字の輪郭に色がにじまないグレースケール方式に変更し、画面の拡大率に応じてコントラストを調整します。編成の数字は太くし、字間を詰めました。
+修复 **启动时重复读取录像**　没有结算数据的录像只读一次，不再每次启动都重读。读取结束后，战绩页的「正在读旧录像」提示立即消失。
+  tw **啟動時重複讀取重播**　沒有結算資料的重播只讀一次，不再每次啟動都重讀。讀取結束後，戰績頁的「正在讀舊重播」提示立即消失。
+  en **Replays re-read at startup** — Replays without battle results are now remembered after one read instead of being read again at every start. The “Reading old replays” notice on the Recent page clears as soon as reading finishes.
+  ja **起動時のリプレイ再読み込み**　結果データのないリプレイは一度読み込むと記録され、起動のたびに読み直さなくなりました。読み込みが終わると、戦績画面の「過去リプレイ読込中」もすぐに消えます。
+修复 **裸经验列表头**　按裸经验排序时，排序箭头不再压住表头文字。
+  tw **基本經驗欄名**　按基本經驗排序時，排序箭頭不再壓住欄名文字。
+  en **Base XP heading** — The sort arrow no longer covers the heading when you sort by base XP.
+  ja **基本 EXP の列見出し**　基本 EXP で並べ替えたとき、矢印が見出しの文字に重ならなくなりました。
+修复 **Linux Proton 启动**　修复在 Proton 中启动即退出的问题。已在 GE-Proton11-1 的虚拟桌面中确认大窗、小窗和中文正常显示，真实桌面和实际对局尚未验证。感谢 wold9168 的贡献。
+  tw **Linux Proton 啟動**　修復在 Proton 中啟動即退出的問題。已在 GE-Proton11-1 的虛擬桌面中確認大視窗、小視窗和中文正常顯示，真實桌面和實際對局尚未驗證。感謝 wold9168 的貢獻。
+  en **Startup on Linux with Proton** — Fixed the app closing right after launch under Proton. The main window, Mini and Chinese text were checked on a virtual desktop with GE-Proton11-1, but not yet on a real desktop or in a live battle. Thanks to wold9168 for contributing.
+  ja **Linux の Proton での起動**　Proton で起動直後に終了する問題を修正しました。GE-Proton11-1 の仮想デスクトップでメイン画面・簡易表示・中国語の表示を確認済みです。実際のデスクトップと戦闘では未確認です。wold9168 さんの貢献に感謝します。
 ## 0.1.20 2026-12-31
 注意 **新年快乐**　旧岁同舟迎巨浪，新年并肩赴重洋。祝各位舰长新年快乐！
   tw **新年快樂**　舊歲同舟迎巨浪，新年並肩赴重洋。祝各位艦長新年快樂！

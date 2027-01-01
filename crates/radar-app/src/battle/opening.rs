@@ -216,7 +216,7 @@ impl<'a> Opening<'a> {
     pub(crate) fn figure(&self, p: &Player, compact: bool) -> String {
         if p.status == "hidden" && let Some(points) = p.support(None, true) && (contains(&self.hard, p) || contains(&self.watch, p)) {
             let label = crate::lang::t("胜率贡献");
-            return if compact { format!("≈{points:+.1}") } else { format!("{label} ≈{points:+.1}") };
+            return if compact { format!("{points:+.1}") } else { format!("{label} {points:+.1}") };
         }
         let hard = self.hard.iter().position(|q| std::ptr::eq(*q, p));
         if hard.is_some() || contains(&self.watch, p) {

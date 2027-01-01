@@ -204,7 +204,8 @@ pub(super) fn pull(pen: &mut Pen, area: Rect, dy: f32) {
     shade(&mut pen.items[from + 1..end], 1.0, 0.0, dy);
     let inside = |r: Rect| r.x >= area.x - 1.0 && r.right() <= area.right() + 1.0 && r.y >= area.y - 1.0 && r.bottom() <= area.bottom() + 1.0;
     let moved = |r: &mut Rect| {
-        let (top, bottom) = ((r.y + dy).max(area.y), (r.bottom() + dy).min(area.bottom()));
+        let top = (r.y + dy).clamp(area.y, area.bottom());
+        let bottom = (r.bottom() + dy).clamp(area.y, area.bottom());
         (r.y, r.h) = (top, (bottom - top).max(0.0));
     };
     pen.hits.iter_mut().filter(|(r, h)| inside(*r) && !h.is_bar()).for_each(|(r, _)| moved(r));

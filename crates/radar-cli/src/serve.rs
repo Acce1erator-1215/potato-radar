@@ -620,10 +620,10 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 store.sync(&mut held, &replays, &logs);
                 let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
                 drop(held);
+                store.ready.store(true, Ordering::Release);
                 let t_rec = std::time::Instant::now();
                 store.recovery.sync(&store, &data_dir, &replays, &models_dir.join("defs"), crate::recovery::Scan::Startup);
                 let recovery_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
-                store.ready.store(true, Ordering::Release);
                 // slow (replays decoded again): after the stats lock is let go; marker waits until this finishes too
                 let t_pers = std::time::Instant::now();
                 if !already_checked {
@@ -678,7 +678,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             lock: feedback_lock,
             app_version: beat_version,
         };
-        let (served, seven_file, cached, table_file, layout, vortex_http, viewed) = (
+        let (served, seven_file, cached, table_file, layout, vortex_http, viewed, startup_done) = (
             state.clone(),
             data.join("recent7.json"),
             relay.clone(),
@@ -686,6 +686,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             data.clone(),
             Arc::new(fetch::vortex_http()?),
             store.clone(),
+            recheck_done.clone(),
         );
         let long = move |path: &str, body: &str| -> Option<http::Job> {
             // the layout page's save: any JSON object, the window reads what it knows of it
@@ -724,10 +725,10 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 "/backup/import" => true,
                 // 录像回放 (实验): the body is the replay's path, or `id:` and the battle's id in the history
                 "/replay-view" => {
-                    let (cfg, body, relay, recent) = (viewing.clone(), body.to_string(), cached.clone(), viewed.clone());
+                    let (cfg, body, relay, recent, startup_done) = (viewing.clone(), body.to_string(), cached.clone(), viewed.clone(), startup_done.clone());
                     return Some(Box::new(move || {
                         let Some(id) = body.strip_prefix("id:") else { return import::view(cfg.get(), relay.as_deref(), Path::new(&body)) };
-                        let replay = cfg.get().map_or_else(|| id.to_owned(), |c| import::replay_of(c, &recent, recent.ready.load(Ordering::Acquire), id));
+                        let replay = cfg.get().map_or_else(|| id.to_owned(), |c| import::replay_of(c, &recent, startup_done.load(Ordering::Acquire), id));
                         import::view_by_id(cfg.get(), relay.as_deref(), &replay, id)
                     }));
                 }
@@ -1313,7 +1314,11 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
         }
     }
     let (p, n) = (&recent.progress, Ordering::Relaxed);
-    let sync = syncing.then(|| serde_json::json!({ "done": p.done.load(n), "total": p.total.load(n) }));
+    let sync = syncing.then(|| {
+        let (done, total) = (p.done.load(n), p.total.load(n));
+        let (done, total) = if total > 0 && done >= total { (0, 0) } else { (done, total) };
+        serde_json::json!({ "done": done, "total": total })
+    });
     let portrait = radar_core::recent::portrait::portrait(&rows);
     let accounts_json: Vec<serde_json::Value> = accounts
         .iter()
@@ -1704,6 +1709,22 @@ mod tests {
         let (done, total) = (got["sync"]["done"].as_u64().unwrap(), got["sync"]["total"].as_u64().unwrap());
         assert!(done <= total);
         assert_eq!((done, total), (3, 85));
+    }
+
+    #[test]
+    fn recent_reports_zero_progress_once_replay_loop_finishes_while_syncing() {
+        let data = std::env::temp_dir().join(format!("radar-recent-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Recent::open(Store::open(data.join("recent.jsonl")));
+        store.ready.store(true, Ordering::Release);
+        let _lock = store.store.lock().unwrap();
+        store.progress.done.store(180, Ordering::Relaxed);
+        store.progress.total.store(180, Ordering::Relaxed);
+        let got = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(ALL));
+        assert_eq!(got["syncing"], true);
+        assert_eq!((got["sync"]["done"].as_u64(), got["sync"]["total"].as_u64()), (Some(0), Some(0)));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

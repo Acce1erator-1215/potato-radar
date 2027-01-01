@@ -7402,7 +7402,6 @@ fn contribution_click_returns_to_scrolled_roster_and_rejects_late_selection() {
 
 #[test]
 fn contribution_estimate_is_bound_to_selection_and_review_revision() {
-    use radar_core::research::contribution::local::Estimate;
     let mut r = radar(1060.);
     let (tx, rx) = channel();
     r.news = rx;
@@ -7412,7 +7411,7 @@ fn contribution_estimate_is_bound_to_selection_and_review_revision() {
     let id = r.live.battle.as_ref().unwrap().id().unwrap();
     let mut review = r.live.review.as_ref().unwrap().clone();
     let cards = r.hits.borrow().iter().filter_map(|h| matches!(h.1, Hit::Contribution(Some(_))).then_some(h.1)).collect::<Vec<_>>();
-    let estimate = Estimate { raw: 800, board: 1200, personal: 500., team: 220., fixed: 80., limited: false, floor: false, fallback: false, without_spot: Some(700) };
+    let estimate = crate::view::tests::contribution_estimate();
     r.click(cards[0]);
     let first = r.view.estimate.generation;
     r.click(cards[1]);
@@ -7438,4 +7437,92 @@ fn contribution_estimate_is_bound_to_selection_and_review_revision() {
     assert_eq!(r.live.review.as_ref().unwrap().contribution, review.contribution);
     r.click(Hit::Tab(Tab::Roster));
     assert!(r.view.contribution.is_none());
+}
+
+#[test]
+fn display_font_sliders_drag_snap_and_reset() {
+    use crate::fonts::FontSlot;
+
+    let mut r = radar(1060.);
+    r.go(Tab::Settings);
+    r.click(Hit::Topic(Some(view::Topic::Display)));
+    r.frame();
+
+    // Pick UI font and numeric font via modal pickers.
+    assert!(!r.font_list.is_empty());
+    r.click(Hit::FontPick(FontSlot::Ui));
+    r.frame();
+    assert_eq!(r.view.font_pick, Some(FontSlot::Ui));
+    assert!(r.has_modal());
+    let picked_ui = r.font_list[0].family;
+    r.click(Hit::FontChoose(Some(0)));
+    assert_eq!(r.view.prefs.ui_font.as_str(), Some(picked_ui));
+    assert_eq!(r.saved.prefs.ui_font.as_str(), Some(picked_ui));
+    assert_eq!(r.view.prefs.num_font.as_str(), None);
+    assert!(r.key_down(0x1B, 0));
+    assert_eq!(r.view.font_pick, None);
+    r.frame();
+
+    r.click(Hit::FontPick(FontSlot::Num));
+    r.frame();
+    let num_idx = r.font_list.len().min(2) - 1;
+    let picked_num = r.font_list[num_idx].family;
+    r.click(Hit::FontChoose(Some(num_idx)));
+    assert_eq!(r.view.prefs.num_font.as_str(), Some(picked_num));
+    assert_eq!(r.saved.prefs.num_font.as_str(), Some(picked_num));
+    r.click(Hit::FontPickClose);
+    assert_eq!(r.view.font_pick, None);
+    r.frame();
+
+    // Drag UI weight and UI size sliders.
+    let ui_w_rect = r.hits.borrow().iter().find(|h| h.1 == Hit::UiFontWeight).unwrap().0;
+    let ui_s_rect = r.hits.borrow().iter().find(|h| h.1 == Hit::UiFontSize).unwrap().0;
+    let mid_uw = ui_w_rect.y + ui_w_rect.h / 2.0;
+    r.pointer(Pointer::Down, ui_w_rect.x + 8.0 + (ui_w_rect.w - 16.0) * (200.0 / 500.0), mid_uw);
+    r.pointer(Pointer::Up, ui_w_rect.x + 8.0 + (ui_w_rect.w - 16.0) * (200.0 / 500.0), mid_uw);
+    assert_eq!(r.view.prefs.ui_font_weight, 500);
+    assert_eq!(r.saved.prefs.ui_font_weight, 500);
+
+    let mid_us = ui_s_rect.y + ui_s_rect.h / 2.0;
+    let x_108 = ui_s_rect.x + 8.0 + (ui_s_rect.w - 16.0) * (23.0 / 40.0);
+    r.pointer(Pointer::Down, x_108, mid_us);
+    r.pointer(Pointer::Up, x_108, mid_us);
+    assert_eq!(r.view.prefs.ui_font_size, 108);
+    assert_eq!(r.saved.prefs.ui_font_size, 108);
+
+    // Drag numeric weight and numeric size sliders.
+    let w_rect = r.hits.borrow().iter().find(|h| h.1 == Hit::FontWeight).unwrap().0;
+    let s_rect = r.hits.borrow().iter().find(|h| h.1 == Hit::FontSize).unwrap().0;
+    let mid_w = w_rect.y + w_rect.h / 2.0;
+    r.pointer(Pointer::Down, w_rect.x + 8.0, mid_w);
+    assert_eq!(r.view.prefs.font_weight, 400);
+    r.pointer(Pointer::Move, w_rect.right() + 50.0, mid_w);
+    assert_eq!(r.view.prefs.font_weight, 800);
+    r.pointer(Pointer::Up, w_rect.right() + 50.0, mid_w);
+    assert_eq!(r.saved.prefs.font_weight, 800);
+
+    let mid_s = s_rect.y + s_rect.h / 2.0;
+    let x_113 = s_rect.x + 8.0 + (s_rect.w - 16.0) * (28.0 / 40.0);
+    r.pointer(Pointer::Down, x_113, mid_s);
+    r.pointer(Pointer::Up, x_113, mid_s);
+    assert_eq!(r.view.prefs.font_size, 113);
+    assert_eq!(r.saved.prefs.font_size, 113);
+
+    let x_537 = w_rect.x + 8.0 + (w_rect.w - 16.0) * (137.0 / 400.0);
+    r.pointer(Pointer::Down, x_537, mid_w);
+    r.pointer(Pointer::Up, x_537, mid_w);
+    assert_eq!(r.view.prefs.font_weight, 537);
+    assert_eq!(r.saved.prefs.font_weight, 537);
+
+    r.frame();
+    assert!(r.hits.borrow().iter().any(|h| h.1 == Hit::FontReset));
+    r.click(Hit::FontReset);
+    assert!(!r.view.prefs.fonts_customized());
+    assert!(!r.saved.prefs.fonts_customized());
+    assert_eq!(r.saved.prefs.ui_font.as_str(), None);
+    assert_eq!(r.saved.prefs.num_font.as_str(), None);
+    assert_eq!(r.saved.prefs.ui_font_weight, view::UI_FONT_WEIGHT_DEFAULT);
+    assert_eq!(r.saved.prefs.ui_font_size, view::FONT_SIZE_DEFAULT);
+    assert_eq!(r.saved.prefs.font_weight, view::FONT_WEIGHT_DEFAULT);
+    assert_eq!(r.saved.prefs.font_size, view::FONT_SIZE_DEFAULT);
 }

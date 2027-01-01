@@ -618,9 +618,12 @@ mod tests {
             return;
         }
         local::check_edges(&src);
+        local::check_parts(&src);
         let e = local::run(&src, 0).unwrap();
         assert!(e.board > e.raw && e.without_spot.is_some_and(|n| n < e.raw));
+        assert!(e.won && e.parts.unwrap().spotting > 0.);
         let other = local::run(&src, 12).unwrap();
+        assert!(!other.won);
         assert_eq!(other.board, other.raw);
         assert_eq!(other.without_spot, None);
         assert!(local::run(

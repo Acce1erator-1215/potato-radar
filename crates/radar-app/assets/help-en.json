@@ -32,7 +32,7 @@
   {
     "cat": "Stats & Roster",
     "q": "What does the roster show for hidden profiles?",
-    "a": "In Random Battles, players this PC has met before show \"~1,180\" at the center line: a PR estimated from the battles you met them in, not looked up. Players never met just say Hidden.\n\n- Open the row for the range and battle count, for example \"Est. PR 1,180 (700–1,550) · Met 3×\": 8 in 10 players fall inside the brackets. The fewer the meetings, the wider the range, so take it lightly.\n- Estimates count in the team average, the opening win odds and the live win odds, where they matter less as the battle goes on.\n- Colors follow the same bands as everyone else's: \"~1,180\" and the name go by the estimated PR, the name of a player never met by his WR contribution. That figure carries ≈ and is worked out for an average hidden player, so it is usually yellow or untinted.\n- They get no tags, are never named as the enemy's best or your weakest, and damage colors go by the ship's average.\n- If your own profile is hidden and Personal Adj. is on, yours is estimated from your own battles.\n- Older battles opened from History still say Hidden."
+    "a": "In Random Battles, players this PC has met before show \"~1,180\" at the center line: a PR estimated from the battles you met them in, not looked up. Players never met just say Hidden.\n\n- Open the row for the range and battle count, for example \"Est. PR 1,180 (700–1,550) · Met 3×\": 8 in 10 players fall inside the brackets. The fewer the meetings, the wider the range, so take it lightly.\n- Estimates count in the team average, the opening win odds and the live win odds, where they matter less as the battle goes on.\n- Colors follow the same bands as everyone else's: \"~1,180\" and the name go by the estimated PR, the name of a player never met by his WR contribution. That figure is worked out for an average hidden player, so it is usually yellow or untinted.\n- They get no tags, are never named as the enemy's best or your weakest, and damage colors go by the ship's average.\n- If your own profile is hidden and Personal Adj. is on, yours is estimated from your own battles.\n- Older battles opened from History still say Hidden."
   },
   {
     "cat": "Stats & Roster",
@@ -165,7 +165,7 @@
   {
     "cat": "Features & Setup",
     "q": "How can I make roster text larger on a second monitor?",
-    "a": "Select 110%, 150% or 200% under Settings → UI Scale. The available sizes are 80%, 90%, 100%, 110%, 150% and 200%. This scales the main window, Mini and their text together. There is no separate roster font size setting."
+    "a": "Drag UI size and Numeric size (85%–125% each) under Settings → All settings → Display. You can also change the font and weight of each, with a live preview. To scale the entire window, Mini and text together, use UI Scale (80%, 90%, 100%, 110%, 150% or 200%)."
   },
   {
     "cat": "Features & Setup",

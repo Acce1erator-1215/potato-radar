@@ -356,6 +356,7 @@ struct SceneKey {
     nav_menu: bool,
     tag_drag: Option<(usize, u32)>,
     ui_scale: u32,
+    font_pick: Option<crate::fonts::FontSlot>,
     capturing_hotkey: Option<usize>,
     hotkeys: [Option<HotkeyBind>; 2],
     hotkey_conflict: [bool; 2],
@@ -514,6 +515,8 @@ pub struct Radar {
     /// Why the playback of a battle did not open: its id, and the words.
     battle_replay_err: Option<(String, String)>,
     scrubbing: bool,
+    /// Font weight / size slider currently being dragged in 设置 → 显示.
+    font_drag: Option<Hit>,
     /// The newer release found, and the lines to fetch it from.
     release: Option<(Vec<usize>, Release)>,
     /// Its window is still owed: it opens once no battle is on.
@@ -649,6 +652,8 @@ pub struct Radar {
     feedback_edit_seq: Option<u64>,
     replies: Vec<AuthorReplyView>,
     replies_read_floor: std::collections::HashMap<String, u32>,
+    font_list: Vec<crate::fonts::FontEntry>,
+    font_list_lang: Option<Lang>,
     replies_receipt_at: Option<std::time::Instant>,
     marks: Marks,
     pending: Option<Go>,
@@ -837,6 +842,7 @@ impl Radar {
             nav_menu: v.nav_menu,
             tag_drag: v.tag_drag.map(|(i, dy)| (i, dy.to_bits())),
             ui_scale: v.ui_scale.to_bits(),
+            font_pick: v.font_pick,
             capturing_hotkey: v.capturing_hotkey,
             hotkeys: v.hotkeys,
             hotkey_conflict: v.hotkey_conflict,
@@ -1116,6 +1122,7 @@ impl Radar {
             replay_return: None,
             battle_replay_err: None,
             scrubbing: false,
+            font_drag: None,
             release: None,
             owed: false,
             hinted: None,
@@ -1221,6 +1228,8 @@ impl Radar {
             feedback_edit_seq: None,
             replies: Vec::new(),
             replies_read_floor: std::collections::HashMap::new(),
+            font_list: Vec::new(),
+            font_list_lang: None,
             replies_receipt_at: None,
             marks: Marks::default(),
             explained: None,
@@ -1717,6 +1726,7 @@ impl Radar {
         self.layout_pending = None;
         self.reset_bar_hint();
         self.view.nav_menu = false;
+        self.view.font_pick = None;
         self.set_capturing_hotkey(None);
         self.dismiss_note_input();
         self.dismiss_feedback_input();
@@ -1935,6 +1945,33 @@ impl Radar {
         if let (Some(r), Some(end)) = (area, self.playback.as_ref().map(|p| p.end)) {
             self.seek(f64::from((x - r.x - 8.0) / (r.w - 16.0).max(1.0)) * end);
         }
+    }
+
+    /// Updates UI or numeric font weight/size live and steplessly from the slider hit rect (no disk write until pointer up).
+    fn drag_font(&mut self, hit: Hit, x: f32) {
+        let area = self.hits.borrow().iter().find(|h| h.1 == hit).map(|h| h.0);
+        let Some(r) = area else { return };
+        let t = ((x - r.x - 8.0) / (r.w - 16.0).max(1.0)).clamp(0.0, 1.0);
+        match hit {
+            Hit::UiFontWeight => {
+                let w = view::UI_FONT_WEIGHT_MIN + (t * f32::from(view::UI_FONT_WEIGHT_MAX - view::UI_FONT_WEIGHT_MIN)).round() as u16;
+                self.view.prefs.ui_font_weight = view::clamp_ui_font_weight(w);
+            }
+            Hit::UiFontSize => {
+                let pct = view::FONT_SIZE_MIN + (t * f32::from(view::FONT_SIZE_MAX - view::FONT_SIZE_MIN)).round() as u8;
+                self.view.prefs.ui_font_size = view::clamp_font_size(pct);
+            }
+            Hit::FontWeight => {
+                let w = view::FONT_WEIGHT_MIN + (t * f32::from(view::FONT_WEIGHT_MAX - view::FONT_WEIGHT_MIN)).round() as u16;
+                self.view.prefs.font_weight = view::clamp_font_weight(w);
+            }
+            Hit::FontSize => {
+                let pct = view::FONT_SIZE_MIN + (t * f32::from(view::FONT_SIZE_MAX - view::FONT_SIZE_MIN)).round() as u8;
+                self.view.prefs.font_size = view::clamp_font_size(pct);
+            }
+            _ => return,
+        }
+        self.sync_mini();
     }
 
     /// Asks for `/history/{id}/{what}` once; `news` says what it is when it comes.
@@ -2443,6 +2480,9 @@ impl Radar {
             Hit::Tab(tab) => self.switch_tab(tab),
             Hit::Topic(topic) => {
                 (self.view.topic, self.view.pane) = (topic, Scroll::default());
+                if topic == Some(view::Topic::Display) {
+                    self.ensure_font_list();
+                }
                 self.reset_bar_hint();
             }
             Hit::Player(enemy, row) => {
@@ -2609,6 +2649,9 @@ impl Radar {
                 self.view.prefs.lang = which;
                 crate::lang::set(which);
                 self.want_font();
+                if self.view.topic == Some(view::Topic::Display) || self.view.font_pick.is_some() {
+                    self.ensure_font_list();
+                }
                 self.bump_scene();
                 self.save();
             }
@@ -3047,6 +3090,43 @@ impl Radar {
             }
             // dragged (`pointer`)
             Hit::TagRow(_) => {}
+            Hit::FontPick(slot) => {
+                self.ensure_font_list();
+                self.view.font_pick = Some(slot);
+                self.view.log = Scroll::default();
+                if let Some(fam) = self.view.prefs.font_family(slot)
+                    && let Some(pos) = self.font_list.iter().position(|e| e.family == fam)
+                {
+                    let total = (1 + self.font_list.len()) as f32 * 38.0;
+                    let view_h = ((self.view.size.1 - 48.0).clamp(280.0, 540.0) - 116.0).max(60.0);
+                    self.view.log.fit(view_h, total);
+                    self.view.log.jump(((pos + 1) as f32 * 38.0 - view_h / 2.0).max(0.0));
+                }
+            }
+            Hit::FontChoose(which) => {
+                if let Some(slot) = self.view.font_pick {
+                    let family = which.and_then(|i| self.font_list.get(i)).map(|e| e.family);
+                    self.view.prefs.set_font_family(slot, family);
+                    self.reset_bar_hint();
+                    self.sync_mini();
+                    self.save();
+                }
+            }
+            Hit::FontPickClose => {
+                self.view.font_pick = None;
+            }
+            Hit::FontReset => {
+                self.view.prefs.ui_font = crate::fonts::FontFamily(None);
+                self.view.prefs.ui_font_weight = view::UI_FONT_WEIGHT_DEFAULT;
+                self.view.prefs.ui_font_size = view::FONT_SIZE_DEFAULT;
+                self.view.prefs.num_font = crate::fonts::FontFamily(None);
+                self.view.prefs.font_weight = view::FONT_WEIGHT_DEFAULT;
+                self.view.prefs.font_size = view::FONT_SIZE_DEFAULT;
+                self.reset_bar_hint();
+                self.sync_mini();
+                self.save();
+            }
+            Hit::UiFontWeight | Hit::UiFontSize | Hit::FontWeight | Hit::FontSize => {}
             Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar | Hit::LogBar | Hit::SideBar => {}
         }
     }
@@ -3674,7 +3754,16 @@ impl Radar {
     fn has_modal(&self) -> bool {
         let update_modal = self.release.is_some()
             && matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
-        update_modal || self.view.news.is_some() || self.view.told || self.view.purged || self.view.share_ask || self.view.mod_ask.is_some() || self.view.foot.is_some() || self.view.replies_open
+        update_modal || self.view.news.is_some() || self.view.told || self.view.purged || self.view.share_ask || self.view.mod_ask.is_some() || self.view.foot.is_some() || self.view.replies_open || self.view.font_pick.is_some()
+    }
+
+    fn ensure_font_list(&mut self) {
+        let lang = self.view.prefs.lang;
+        if self.font_list_lang != Some(lang) {
+            self.font_list = crate::fonts::system_fonts(lang);
+            self.font_list_lang = Some(lang);
+            self.bump_scene();
+        }
     }
 
     /// True when another modal drawn after `help::replies_window` in `view::page` sits above it.
@@ -3688,6 +3777,7 @@ impl Radar {
             || self.view.purged
             || self.view.share_ask
             || self.view.mod_ask.is_some()
+            || self.view.font_pick.is_some()
     }
 
     /// The old day has faded: the new one comes in, its numbers counting from the old ones.
@@ -3724,7 +3814,7 @@ impl Radar {
             Some(o) => o.0 == *id,
             None => self.ended_id().as_ref() == Some(id),
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, font_list: &self.font_list, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
     }
 
     fn cycle_account(&mut self) {
@@ -4678,8 +4768,17 @@ impl App for Radar {
                 if self.scrubbing {
                     self.scrub(x);
                 }
+                if matches!(hit, Some(Hit::UiFontWeight | Hit::UiFontSize | Hit::FontWeight | Hit::FontSize)) {
+                    self.font_drag = hit;
+                    self.drag_font(hit.unwrap(), x);
+                }
             }
             Pointer::Move if self.scrubbing => self.scrub(x),
+            Pointer::Move if self.font_drag.is_some() => {
+                if let Some(h) = self.font_drag {
+                    self.drag_font(h, x);
+                }
+            }
             Pointer::Move => {
                 self.drag_tag(y);
                 if let Some(held) = self.held
@@ -4695,6 +4794,10 @@ impl App for Radar {
             }
             Pointer::Up => {
                 (self.held, self.scrubbing) = (None, false);
+                if self.font_drag.take().is_some() {
+                    self.reset_bar_hint();
+                    self.save();
+                }
                 self.motion.get_mut().release(now);
                 self.motion.get_mut().slack(now);
                 self.drop_dragged(y);
@@ -4803,10 +4906,18 @@ impl App for Radar {
         if let (_, Some((i, _))) = (self.tag_drag.take(), self.view.tag_drag.take()) {
             self.motion.get_mut().drop_row(i, i, now);
         }
+        if self.font_drag.take().is_some() {
+            self.reset_bar_hint();
+            self.save();
+        }
         self.set_capturing_hotkey(None);
     }
 
     fn key_down(&mut self, vk: u32, modifiers: u32) -> bool {
+        if vk == 0x1B && self.view.font_pick.is_some() {
+            self.view.font_pick = None;
+            return true;
+        }
         if vk == 0x1B && self.view.replies_open {
             if self.replies_covered() {
                 return false;

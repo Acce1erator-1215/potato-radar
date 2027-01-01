@@ -9,6 +9,7 @@ mod battle;
 mod changelog;
 mod deficit;
 mod flags;
+mod fonts;
 mod joint;
 mod lang;
 mod misans;

@@ -28,6 +28,12 @@ pub(super) struct Pen<'a> {
     /// A hairline: whole pixels, at most 1 DIP.
     pub(super) hair: f32,
     pub(super) scale: f32,
+    ui_font: Option<&'static str>,
+    ui_weight_delta: i16,
+    ui_scale: f32,
+    num_font: Option<&'static str>,
+    font_weight_delta: i16,
+    font_scale: f32,
     pub(super) zh: bool,
     pub(super) maps: Maps,
     pub(super) turn: f32,
@@ -90,6 +96,12 @@ impl<'a> Pen<'a> {
             pane: (left, v.size.0 - 26.0),
             hair: if scale >= 1.0 { scale.floor() / scale } else { 1.0 },
             scale,
+            ui_font: v.prefs.ui_font.as_str(),
+            ui_weight_delta: clamp_ui_font_weight(v.prefs.ui_font_weight) as i16 - UI_FONT_WEIGHT_DEFAULT as i16,
+            ui_scale: f32::from(clamp_font_size(v.prefs.ui_font_size)) / 100.0,
+            num_font: v.prefs.num_font.as_str(),
+            font_weight_delta: clamp_font_weight(v.prefs.font_weight) as i16 - FONT_WEIGHT_DEFAULT as i16,
+            font_scale: f32::from(clamp_font_size(v.prefs.font_size)) / 100.0,
             zh: v.prefs.zh,
             maps: v.prefs.maps,
             turn: v.turn,
@@ -313,36 +325,151 @@ impl<'a> Pen<'a> {
     pub(super) fn width(&self, text: &str, ink: Ink) -> f32 {
         self.wide(&t(text), ink)
     }
+    fn num_customized(&self) -> bool {
+        self.num_font.is_some() || self.font_weight_delta != 0 || (self.font_scale - 1.0).abs() >= 1e-4
+    }
+    /// Applies the user's UI font size percentage to regular UI text; hero figures (>= 24) stay fixed.
+    pub(super) fn tune_ui_size(&self, size: f32) -> f32 {
+        if size >= 24.0 || (self.ui_scale - 1.0).abs() < 1e-4 {
+            size
+        } else {
+            (size * self.ui_scale).clamp(8.0, 23.5)
+        }
+    }
+    /// Applies the user's numeric font size percentage; hero figures (>= 24) stay fixed.
+    pub(super) fn tune_size(&self, size: f32) -> f32 {
+        if size >= 24.0 || (self.font_scale - 1.0).abs() < 1e-4 {
+            size
+        } else {
+            (size * self.font_scale).clamp(8.0, 23.5)
+        }
+    }
+    /// Applies the user's UI weight offset.
+    pub(super) fn ui_weight(&self, weight: u16) -> u16 {
+        if self.ui_weight_delta == 0 {
+            weight
+        } else {
+            (i32::from(weight) + i32::from(self.ui_weight_delta)).clamp(100, 900) as u16
+        }
+    }
+    /// Applies the user's stepless numeric weight offset.
+    pub(super) fn num_weight(&self, weight: u16) -> u16 {
+        if self.font_weight_delta == 0 {
+            weight
+        } else {
+            (i32::from(weight) + i32::from(self.font_weight_delta)).clamp(300, 900) as u16
+        }
+    }
+    fn resolve_ui(&self, size: f32, weight: u16) -> (Font, f32, u16) {
+        let size = self.tune_ui_size(size);
+        let weight = self.ui_weight(weight);
+        let font = if let Some(family) = self.ui_font {
+            Font::Custom(FontSpec { family, max_weight: 900, fallback: Some(default_cjk()) })
+        } else if self.ui_weight_delta > 0 {
+            let family = if size < 24.0 { "Barlow" } else { "Barlow Big" };
+            Font::Custom(FontSpec { family, max_weight: 900, fallback: Some(default_cjk()) })
+        } else {
+            Font::of(size)
+        };
+        (font, size, weight)
+    }
+    fn resolve_num(&self, size: f32, weight: u16, explicit: bool) -> (Font, f32, u16) {
+        let size = self.tune_size(size);
+        let weight = self.num_weight(weight);
+        let font = if let Some(family) = self.num_font {
+            let fallback = self.ui_font.unwrap_or_else(default_cjk);
+            Font::Custom(FontSpec { family, max_weight: 900, fallback: Some(fallback) })
+        } else if explicit || (self.font_weight_delta != 0 && size < 24.0) {
+            Font::Num
+        } else {
+            Font::of(size)
+        };
+        (font, size, weight)
+    }
+    fn resolve_text(&self, text: &str, size: f32, weight: u16) -> (Font, f32, u16) {
+        if self.num_customized() && crate::fonts::is_numeric(text) {
+            self.resolve_num(size, weight, false)
+        } else {
+            self.resolve_ui(size, weight)
+        }
+    }
     pub(super) fn wide(&self, text: &str, (size, weight, _): Ink) -> f32 {
-        self.measure.width(text, Style::face(Font::of(size)), size, weight)
+        let (font, size, weight) = self.resolve_text(text, size, weight);
+        self.measure.width(text, Style::face(font), size, weight)
+    }
+    pub(super) fn num_wide(&self, text: &str, (size, weight, _): Ink) -> f32 {
+        let (font, size, weight) = self.resolve_num(size, weight, true);
+        self.measure.width(text, Style::face(font), size, weight)
     }
     /// `y` is the baseline. The kit puts it 0.3806 em below the middle of the line.
     pub(super) fn text(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink) {
         self.put(&t(text), x, y, align, ink);
     }
     pub(super) fn put(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink) {
-        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font: Font::of(size), size, weight, line_height: 0.0, color });
+        let (font, size, weight) = self.resolve_text(text, size, weight);
+        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font, size, weight, line_height: 0.0, color });
         self.next();
+    }
+    /// Draws `text` with an explicit `Font` and unscaled size/weight (used by the font picker's live previews).
+    pub(super) fn put_font(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink, font: Font) {
+        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font, size, weight, line_height: 0.0, color });
+        self.next();
+    }
+    /// Truncates `text` with an explicit `Font` and unscaled size/weight to fit within `room`.
+    pub(super) fn cut_font(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink, font: Font) -> f32 {
+        let cut = ellipsis(self.measure, text, room, Style::face(font), ink.0, ink.1);
+        self.put_font(&cut, x, y, align, ink, font);
+        self.measure.width(&cut, Style::face(font), ink.0, ink.1)
+    }
+    /// Roster digit draw using the numeric font setting and stepless user weight offset.
+    pub(super) fn num_put(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink) {
+        let (font, size, weight) = self.resolve_num(size, weight, true);
+        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font, size, weight, line_height: 0.0, color });
+        self.next();
+    }
+    pub(super) fn num_ell(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
+        let (font, s, w) = self.resolve_num(ink.0, ink.1, true);
+        let cut = ellipsis(self.measure, text, room, Style::face(font), s, w);
+        self.num_put(&cut, x, y, align, ink);
+        self.num_wide(&cut, ink)
     }
     /// A figure; the ≈ of one that is not exact small before it in `mark`, so that the digits are read alone (user,
     /// 2026-12-30: "+统一改成≈", "并且小点不占用视觉"). A left-aligned figure stands where it would without, its ≈ outside `x`.
     pub(super) fn figure(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink, mark: Color) {
         let Some(digits) = text.strip_prefix('≈') else { return self.text(text, x, y, align, ink) };
-        let size = ink.0;
-        let small = (size * 0.55).max(9.0);
-        let (wide, w) = (self.wide(digits, ink), self.wide("≈", (small, 500, mark)) + 1.0);
+        let (font, size, _) = self.resolve_text(digits, ink.0, ink.1);
+        let msize = (size * 0.55).max(9.0);
+        let mweight = if self.num_customized() && crate::fonts::is_numeric(digits) { self.num_weight(500) } else { self.ui_weight(500) };
+        let (wide, w) = (self.wide(digits, ink), self.measure.width("≈", Style::face(font), msize, mweight) + 1.0);
         let (at, left) = match align {
             Align::Left => (x, x),
             Align::Center => (x + w / 2.0, x + (w - wide) / 2.0),
             Align::Right => (x, x - wide),
         };
         // level with the middle of the digits; one with them for `next`, as it comes and goes
-        self.item(Kind::Text { text: "≈".into(), x: left - w, y: y - 0.33 * (size - small) - 0.3806 * small, align: Align::Left, font: Font::Ui, size: small, weight: 500, line_height: 0.0, color: mark });
+        self.item(Kind::Text { text: "≈".into(), x: left - w, y: y - 0.33 * (size - msize) - 0.3806 * msize, align: Align::Left, font, size: msize, weight: mweight, line_height: 0.0, color: mark });
         self.put(digits, at, y, align, ink);
+    }
+    /// Roster-number equivalent of `figure`: uses the numeric font setting and stepless digit weight for both `≈` and digits.
+    pub(super) fn num_figure(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink, mark: Color) {
+        let Some(digits) = text.strip_prefix('≈') else { return self.num_put(text, x, y, align, ink) };
+        let (font, size, _) = self.resolve_num(ink.0, ink.1, true);
+        let msize = (size * 0.55).max(9.0);
+        let mweight = self.num_weight(500);
+        let (wide, w) = (self.num_wide(digits, ink), self.measure.width("≈", Style::face(font), msize, mweight) + 1.0);
+        let (at, left) = match align {
+            Align::Left => (x, x),
+            Align::Center => (x + w / 2.0, x + (w - wide) / 2.0),
+            Align::Right => (x, x - wide),
+        };
+        self.item(Kind::Text { text: "≈".into(), x: left - w, y: y - 0.33 * (size - msize) - 0.3806 * msize, align: Align::Left, font, size: msize, weight: mweight, line_height: 0.0, color: mark });
+        self.num_put(digits, at, y, align, ink);
     }
     /// The same, with letter spacing or a line.
     pub(super) fn styled(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink, style: TextStyle) {
-        self.item(Kind::Styled { text: t(text).into(), x, y: y - 0.3806 * size, align, font: Font::of(size), size, weight, line_height: 0.0, color, style });
+        let worded = t(text);
+        let (font, size, weight) = self.resolve_text(&worded, size, weight);
+        self.item(Kind::Styled { text: worded.into(), x, y: y - 0.3806 * size, align, font, size, weight, line_height: 0.0, color, style });
         self.next();
     }
     pub(super) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
@@ -364,9 +491,14 @@ impl<'a> Pen<'a> {
     pub(super) fn ell(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
         self.cut(&t(text), x, y, room, align, ink)
     }
+    /// Cuts `text` (already worded) with "…" to fit `room` using the resolved font/size/weight.
+    pub(super) fn ellipsis_raw<'t>(&self, text: &'t str, room: f32, ink: Ink) -> std::borrow::Cow<'t, str> {
+        let (font, s, w) = self.resolve_text(text, ink.0, ink.1);
+        ellipsis(self.measure, text, room, Style::face(font), s, w)
+    }
     /// The same of a text already worded.
     pub(super) fn cut(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
-        let cut = ellipsis(self.measure, text, room, Style::face(Font::of(ink.0)), ink.0, ink.1);
+        let cut = self.ellipsis_raw(text, room, ink);
         self.put(&cut, x, y, align, ink);
         self.wide(&cut, ink)
     }

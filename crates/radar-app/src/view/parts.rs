@@ -216,7 +216,7 @@ pub(super) fn account_switch(pen: &mut Pen, v: &View, label: &str, x: f32, c: f3
     let on = v.hover == Some(Hit::Account);
     let ink = (TEXT, 400, if on { INK } else { MUTE });
     let room = room - pen.wide(" ▸", ink);
-    let text = format!("{} ▸", ellipsis(pen.measure, label, room, Style::face(Font::Ui), ink.0, ink.1));
+    let text = format!("{} ▸", pen.ellipsis_raw(label, room, ink));
     let w = pen.wide(&text, ink);
     let r = Rect::new(x, c - LH / 2.0, w, LH);
     pen.put(&text, x, r.y + base(LH, TEXT), Align::Left, ink);

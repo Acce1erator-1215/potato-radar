@@ -2,7 +2,7 @@
 use super::parts::{HEADS, MARK, SAY};
 use super::*;
 use crate::lang::{fmt, t};
-use radar_core::research::contribution::panel::{Panel, Row};
+use radar_core::research::contribution::{local::Estimate, panel::{Panel, Row}};
 
 /// A choice of whose page it is, and a line of a table.
 const BUTTON: f32 = 32.0;
@@ -20,7 +20,7 @@ pub struct Calculation {
     pub generation: u64,
     pub waiting: bool,
     pub failed: bool,
-    pub value: Option<radar_core::research::contribution::local::Estimate>,
+    pub value: Option<Estimate>,
 }
 
 fn verified<'a>(b: &Battle, r: &'a crate::review::Review) -> Option<(&'a Panel, u64)> {
@@ -209,15 +209,114 @@ pub(super) fn paragraph(pen: &mut Pen, text: &str, x: f32, y: f32, w: f32, ink: 
 }
 
 /// Names over values, `per` to a line, across the inside of a card from `y`. Returns the bottom.
-fn figures(pen: &mut Pen, named: &[(&str, Option<u64>)], per: usize, y: f32) -> f32 {
+fn figures(pen: &mut Pen, named: &[(&str, Option<u64>, Option<f64>)], per: usize, y: f32) -> f32 {
     let (left, right) = pen.edges();
     let w = (right - left) / per as f32;
-    for (i, &(name, value)) in named.iter().enumerate() {
-        let (x, y) = (left + (i % per) as f32 * w, y + (i / per) as f32 * (LH_NOTE + LH + S2));
+    let has_xp = named.iter().any(|(_, _, xp)| xp.is_some());
+    let height = LH_NOTE + LH + if has_xp { LH_NOTE } else { 0.0 };
+    for (i, &(name, value, xp)) in named.iter().enumerate() {
+        let (x, y) = (left + (i % per) as f32 * w, y + (i / per) as f32 * (height + S2));
         cell(pen, &t(name), x, y + base(LH_NOTE, NOTE), w - S1, Align::Left, (NOTE, 400, MUTE));
         cell(pen, &number(value), x, y + LH_NOTE + base(LH, TITLE), w - S1, Align::Left, (TITLE, 600, INK));
+        if let (Some(_), Some(points)) = (value, xp) {
+            let label = if points == 0. { t("0 经验").into_owned() } else { fmt("约 {} 经验", &[&format!("{points:.1}")]) };
+            let color = if points > 0.0 { US } else { MUTE };
+            cell(pen, &label, x, y + LH_NOTE + LH + base(LH_NOTE, NOTE), w - S1, Align::Left, (NOTE, 500, color));
+            let hint = match name {
+                "直接伤害" => "直伤按打掉每艘目标的满血比例和双方等级差估算，再逐舰相加。下方可查每艘的直伤经验。",
+                "侦察伤害" => "侦察按目标血量、等级差和多人的侦察份额估算。这里只列个人项，团队部分另算。",
+                "占领点数" | "防守点数" => "占领和防守分开计算，权重随战斗规则变化。占领超过 60 点后，每点收益降低。",
+                "潜在伤害" => "潜在伤害按本舰等级和舰种折算。实际承受的伤害不另加经验。",
+                _ => "按目标等级与本舰的等级差折算。这里只列上限和胜负加成前的个人项。",
+            };
+            pen.say(Rect::new(x, y, w, height), "contribution", Words::Text(hint.into()), false, 0.0);
+        }
     }
-    y + named.len().div_ceil(per) as f32 * (LH_NOTE + LH + S2) - S2
+    y + named.len().div_ceil(per) as f32 * (height + S2) - S2
+}
+
+/// Don't display a rounded decimal that puts either result on the wrong
+/// side of a half-point. Keep the rounded integers from the library.
+fn before_rounding(e: &Estimate) -> String {
+    let factor = if e.won { 1.5 } else { 1.0 };
+    for digits in 2..=6 {
+        let text = format!("{:.digits$}", e.unrounded);
+        if let Ok(v) = text.parse::<f64>()
+            && (v - f64::from(e.raw)).abs() < 0.5
+            && (v * factor - f64::from(e.board)).abs() < 0.5
+        {
+            return text;
+        }
+    }
+    e.unrounded.to_string()
+}
+
+/// Show the library's two separately rounded results. The victory bonus is
+/// applied to the floating point estimate, never to the rounded base XP.
+fn calculation(pen: &mut Pen, row: &Row, e: &Estimate, mut y: f32) -> f32 {
+    let (x, end) = pen.edges();
+    let w = end - x;
+    let note = (TEXT, 400, SAY);
+    if let Some(p) = &e.parts {
+        let extra = [
+            ("防空伤害", p.aa_damage), ("拾取增益", p.pickups),
+            ("发现鱼雷", p.torpedoes), ("发现机群", p.squadrons),
+        ].into_iter().filter(|(_, value)| *value > 0.0)
+            .map(|(name, value)| format!("{} {value:.1}", t(name))).collect::<Vec<_>>();
+        if !extra.is_empty() {
+            y = paragraph(pen, &fmt("个人项另含 {}。", &[&extra.join(" · ")]), x, y, w, note);
+        }
+    } else {
+        y = paragraph(pen, &t("个人分项未通过核对，只显示合计。"), x, y, w, note);
+    }
+    let base = before_rounding(e);
+    let [personal, team, fixed] = [e.personal, e.team, e.fixed].map(|value| format!("{value:.2}"));
+    let fixed = if e.fixed < 0.0 { format!("({fixed})") } else { fixed };
+    let total = if e.limited || e.floor { format!("{:.2}", e.regular) } else { base.clone() };
+    let line = fmt("个人 {} + 团队 {} + 基础 {} ≈ {}", &[&personal, &team, &fixed, &total]);
+    let start = y;
+    y = paragraph(pen, &line, x, y, w, (BODY, 600, INK));
+    pen.say(Rect::new(x, start, w, y - start), "contribution", Words::Text(
+        "个人项合计上方各项经验，团队项按全队表现和本舰等级估算。各项已含舰船系数，显示时取近似值。".into()
+    ), false, 0.0);
+    if e.limited || e.floor {
+        let rule = if e.floor { "常规值和上限 {} 取较低值，低于零按 0 计算。" } else { "常规值超过上限，按 {} 计算。" };
+        let limit = if e.floor { format!("{:.2}", e.limit) } else { base.clone() };
+        y = paragraph(pen, &fmt(rule, &[&limit]), x, y, w, note);
+    }
+    let lines = [
+        ("估算裸经验", "", e.raw, row.raw),
+        if e.won { ("胜方计分板", " × 1.5", e.board, row.xp) } else { ("负方计分板", " × 1", e.board, row.xp) },
+    ].map(|(title, factor, amount, actual)| {
+        let expr = format!("{base}{factor} → {}", number(Some(amount.into())));
+        let delta = actual.map(|real| match u64::from(amount).cmp(&real) {
+            std::cmp::Ordering::Equal => t("与实得相同").into_owned(),
+            order => {
+                let template = if order.is_gt() { "比实得多 {}" } else { "比实得少 {}" };
+                fmt(template, &[&number(Some(u64::from(amount).abs_diff(real)))])
+            }
+        }).unwrap_or_default();
+        [t(title).into_owned(), expr, delta]
+    });
+    let [label_w, math_w, diff_w] = [0, 1, 2].map(|k| pen.wide(&lines[0][k], note).max(pen.wide(&lines[1][k], note)));
+    for [title, expr, delta] in lines {
+        if label_w + math_w + diff_w + S4 * 2.0 <= w {
+            let line = y + super::base(LH, TEXT);
+            pen.put(&title, x, line, Align::Left, note);
+            pen.put(&expr, x + label_w + S4, line, Align::Left, (TEXT, 400, INK));
+            pen.put(&delta, end, line, Align::Right, (TEXT, 400, MUTE));
+            y += LH;
+        } else {
+            y = paragraph(pen, &format!("{title}   {expr}    {delta}"), x, y, w, note);
+        }
+    }
+    if let Some(n) = e.without_spot {
+        y = paragraph(pen, &fmt("若去掉这人的侦察伤害，裸经验估算为 {}。", &[&number(Some(n.into()))]), x, y, w, note);
+    }
+    if e.fallback {
+        y = paragraph(pen, &t("没有这条船的专属参数，按同级船估算。"), x, y, w, note);
+    }
+    y
 }
 
 pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Option<f32> {
@@ -267,105 +366,32 @@ pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Op
     y += BUTTON + S3;
     pen.grow(card, y - top);
 
-    let top = pen.heading(y, "1 · 贡献总结", "");
+    let parts = v.estimate.value.as_ref().and_then(|e| e.parts.as_ref());
+    let note = "个人经验估算 · 上限前";
+    let show_note = parts.is_some() && pen.width("1 · 贡献总结", (HEAD, 600, INK)) + S3 + pen.width(note, (TEXT, 400, MUTE)) <= w;
+    let top = pen.heading(y, "1 · 贡献总结", if show_note { note } else { "" });
     let card = pen.card(top);
     y = paragraph(pen, &summary(b, panel, row, pen.zh), x, top + S3, w, (BODY, 400, INK)) + S3;
     let stats = [
-        ("直接伤害", row.damage),
-        ("侦察伤害", row.spot),
-        ("击沉", row.kills),
-        ("首次发现", row.detected),
-        ("占领点数", row.captured),
-        ("防守点数", row.defended),
-        ("击落飞机", row.planes),
-        ("潜在伤害", row.potential),
+        ("直接伤害", row.damage, parts.map(|p| p.damage)),
+        ("侦察伤害", row.spot, parts.map(|p| p.spotting)),
+        ("击沉", row.kills, parts.map(|p| p.kills)),
+        ("首次发现", row.detected, parts.map(|p| p.detected)),
+        ("占领点数", row.captured, parts.map(|p| p.captured)),
+        ("防守点数", row.defended, parts.map(|p| p.defended)),
+        ("击落飞机", row.planes, parts.map(|p| p.shot_down)),
+        ("潜在伤害", row.potential, parts.map(|p| p.potential)),
     ];
     y = figures(pen, &stats, if w >= 460.0 { 4 } else { 2 }, y) + S3;
     pen.grow(card, y - top);
 
-    let top = pen.heading(y, "2 · 逐舰明细", "");
-    let card = pen.card(top);
-    y = top + S2;
-    let foe = |account| panel.rows.iter().any(|r| r.account == account && r.ally != row.ally);
-    let targets = row.targets.as_ref().filter(|items| items.len() <= 12 && items.iter().all(|e| foe(e.account)));
-    let quiet = (BODY, 400, MUTE);
-    match targets {
-        None => y = paragraph(pen, &t("逐舰明细缺失或未通过核对"), x, y + S1, w, quiet) + S1,
-        Some(items) if items.is_empty() => y = paragraph(pen, &t("没有对敌伤害、侦察或击沉记录"), x, y + S1, w, quiet) + S1,
-        Some(items) => {
-            let table = w >= 460.0;
-            let share_w = 80.0;
-            let num = (w * 0.185).clamp(65.0, 100.0);
-            let ends = [end - share_w - num, end - share_w, end];
-            let first = w - share_w - 2.0 * num - S2;
-            if table {
-                let line = y + base(TABLE_ROW, TEXT);
-                cell(pen, &t("目标舰"), x, line, first, Align::Left, HEADS);
-                for (at, room, head) in [(ends[0], num, "直接伤害"), (ends[1], num, "侦察伤害"), (ends[2], share_w, "占满血")] {
-                    cell(pen, &t(head), at, line, room, Align::Right, HEADS);
-                }
-                y += TABLE_ROW;
-            }
-            for (i, e) in items.iter().enumerate() {
-                let mut label = name(b, e.account, pen.zh);
-                if e.killed {
-                    label = format!("{} · {label}", t("击沉"));
-                }
-                let values = [number(Some(e.damage)), number(e.spot), pct(share(panel, e), 1)];
-                let hit = Hit::Contribution(Some(pick(e.account)));
-                let rect = Rect::new(left, y, right - left, if table { TABLE_ROW } else { LH + LH_NOTE + LH + S3 });
-                if v.hover == Some(hit) {
-                    pen.fill(rect.x, rect.y, rect.w, rect.h, 0.0, HOVER);
-                }
-                if table || i > 0 {
-                    pen.hairline(left, y, right - left);
-                }
-                if table {
-                    let line = y + base(TABLE_ROW, TEXT);
-                    cell(pen, &label, x, line, first, Align::Left, (TEXT, 600, SAY));
-                    for ((at, room), value) in ends.into_iter().zip([num, num, share_w]).zip(&values) {
-                        cell(pen, value, at, line, room - S1, Align::Right, (TEXT, 400, INK));
-                    }
-                } else {
-                    let top = y + S3 / 2.0;
-                    cell(pen, &label, x, top + base(LH, TEXT), w, Align::Left, (TEXT, 600, SAY));
-                    for (k, (head, value)) in ["直接伤害", "侦察伤害", "占满血"].into_iter().zip(&values).enumerate() {
-                        let at = x + w * k as f32 / 3.0;
-                        cell(pen, &t(head), at, top + LH + base(LH_NOTE, NOTE), w / 3.0 - S1, Align::Left, (NOTE, 400, MUTE));
-                        cell(pen, value, at, top + LH + LH_NOTE + base(LH, TEXT), w / 3.0 - S1, Align::Left, (TEXT, 400, INK));
-                    }
-                }
-                pen.hit(rect, hit);
-                pen.say(rect, "contribution", Words::Text("点击目标舰查看对方贡献".into()), false, 0.0);
-                y = rect.bottom();
-            }
-        }
-    }
-    y += S2;
-    pen.grow(card, y - top);
-
-    let (title, top) = (Rect::new(x, y + S4, w, LH), pen.heading(y, "3 · 经验构成推算", ""));
+    let (title, top) = (Rect::new(x, y + S4, w, LH), pen.heading(y, "2 · 经验构成推算", ""));
     pen.say(title, "contribution", Words::Text("经验为非官方推算，不计入战绩。".into()), false, 0.0);
     let card = pen.card(top);
-    y = figures(pen, &[("实得裸经验", row.raw), ("计分板经验", row.xp)], 2, top + S3) + S2;
-    let say = (TEXT, 400, SAY);
-    if let Some(e) = v.estimate.value {
-        let line = fmt("估算裸经验 {}，计分板约 {}。", &[&e.raw.to_string(), &e.board.to_string()]);
-        y = paragraph(pen, &line, x, y, w, (BODY, 400, INK));
-        let parts = [e.personal, e.team, e.fixed].map(|n| format!("{n:.1}"));
-        y = paragraph(pen, &fmt("常规估算 · 个人 {}，团队 {}，基础 {}。", &[&parts[0], &parts[1], &parts[2]]), x, y, w, say);
-        if e.limited {
-            y = paragraph(pen, &t("触发了经验上限，上面三项不能直接相加。"), x, y, w, say);
-        }
-        if e.floor {
-            y = paragraph(pen, &t("估算触及零分下限，上面三项不能直接相加。"), x, y, w, say);
-        }
-        if let Some(n) = e.without_spot {
-            y = paragraph(pen, &fmt("若去掉这人的侦察伤害，裸经验估算为 {}。", &[&n.to_string()]), x, y, w, say);
-        }
-        if e.fallback {
-            y = paragraph(pen, &t("没有这条船的专属参数，按同级船估算。"), x, y, w, say);
-        }
+    y = figures(pen, &[("实得裸经验", row.raw, None), ("计分板经验", row.xp, None)], 2, top + S3) + S2;
+    if let Some(e) = &v.estimate.value {
+        pen.hairline(x, y, w);
+        y = calculation(pen, row, e, y + S2);
     } else {
         let partial = b.mode != "pvp"
             || b.everyone().any(|p| p.is_bot() || p.ship.lesta || p.ship.stand_in.is_some())
@@ -386,5 +412,75 @@ pub(super) fn draw(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> Op
     }
     y += S3;
     pen.grow(card, y - top);
+
+    let top = pen.heading(y, "3 · 逐舰明细", "");
+    let card = pen.card(top);
+    y = top + S2;
+    let foe = |account| panel.rows.iter().any(|r| r.account == account && r.ally != row.ally);
+    let targets = row.targets.as_ref().filter(|items| items.len() <= 12 && items.iter().all(|e| foe(e.account)));
+    let quiet = (BODY, 400, MUTE);
+    match targets {
+        None => y = paragraph(pen, &t("逐舰明细缺失或未通过核对"), x, y + S1, w, quiet) + S1,
+        Some(items) if items.is_empty() => y = paragraph(pen, &t("没有对敌伤害、侦察或击沉记录"), x, y + S1, w, quiet) + S1,
+        Some(items) => {
+            let heads = ["直接伤害", "侦察伤害", "占满血", "直伤经验"];
+            let cols = if parts.is_some() { 4 } else { 3 };
+            let table = w >= 180.0 + cols as f32 * 90.0;
+            let per = if w < 320.0 && cols == 4 { 2 } else { cols };
+            let num = if table { (w * 0.185).min(100.0) } else { w / per as f32 };
+            let first = w - cols as f32 * num - S2;
+            let edge = |k: usize| end - (cols - 1 - k) as f32 * num;
+            let height = if table { TABLE_ROW } else { LH + cols.div_ceil(per) as f32 * (LH_NOTE + LH) + S3 };
+            if table {
+                let line = y + base(TABLE_ROW, TEXT);
+                cell(pen, &t("目标舰"), x, line, first, Align::Left, HEADS);
+                for (k, head) in heads[..cols].iter().enumerate() {
+                    cell(pen, &t(head), edge(k), line, num - S1, Align::Right, HEADS);
+                }
+                y += TABLE_ROW;
+            }
+            for (i, e) in items.iter().enumerate() {
+                let mut label = name(b, e.account, pen.zh);
+                if e.killed {
+                    label = format!("{} · {label}", t("击沉"));
+                }
+                let direct = parts.and_then(|p| {
+                    let slot = panel.rows.iter().position(|r| r.account == e.account)?;
+                    Some(format!("{:.1}", p.by_target[slot]))
+                });
+                let values = [number(Some(e.damage)), number(e.spot), pct(share(panel, e), 1), direct.unwrap_or_default()];
+                let hit = Hit::Contribution(Some(pick(e.account)));
+                let rect = Rect::new(left, y, right - left, height);
+                if v.hover == Some(hit) {
+                    pen.fill(rect.x, rect.y, rect.w, rect.h, 0.0, HOVER);
+                }
+                if table || i > 0 {
+                    pen.hairline(left, y, right - left);
+                }
+                if table {
+                    let line = y + base(TABLE_ROW, TEXT);
+                    cell(pen, &label, x, line, first, Align::Left, (TEXT, 600, SAY));
+                    for (k, value) in values[..cols].iter().enumerate() {
+                        cell(pen, value, edge(k), line, num - S1, Align::Right, (TEXT, 400, INK));
+                    }
+                } else {
+                    let top = y + S3 / 2.0;
+                    cell(pen, &label, x, top + base(LH, TEXT), w, Align::Left, (TEXT, 600, SAY));
+                    for (k, (head, value)) in heads[..cols].iter().zip(&values).enumerate() {
+                        let at = x + num * (k % per) as f32;
+                        let top = top + LH + (k / per) as f32 * (LH_NOTE + LH);
+                        cell(pen, &t(head), at, top + base(LH_NOTE, NOTE), num - S1, Align::Left, (NOTE, 400, MUTE));
+                        cell(pen, value, at, top + LH_NOTE + base(LH, TEXT), num - S1, Align::Left, (TEXT, 400, INK));
+                    }
+                }
+                pen.hit(rect, hit);
+                pen.say(rect, "contribution", Words::Text("点击目标舰查看对方贡献".into()), false, 0.0);
+                y = rect.bottom();
+            }
+        }
+    }
+    y += S2;
+    pen.grow(card, y - top);
+
     Some(y)
 }

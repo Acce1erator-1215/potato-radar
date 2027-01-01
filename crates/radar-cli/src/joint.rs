@@ -4473,7 +4473,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+#[allow(dead_code)]
 pub(crate) mod perf_tap {
     use crate::damage::live::Answer as DamageAnswer;
     use radar_joint::live_damage::{Ask, Entry};

@@ -177,7 +177,7 @@ pub(super) fn fit_ell(pen: &mut Pen, text: &str, x: f32, y: f32, room: f32, ink:
     if text.is_empty() || room <= 0.0 {
         return;
     }
-    let cut = ellipsis(pen.measure, text, room, Style::face(Font::Ui), ink.0, ink.1);
+    let cut = pen.ellipsis_raw(text, room, ink);
     if cut != "…" {
         pen.put(&cut, x, y, Align::Left, ink);
     }

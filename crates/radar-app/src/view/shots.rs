@@ -23,12 +23,13 @@ impl TextMeasure for Approx {
     fn width(&self, text: &str, face: Face, size: f32, _: u16) -> f32 {
         let em = |c| match c {
             '0'..='9' | '%' if face.family == "Barlow Big" => if c == '%' { 0.83 } else { 0.54 },
-            '0'..='9' | '≈' => 0.65,
-            ',' | '.' => 0.27,
+            '0'..='9' | '≈' => 0.58,
+            ',' | '.' => 0.22,
             ':' => 0.35,
             '(' | ')' | '（' | '）' | '·' => 0.3,
             ' ' => 0.25,
-            '%' | '\u{2e80}'.. => 1.0,
+            '%' => 0.84,
+            '\u{2e80}'.. => 1.0,
             _ => 0.54,
         };
         text.chars().map(|c| em(c) * size).sum()
@@ -558,22 +559,50 @@ fn render_the_sinking_strip() {
 #[test]
 #[ignore = "writes PNGs; run by hand to inspect 贡献面板 and 实时预警"]
 fn render_the_contribution_and_the_alerts() {
-    use radar_core::research::contribution::local::Estimate;
     let (dir, d) = (shots_dir(), Lists::default());
     let base = View { scale: 1.0, tab: Tab::Focus, size: (1060.0, 720.0), ..Default::default() };
-    let m = super::tests::contribution_match();
+    let mut m = super::tests::contribution_match();
+    // Synthetic settlement, including equal damage to two different HP pools.
+    let panel = m.review.as_mut().unwrap().contribution.as_mut().unwrap();
+    let rows = &mut panel.rows;
+    let mut xp = super::tests::contribution_estimate();
+    let parts = xp.parts.as_mut().unwrap();
+    parts.damage = 240.;
+    parts.by_target[6] = 160.;
+    parts.by_target[8] = 80.;
+    parts.spotting = 76.;
+    parts.captured = 120.;
+    parts.defended = 14.;
+    parts.detected = 2.;
+    parts.potential = 8.;
+    xp.without_spot = Some(729);
+    rows[8].hp = Some(40000);
+    let extra = radar_core::research::contribution::panel::Target {
+        account: rows[8].account, damage: 16000, spot: Some(18000), killed: false,
+    };
+    let r = &mut rows[0];
+    r.targets.as_mut().unwrap().push(extra);
+    r.damage = Some(32000);
+    r.spot = Some(18000);
+    r.detected = Some(1);
+    r.captured = Some(60);
+    r.defended = Some(34);
+    r.planes = Some(0);
+    r.potential = Some(950000);
+    r.raw = Some(824);
+    r.xp = Some(1236);
     let rows = &m.review.as_ref().unwrap().contribution.as_ref().unwrap().rows;
     let of = |i: usize| contribution::link(contribution::current(&m).unwrap(), rows[i].account);
-    let mut told = base;
-    told.estimate.value = Some(Estimate { raw: 811, board: 1217, personal: 501.0, team: 230.0, fixed: 80.0, limited: false, floor: false, fallback: true, without_spot: Some(713) });
     for w in [480.0, 720.0, 1060.0] {
         let v = View { size: (w, 720.0), ..base };
         shoot(&dir, &format!("settled-{w}"), &m, &d, v, None);
         shoot(&dir, &format!("settled-roster-{w}"), &m, &d, View { tab: Tab::Roster, open: Some((false, 0)), sections: !0, ..v }, None);
         shoot(&dir, &format!("engaged-{w}"), &super::tests::engaged(), &d, v, None);
         shoot(&dir, &format!("important-{w}"), &super::tests::important_scene(), &d, v, None);
-        for (who, i) in [("mine", 0), ("mate", 1), ("foe", 7)] {
-            shoot(&dir, &format!("contribution-{who}-{w}"), &m, &d, View { contribution: of(i), size: v.size, ..told }, None);
+        for (who, i) in [("mine", 1), ("mate", 0), ("foe", 7)] {
+            let mut told = View { contribution: of(i), ..v };
+            told.estimate.value = (i == 0).then_some(xp);
+            shoot(&dir, &format!("contribution-{who}-{w}"), &m, &d, told, Some(if w >= 1060. { 970. } else { 1200. }));
         }
     }
     let m = super::tests::important_scene();
@@ -1249,4 +1278,81 @@ fn render_battle_replay_entry() {
             shoot(&dir, &format!("replay-strip-no-replay-{w}-{look}"), &replay.model(), &played, v, Some(890.0));
         }
     }
+}
+
+#[test]
+#[ignore = "writes PNGs of Display font settings, picker modal, and custom-font roster"]
+fn render_font_settings() {
+    use crate::fonts::FontSlot;
+
+    let dir = shots_dir();
+    let list = crate::fonts::system_fonts(Lang::Zh);
+    let d = Lists { font_list: &list, ..Lists::default() };
+    let render = |name: &str, m: &Model, v: View| {
+        let p = page(m, &d, &v, &Approx);
+        let png = kit::offscreen::png(&p.scene, v.size.0, 2.0, false).unwrap();
+        std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+    };
+
+    let custom = Prefs {
+        ui_font: crate::fonts::FontFamily(crate::fonts::intern("Microsoft YaHei")),
+        ui_font_weight: 480,
+        ui_font_size: 100,
+        num_font: crate::fonts::FontFamily(crate::fonts::intern("Consolas")),
+        font_weight: 760,
+        font_size: 108,
+        ..Default::default()
+    };
+
+    // 1. Light Display settings (all 6 controls + live preview)
+    render(
+        "v2-fonts-display-light",
+        &Model::default(),
+        View { tab: Tab::Settings, topic: Some(Topic::Display), size: (1060.0, PAGE_H), scale: 1.0, prefs: custom, ..Default::default() },
+    );
+
+    // 2. Dark Display settings + UI font picker modal (showing localized CJK fonts at top + live preview)
+    render(
+        "v2-fonts-picker-dark",
+        &Model::default(),
+        View {
+            tab: Tab::Settings,
+            topic: Some(Topic::Display),
+            size: (1060.0, PAGE_H),
+            scale: 1.0,
+            font_pick: Some(FontSlot::Ui),
+            prefs: Prefs { dark: true, dark_style: DarkStyle::Graphite, ..custom },
+            ..Default::default()
+        },
+    );
+
+    // 3. Light UI font picker modal
+    render(
+        "v2-fonts-picker-light",
+        &Model::default(),
+        View {
+            tab: Tab::Settings,
+            topic: Some(Topic::Display),
+            size: (1060.0, PAGE_H),
+            scale: 1.0,
+            font_pick: Some(FontSlot::Ui),
+            prefs: custom,
+            ..Default::default()
+        },
+    );
+
+    // 4. Roster with custom UI font vs numeric font in dark theme
+    let mut m = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut m);
+    render(
+        "v2-fonts-roster-dark",
+        &m,
+        View {
+            tab: Tab::Roster,
+            size: (1060.0, PAGE_H),
+            scale: 1.0,
+            prefs: Prefs { dark: true, dark_style: DarkStyle::Graphite, ..custom },
+            ..Default::default()
+        },
+    );
 }
